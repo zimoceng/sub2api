@@ -448,6 +448,30 @@ func buildOpenAIWSHTTPBridgeFailedEvent(responseID, model string, createdAt int6
 	return body
 }
 
+const openAIWSHTTPBridgeTurnStateAccountKey = "openai_ws_http_bridge_turn_state_account_id"
+
+func openAIWSHTTPBridgeLastTurnAccountID(c *gin.Context) int64 {
+	if c == nil {
+		return 0
+	}
+	raw, exists := c.Get(openAIWSHTTPBridgeTurnStateAccountKey)
+	if !exists {
+		return 0
+	}
+	id, ok := raw.(int64)
+	if !ok || id <= 0 {
+		return 0
+	}
+	return id
+}
+
+func setOpenAIWSHTTPBridgeLastTurnAccountID(c *gin.Context, accountID int64) {
+	if c == nil || accountID <= 0 {
+		return
+	}
+	c.Set(openAIWSHTTPBridgeTurnStateAccountKey, accountID)
+}
+
 func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 	ctx context.Context,
 	c *gin.Context,
@@ -460,6 +484,42 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 	imageSizeTier string,
 	imageInputSize string,
 	grokCacheIdentity string,
+	turn int,
+	replayCollector *openAIWSToolCallReplayCollector,
+	writeClientMessage func([]byte) error,
+) (*OpenAIForwardResult, error) {
+	return s.proxyOpenAIWSHTTPBridgeTurnWithTurnState(
+		ctx,
+		c,
+		account,
+		token,
+		payload,
+		payloadBytes,
+		originalModel,
+		imageBillingModel,
+		imageSizeTier,
+		imageInputSize,
+		grokCacheIdentity,
+		"",
+		turn,
+		replayCollector,
+		writeClientMessage,
+	)
+}
+
+func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurnWithTurnState(
+	ctx context.Context,
+	c *gin.Context,
+	account *Account,
+	token string,
+	payload []byte,
+	payloadBytes int,
+	originalModel string,
+	imageBillingModel string,
+	imageSizeTier string,
+	imageInputSize string,
+	grokCacheIdentity string,
+	bridgeTurnState string,
 	turn int,
 	replayCollector *openAIWSToolCallReplayCollector,
 	writeClientMessage func([]byte) error,
@@ -478,7 +538,9 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 	}
 	responseModelObserver := &upstreamResponseModelObserver{}
 
-	rememberOpenAICodexTurnStateBodyFallback(c, payload)
+	if extractOpenAICodexTurnStatePromptCacheKey(payload) != "" {
+		rememberOpenAICodexTurnStateBodyFallbackIfUnset(c, payload)
+	}
 	body, err := prepareOpenAIWSHTTPBridgeBody(account, payload)
 	if err != nil {
 		return nil, fmt.Errorf("prepare http bridge body: %w", err)
@@ -569,6 +631,18 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		}
 		if buildErr != nil {
 			return nil, buildErr
+		}
+		if account.Platform != PlatformGrok {
+			if ts := strings.TrimSpace(bridgeTurnState); ts != "" {
+				// 仅在本次上游请求副本注入本连接当前账号上一轮铸造的 x-codex-turn-state，
+				// 严禁原地修改共享的 c.Request.Header，杜绝跨 failover 账号串号。
+				upstreamReq.Header.Set(openAIWSTurnStateHeader, ts)
+			} else if prevAccountID := openAIWSHTTPBridgeLastTurnAccountID(c); prevAccountID > 0 && prevAccountID != account.ID {
+				// 本 WS 连接此前已在另一账号上完成过轮次，当前账号尚未铸造新的
+				// x-codex-turn-state；必须剥离从共享握手头 c.Request.Header 继承的
+				// 初始 x-codex-turn-state，避免无 session-id/prompt_cache_key 时跨号串带。
+				upstreamReq.Header.Del(openAIWSTurnStateHeader)
+			}
 		}
 		if account.Platform != PlatformGrok && isOpenAIResponsesLiteWebSocketPayload(payload) {
 			upstreamReq.Header.Set(responsesLiteHeader, "true")
@@ -683,6 +757,12 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 	defer stopCancelBody()
 	if account.Platform == PlatformGrok {
 		s.updateGrokUsageFromResponse(withGrokTeamRateLimitModel(ctx, resolveGrokWSUpstreamModel(account, body, originalModel)), account, resp.Header, resp.StatusCode)
+	} else {
+		setOpenAIWSHTTPBridgeLastTurnAccountID(c, account.ID)
+		if extractOpenAICodexTurnState(resp.Header) != "" {
+			// 登记 x-codex-turn-state 归属账号，防止客户端或后续请求跨账号回带旧 blob。
+			s.noteOpenAICodexTurnStateProvenance(c, account)
+		}
 	}
 
 	responseID := ""

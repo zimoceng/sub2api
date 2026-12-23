@@ -159,7 +159,7 @@ Implemented with zero new dependencies using `atomic.Int64` counters on `openAIS
 | --- | --- | --- | --- |
 | `session_midway_switch_rate` (`midway_switch_total`, `existing_sticky_attempts`, `failover_switch_total`) | `sub2api_openai_session_continuity_session_midway_switch_rate` (`_midway_switch_total`, `_existing_sticky_attempts_total`, `_failover_switch_total`) | `midway_switch_total / existing_sticky_attempts` (clamped `<= 1.0`, monotonic atomic read order) | Logical turn completion (`RecordOpenAISessionContinuityCompletion`) & direct `Select` when `prevStickyID > 0 && selectedID != prevStickyID`, plus `RecordOpenAIPlatformAccountSwitch(PlatformOpenAI)` |
 | `cache_cold_start_tokens_on_switch` (`switch_observed_responses`) | `sub2api_openai_session_continuity_cache_cold_start_tokens_on_switch_total` (`_switch_observed_responses_total`) | Cumulative `max(0, usage.InputTokens - usage.CacheReadInputTokens)` ONLY on genuine mid-conversation switches (`initialStickyAccountID > 0 && finalAccountID != initialStickyAccountID`) | Text handlers (`Responses`, `Messages`, `ChatCompletions`, `ResponsesWebSocket` `AfterTurn`) via `RecordOpenAISessionContinuityCompletion` |
-| `encrypted_content_strip_rate` (`encrypted_strip_events_total`, `encrypted_strip_items_total`, `proactive_encrypted_strip_events_total`, `proactive_encrypted_strip_items_total`, `reactive_encrypted_strip_events_total`, `reactive_encrypted_strip_items_total`) | `sub2api_openai_session_continuity_encrypted_content_strip_rate` (`_encrypted_strip_{events,items}_total`, `_proactive_encrypted_strip_{events,items}_total`, `_reactive_encrypted_strip_{events,items}_total`) | `encrypted_strip_events_total / total_openai_selections`, where `encrypted_strip_* = proactive_* + reactive_*` (only incremented when `itemsStripped > 0` on OpenAI accounts) | Proactive: `stripForeignOpenAIEncryptedContentRaw` / `FromReplayItems` (HTTP standard & passthrough, WS ingress/bridge/passthrough, Cursor `isResponsesShape`) + `deriveOpenAIForwardAttemptBody` cross-mode pre-strip; Reactive: `stripSessionInvalidEncryptedContentLogged` & `openai_gateway_forward.go` post-400 strip |
+| `encrypted_content_strip_rate` (`encrypted_strip_events_total`, `encrypted_strip_items_total`, `proactive_encrypted_strip_events_total`, `proactive_encrypted_strip_items_total`, `reactive_encrypted_strip_events_total`, `reactive_encrypted_strip_items_total`) | `sub2api_openai_session_continuity_encrypted_content_strip_rate` (`_encrypted_strip_{events,items}_total`, `_proactive_encrypted_strip_{events,items}_total`, `_reactive_encrypted_strip_{events,items}_total`) | `encrypted_strip_events_total / total_openai_selections`, where `encrypted_strip_* = proactive_* + reactive_*` (only incremented when `itemsStripped > 0` on OpenAI accounts) | Proactive: `stripForeignOpenAIEncryptedContentRaw` / `FromReplayItems` / `ForWSTurn` (HTTP standard & passthrough, WS ingress/bridge/passthrough, `/v1/messages` `ForwardAsAnthropic`, Cursor `isResponsesShape`) + `deriveOpenAIForwardAttemptBody` cross-mode pre-strip; Reactive: `stripSessionInvalidEncryptedContentLogged` & `openai_gateway_forward.go` post-400 strip |
 | `drain_select_light_total`, `drain_select_sticky_total`, `drain_select_heavy_fallback_total`, `drain_completed_tokens` | `sub2api_openai_session_continuity_drain_select_total{kind="light\|sticky\|heavy_fallback"}`, `sub2api_openai_session_continuity_drain_completed_tokens_total` | Draining account selection breakdown + cumulative `input + output` tokens completed on draining accounts | Account selection & `RecordOpenAISessionContinuityCompletion` when `SelectedAccountDraining == true` |
 | `total_openai_selections`, `heavy_requests_total`, `light_requests_total`, `tracked_heavy_accounts`, `active_heavy_sessions` | `sub2api_openai_session_continuity_selections_total`, `sub2api_openai_session_continuity_workload_requests_total{class="heavy\|light"}`, `_tracked_heavy_accounts`, `_active_heavy_sessions` | OpenAI text selection volume (`total == heavy + light`) and active heavy slot occupancy | `openAISessionContinuityCoordinator` |
 
@@ -205,9 +205,9 @@ While Milestone 1 minimizes mid-session switches, unavoidable failovers (rate li
 
 - **Zero `GatewayCache` Breakage**: Multi-replica Redis sharing is declared via an optional sub-interface in `openai_ws_state_store.go` (`OpenAIEncryptedContentOwnerCache`: `BindEncryptedContentOwners`, `GetEncryptedContentOwners`) implemented by `*repository.gatewayCache` with a compile-time assertion. All 17 existing `GatewayCache` test mocks remain untouched and `depguard` boundaries are preserved.
 - **Redis Layout (`gateway_cache.go`)**:
-  - Key: `openai:enc_owner:<sha256_hex>`, deduplicated and capped at **64 digests per batch** to prevent amplification.
-  - Write: single `rdb.Pipeline()` batch `SET EX` with a 2s timeout (`context.WithoutCancel` on response completion so client disconnect does not drop durable bindings), best-effort ignored on failure.
-  - Read: single `rdb.MGet` with a 500ms timeout; skips `redis.Nil` / non-positive integers and fails open on error.
+  - Key: `openai:enc_owner:<sha256_hex>`, deduplicated up to a **512-digest tail guardrail** (keeping the newest 512 digests in original order on extreme sessions) and executed in **64-digest chunks**.
+  - Write: L1 updates synchronously; Redis `rdb.Pipeline()` chunked `SET EX` runs via a bounded non-blocking async semaphore (32 slots, dropping gracefully to L1-only under saturation) using a detached `context.Background()` unconditionally capped at a 2s timeout so streaming turns never stall and client disconnects do not drop bindings.
+  - Read: chunked `rdb.MGet` unconditionally capped at a 500ms timeout; skips `redis.Nil` / non-positive integers and fails open on error.
 - **Bounded L1 (`defaultOpenAIWSStateStore`)**:
   - `encryptedContentOwners map[string]openAIEncryptedContentOwnerBinding` capped at `openAIWSStateStoreMaxEntriesPerMap` (`65536`) with incremental expiry sweep in `maybeCleanup()`.
   - Default TTL: `max(s.openAIWSSessionStickyTTL(), 2h)`.
@@ -217,18 +217,20 @@ While Milestone 1 minimizes mid-session switches, unavoidable failovers (rate li
 
 ```text
 Upstream Response (Issuance -> Bind ownerID)
-  ├─ 1. HTTP non-passthrough SSE / JSON / SSE-to-JSON (/responses & /compact)
+  ├─ 1. HTTP non-passthrough SSE / JSON / SSE-to-JSON (/responses & /compact, incl. response.output_item.added compaction)
   ├─ 2. HTTP passthrough SSE / JSON / SSE-to-JSON (/responses & /compact)
-  ├─ 3. WSv2 upstream forwarder (forwardOpenAIWSV2)
-  ├─ 4. WS ingress native & WSv2 passthrough (sendAndRelay, BeforeWriteClient)
-  └─ 5. WS HTTP bridge (proxyOpenAIWSHTTPBridgeTurn)
-        (single-stream dedup avoids writing twice across output_item.done + response.completed)
+  ├─ 3. /v1/messages ForwardAsAnthropic (streaming & buffered streaming Responses events)
+  ├─ 4. WSv2 upstream forwarder (forwardOpenAIWSV2)
+  ├─ 5. WS ingress native & WSv2 passthrough (sendAndRelay, BeforeWriteClient with terminal Reset)
+  └─ 6. WS HTTP bridge (proxyOpenAIWSHTTPBridgeTurn)
+        (single-stream dedup avoids writing twice across output_item.added/done + response.completed)
 
 Pre-Send Request (Lookup owners -> Strip foreign -> Record proactive metric)
   ├─ 1. HTTP /v1/responses & /compact: Standard path + Passthrough path
-  ├─ 2. WS ingress: http_bridge (payload + replay + failover replay), Native WS (payload + replay), WSv2 passthrough (first + follow-up frames)
-  ├─ 3. /v1/chat/completions Cursor isResponsesShape -> Responses upstream
-  └─ 4. Cross-mode passthrough -> non-passthrough failover (deriveOpenAIForwardAttemptBody -> proactive metric)
+  ├─ 2. /v1/messages ForwardAsAnthropic (translated Responses input)
+  ├─ 3. WS ingress: http_bridge (payload + replay + failover replay), Native WS (payload + replay), WSv2 passthrough (first + follow-up frames)
+  ├─ 4. /v1/chat/completions Cursor isResponsesShape -> Responses upstream
+  └─ 5. Cross-mode passthrough -> non-passthrough failover (deriveOpenAIForwardAttemptBody -> proactive metric)
 ```
 
 ### 6.4 Milestone 3 Preview: Proactive Context Handoff Checkpoint & Distributed Heavy Slots

@@ -19,10 +19,12 @@ const (
 	openAIWSStateStoreCleanupMaxPerMap      = 512
 	openAIWSStateStoreMaxEntriesPerMap      = 65536
 	openAIWSStateStoreRedisTimeout          = 3 * time.Second
-	openAIEncryptedContentOwnerDefaultTTL   = 2 * time.Hour
-	openAIEncryptedContentOwnerBackfillTTL  = 30 * time.Minute
-	openAIEncryptedContentOwnerWriteTimeout = 2 * time.Second
-	openAIEncryptedContentOwnerReadTimeout  = 500 * time.Millisecond
+	openAIEncryptedContentOwnerDefaultTTL      = 2 * time.Hour
+	openAIEncryptedContentOwnerBackfillTTL     = 30 * time.Minute
+	openAIEncryptedContentOwnerWriteTimeout    = 2 * time.Second
+	openAIEncryptedContentOwnerReadTimeout     = 500 * time.Millisecond
+	openAIEncryptedContentOwnerMaxDigests      = 512
+	openAIEncryptedContentOwnerMaxAsyncPersist = 32
 )
 
 type openAIWSAccountBinding struct {
@@ -139,6 +141,10 @@ type defaultOpenAIWSStateStore struct {
 	encryptedContentOwnersMu sync.RWMutex
 	encryptedContentOwners   map[string]openAIEncryptedContentOwnerBinding
 
+	encOwnerPersistSemOnce sync.Once
+	encOwnerPersistSem     chan struct{}
+	encOwnerPersistWG      sync.WaitGroup
+
 	lastCleanupUnixNano atomic.Int64
 }
 
@@ -153,9 +159,33 @@ func NewOpenAIWSStateStore(cache GatewayCache) OpenAIWSStateStore {
 		sessionToConn:           make(map[string]openAIWSSessionConnBinding, 256),
 		sessionInvalidEncrypted: make(map[string]openAIWSInvalidEncryptedBinding),
 		encryptedContentOwners:  make(map[string]openAIEncryptedContentOwnerBinding),
+		encOwnerPersistSem:      make(chan struct{}, openAIEncryptedContentOwnerMaxAsyncPersist),
 	}
 	store.lastCleanupUnixNano.Store(time.Now().UnixNano())
 	return store
+}
+
+func (s *defaultOpenAIWSStateStore) encryptedContentOwnerPersistSem() chan struct{} {
+	s.encOwnerPersistSemOnce.Do(func() {
+		if s.encOwnerPersistSem == nil {
+			s.encOwnerPersistSem = make(chan struct{}, openAIEncryptedContentOwnerMaxAsyncPersist)
+		}
+	})
+	return s.encOwnerPersistSem
+}
+
+// waitEncryptedOwnerPersistForTest 等待已派发的异步 Redis 归属持久化全部完成，仅用于单测确定性校验。
+func (s *defaultOpenAIWSStateStore) waitEncryptedOwnerPersistForTest() {
+	if s == nil {
+		return
+	}
+	s.encOwnerPersistWG.Wait()
+}
+
+func waitOpenAIWSStateStoreEncryptedOwnerPersistForTest(store OpenAIWSStateStore) {
+	if ds, ok := store.(*defaultOpenAIWSStateStore); ok {
+		ds.waitEncryptedOwnerPersistForTest()
+	}
 }
 
 func (s *defaultOpenAIWSStateStore) BindHTTPResponseOwner(ctx context.Context, groupID int64, responseID string, userID, apiKeyID int64, ttl time.Duration) error {
@@ -551,13 +581,25 @@ func (s *defaultOpenAIWSStateStore) BindEncryptedContentOwners(ctx context.Conte
 	if !ok || ownerCache == nil {
 		return
 	}
-	baseCtx := context.Background()
-	if ctx != nil {
-		baseCtx = context.WithoutCancel(ctx)
+	// L1 内存写入已在上方同步生效；Redis 持久化采用有界非阻塞异步派发，
+	// 避免慢速/故障 Redis 在 SSE/WS 流式热路径上造成最长 2s 的同步卡顿。
+	// 使用独立的 context.Background() + 2s 超时，确保客户端断开导致请求 ctx 取消时仍能落盘。
+	sem := s.encryptedContentOwnerPersistSem()
+	select {
+	case sem <- struct{}{}:
+		s.encOwnerPersistWG.Add(1)
+		go func(digestsCopy []string, ownerID int64, writeTTL time.Duration) {
+			defer func() {
+				<-sem
+				s.encOwnerPersistWG.Done()
+			}()
+			writeCtx, cancel := context.WithTimeout(context.Background(), openAIEncryptedContentOwnerWriteTimeout)
+			defer cancel()
+			_ = ownerCache.BindEncryptedContentOwners(writeCtx, digestsCopy, ownerID, writeTTL)
+		}(normalized, ownerAccountID, ttl)
+	default:
+		// 异步写槽位满载时优雅降级为仅 L1，不阻塞流式转发、不泄漏 goroutine。
 	}
-	writeCtx, cancel := context.WithTimeout(baseCtx, openAIEncryptedContentOwnerWriteTimeout)
-	_ = ownerCache.BindEncryptedContentOwners(writeCtx, normalized, ownerAccountID, ttl)
-	cancel()
 }
 
 func (s *defaultOpenAIWSStateStore) GetEncryptedContentOwners(ctx context.Context, digests []string) map[string]int64 {
@@ -599,9 +641,9 @@ func (s *defaultOpenAIWSStateStore) GetEncryptedContentOwners(ctx context.Contex
 		parentCtx = context.Background()
 	}
 	readCtx, cancel := context.WithTimeout(parentCtx, openAIEncryptedContentOwnerReadTimeout)
-	remoteOwners, err := ownerCache.GetEncryptedContentOwners(readCtx, missing)
+	remoteOwners, _ := ownerCache.GetEncryptedContentOwners(readCtx, missing)
 	cancel()
-	if err != nil || len(remoteOwners) == 0 {
+	if len(remoteOwners) == 0 {
 		return result
 	}
 
@@ -633,10 +675,26 @@ func normalizeOpenAIEncryptedContentDigests(digests []string) []string {
 	if len(digests) == 0 {
 		return nil
 	}
-	seen := make(map[string]struct{}, len(digests))
-	out := make([]string, 0, len(digests))
-	for _, raw := range digests {
-		d := strings.TrimSpace(raw)
+	if len(digests) <= openAIEncryptedContentOwnerMaxDigests {
+		seen := make(map[string]struct{}, len(digests))
+		out := make([]string, 0, len(digests))
+		for _, raw := range digests {
+			d := strings.TrimSpace(raw)
+			if d == "" {
+				continue
+			}
+			if _, dup := seen[d]; dup {
+				continue
+			}
+			seen[d] = struct{}{}
+			out = append(out, d)
+		}
+		return out
+	}
+	seen := make(map[string]struct{}, openAIEncryptedContentOwnerMaxDigests)
+	out := make([]string, 0, openAIEncryptedContentOwnerMaxDigests)
+	for i := len(digests) - 1; i >= 0; i-- {
+		d := strings.TrimSpace(digests[i])
 		if d == "" {
 			continue
 		}
@@ -645,6 +703,12 @@ func normalizeOpenAIEncryptedContentDigests(digests []string) []string {
 		}
 		seen[d] = struct{}{}
 		out = append(out, d)
+		if len(out) >= openAIEncryptedContentOwnerMaxDigests {
+			break
+		}
+	}
+	for l, r := 0, len(out)-1; l < r; l, r = l+1, r-1 {
+		out[l], out[r] = out[r], out[l]
 	}
 	return out
 }
@@ -838,7 +902,7 @@ func openAIWSSessionKey(groupID int64, sessionHash string) string {
 
 func openAIWSSessionTurnStateKey(groupID, accountID int64, sessionHash string) string {
 	hash := strings.TrimSpace(sessionHash)
-	if hash == "" {
+	if hash == "" || accountID <= 0 {
 		return ""
 	}
 	return fmt.Sprintf("%d:%d:%s", groupID, accountID, hash)

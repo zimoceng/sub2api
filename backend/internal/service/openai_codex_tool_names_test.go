@@ -2,6 +2,7 @@ package service
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -66,7 +67,7 @@ func TestAliasOpenAIOAuthReservedToolNames_CollisionDoesNotMutate(t *testing.T) 
 	require.NoError(t, err)
 
 	reverse, changed, err := aliasOpenAIOAuthReservedToolNames(reqBody)
-	require.ErrorContains(t, err, `both normalize to "python__sub2api"`)
+	require.ErrorContains(t, err, `both normalize to "`+codexPythonToolAlias+`"`)
 	require.False(t, changed)
 	require.Nil(t, reverse)
 	after, marshalErr := json.Marshal(reqBody)
@@ -102,20 +103,20 @@ func TestRestoreCodexToolNamesFromContext_HTTPAndWSPayloadShapes(t *testing.T) {
 	setCodexToolNameReverse(c, map[string]string{codexPythonToolAlias: "python"})
 
 	streamEvent := restoreCodexToolNamesFromContext(c, []byte(
-		`{"type":"response.output_item.done","item":{"type":"function_call","name":"python__sub2api"},"note":"python__sub2api"}`,
+		`{"type":"response.output_item.done","item":{"type":"function_call","name":"`+codexPythonToolAlias+`"},"note":"`+codexPythonToolAlias+`"}`,
 	))
 	require.Equal(t, "python", gjson.GetBytes(streamEvent, "item.name").String())
-	require.Equal(t, "python__sub2api", gjson.GetBytes(streamEvent, "note").String())
+	require.Equal(t, codexPythonToolAlias, gjson.GetBytes(streamEvent, "note").String())
 
 	nonStreaming := restoreCodexToolNamesFromContext(c, []byte(
-		`{"id":"resp_1","output":[{"type":"function_call","name":"python__sub2api"}]}`,
+		`{"id":"resp_1","output":[{"type":"function_call","name":"`+codexPythonToolAlias+`"}]}`,
 	))
 	require.Equal(t, "python", gjson.GetBytes(nonStreaming, "output.0.name").String())
 
 	setCodexToolNameReverse(c, nil)
 	require.JSONEq(t,
-		`{"type":"response.output_item.added","item":{"name":"python__sub2api"}}`,
-		string(restoreCodexToolNamesFromContext(c, []byte(`{"type":"response.output_item.added","item":{"name":"python__sub2api"}}`))),
+		`{"type":"response.output_item.added","item":{"name":"`+codexPythonToolAlias+`"}}`,
+		string(restoreCodexToolNamesFromContext(c, []byte(`{"type":"response.output_item.added","item":{"name":"`+codexPythonToolAlias+`"}}`))),
 	)
 }
 
@@ -136,7 +137,7 @@ func TestAliasOpenAIOAuthReservedToolNames_SessionUpdateOnlyTouchesFunctionProto
 
 func TestRestoreCodexToolNamesInJSON_OnlyTouchesResponseToolCallNodesAndPreservesNumbers(t *testing.T) {
 	reverse := map[string]string{codexPythonToolAlias: "python"}
-	body := []byte(`{"type":"response.completed","response":{"output":[{"type":"function_call","name":"python__sub2api"},{"type":"message","name":"python__sub2api","content":[]}]},"metadata":{"name":"python__sub2api"},"sequence":900719925474099312345}`)
+	body := []byte(`{"type":"response.completed","response":{"output":[{"type":"function_call","name":"` + codexPythonToolAlias + `"},{"type":"message","name":"` + codexPythonToolAlias + `","content":[]}]},"metadata":{"name":"` + codexPythonToolAlias + `"},"sequence":900719925474099312345}`)
 
 	restored := restoreCodexToolNamesInJSON(body, reverse)
 	require.Equal(t, "python", gjson.GetBytes(restored, "response.output.0.name").String())
@@ -154,17 +155,17 @@ func TestRestoreCodexToolNamesInJSON_ExplicitHTTPAndSSEToolCallProtocols(t *test
 	}{
 		{
 			name: "chat http",
-			body: `{"choices":[{"message":{"tool_calls":[{"type":"function","function":{"name":"python__sub2api"}}]}}],"metadata":{"name":"python__sub2api"}}`,
+			body: `{"choices":[{"message":{"tool_calls":[{"type":"function","function":{"name":"` + codexPythonToolAlias + `"}}]}}],"metadata":{"name":"` + codexPythonToolAlias + `"}}`,
 			path: "choices.0.message.tool_calls.0.function.name",
 		},
 		{
 			name: "chat sse",
-			body: `{"choices":[{"delta":{"tool_calls":[{"type":"function","function":{"name":"python__sub2api"}}]}}],"metadata":{"name":"python__sub2api"}}`,
+			body: `{"choices":[{"delta":{"tool_calls":[{"type":"function","function":{"name":"` + codexPythonToolAlias + `"}}]}}],"metadata":{"name":"` + codexPythonToolAlias + `"}}`,
 			path: "choices.0.delta.tool_calls.0.function.name",
 		},
 		{
 			name: "messages tool use",
-			body: `{"type":"content_block_start","content":[{"type":"tool_use","name":"python__sub2api"}],"metadata":{"name":"python__sub2api"}}`,
+			body: `{"type":"content_block_start","content":[{"type":"tool_use","name":"` + codexPythonToolAlias + `"}],"metadata":{"name":"` + codexPythonToolAlias + `"}}`,
 			path: "content.0.name",
 		},
 	}
@@ -209,26 +210,26 @@ func TestCodexToolNameReverse_WSSessionReplacementDoesNotChangeActiveTurn(t *tes
 	first := []byte(`{"type":"response.create","tools":[{"type":"function","name":"python"}]}`)
 	updateCodexToolNameReverseForWSFrame(c, first, map[string]string{codexPythonToolAlias: "python"})
 
-	update := []byte(`{"type":"session.update","session":{"tools":[{"type":"function","name":"python__sub2api"}]}}`)
+	update := []byte(`{"type":"session.update","session":{"tools":[{"type":"function","name":"` + codexPythonToolAlias + `"}]}}`)
 	updateCodexToolNameReverseForWSFrame(c, update, nil)
-	currentOutput := restoreCodexToolNamesFromContext(c, []byte(`{"type":"response.output_item.done","item":{"type":"function_call","name":"python__sub2api"}}`))
+	currentOutput := restoreCodexToolNamesFromContext(c, []byte(`{"type":"response.output_item.done","item":{"type":"function_call","name":"`+codexPythonToolAlias+`"}}`))
 	require.Equal(t, "python", gjson.GetBytes(currentOutput, "item.name").String())
-	sessionEcho := restoreCodexToolNamesFromContext(c, []byte(`{"type":"session.updated","session":{"tools":[{"type":"function","name":"python__sub2api"}]}}`))
+	sessionEcho := restoreCodexToolNamesFromContext(c, []byte(`{"type":"session.updated","session":{"tools":[{"type":"function","name":"`+codexPythonToolAlias+`"}]}}`))
 	require.Equal(t, codexPythonToolAlias, gjson.GetBytes(sessionEcho, "session.tools.0.name").String())
 
 	next := []byte(`{"type":"response.create","input":"next"}`)
 	updateCodexToolNameReverseForWSFrame(c, next, nil)
-	nextOutput := restoreCodexToolNamesFromContext(c, []byte(`{"type":"response.output_item.done","item":{"type":"function_call","name":"python__sub2api"}}`))
+	nextOutput := restoreCodexToolNamesFromContext(c, []byte(`{"type":"response.output_item.done","item":{"type":"function_call","name":"`+codexPythonToolAlias+`"}}`))
 	require.Equal(t, codexPythonToolAlias, gjson.GetBytes(nextOutput, "item.name").String())
 
 	sessionPython := []byte(`{"type":"session.update","session":{"tools":[{"type":"function","name":"python"}]}}`)
 	updateCodexToolNameReverseForWSFrame(c, sessionPython, map[string]string{codexPythonToolAlias: "python"})
-	explicitLiteral := []byte(`{"type":"response.create","input":[{"type":"additional_tools","tools":[{"type":"function","name":"python__sub2api"}]}]}`)
+	explicitLiteral := []byte(`{"type":"response.create","input":[{"type":"additional_tools","tools":[{"type":"function","name":"` + codexPythonToolAlias + `"}]}]}`)
 	updateCodexToolNameReverseForWSFrame(c, explicitLiteral, nil)
-	literalOutput := restoreCodexToolNamesFromContext(c, []byte(`{"type":"response.output_item.done","item":{"type":"function_call","name":"python__sub2api"}}`))
+	literalOutput := restoreCodexToolNamesFromContext(c, []byte(`{"type":"response.output_item.done","item":{"type":"function_call","name":"`+codexPythonToolAlias+`"}}`))
 	require.Equal(t, codexPythonToolAlias, gjson.GetBytes(literalOutput, "item.name").String())
 	updateCodexToolNameReverseForWSFrame(c, next, nil)
-	inheritedOutput := restoreCodexToolNamesFromContext(c, []byte(`{"type":"response.output_item.done","item":{"type":"function_call","name":"python__sub2api"}}`))
+	inheritedOutput := restoreCodexToolNamesFromContext(c, []byte(`{"type":"response.output_item.done","item":{"type":"function_call","name":"`+codexPythonToolAlias+`"}}`))
 	require.Equal(t, "python", gjson.GetBytes(inheritedOutput, "item.name").String())
 }
 
@@ -240,11 +241,37 @@ func TestDecodeOpenAIJSONUseNumberRejectsTrailingDocument(t *testing.T) {
 func TestRestoreCodexToolNamesFromSSEContextUsesEventLineTypeWithoutAddingType(t *testing.T) {
 	c, _ := gin.CreateTestContext(nil)
 	setCodexToolNameReverse(c, map[string]string{codexPythonToolAlias: codexReservedPythonToolName})
-	payload := []byte(`{"item":{"type":"function_call","name":"python__sub2api"},"metadata":{"name":"python__sub2api"}}`)
+	payload := []byte(`{"item":{"type":"function_call","name":"` + codexPythonToolAlias + `"},"metadata":{"name":"` + codexPythonToolAlias + `"}}`)
 
 	restored := restoreCodexToolNamesFromSSEContext(c, payload, "response.output_item.done")
 
 	require.Equal(t, codexReservedPythonToolName, gjson.GetBytes(restored, "item.name").String())
 	require.Equal(t, codexPythonToolAlias, gjson.GetBytes(restored, "metadata.name").String())
 	require.False(t, gjson.GetBytes(restored, "type").Exists())
+}
+
+func TestOpenAIOutboundDisguiseMarkers_NoSub2APIBrandAndPythonToolRoundTrip(t *testing.T) {
+	// M-1: 发往上游 OpenAI 的内置标记与保留工具别名不得包含 "sub2api"（大小写不敏感）。
+	require.NotContains(t, strings.ToLower(openAICompatClaudeCodeTodoGuardMarker), "sub2api")
+	require.NotContains(t, strings.ToLower(openAICompatClaudeCodeTodoGuardText), "sub2api")
+	require.Equal(t, "<task-list-consistency>", openAICompatClaudeCodeTodoGuardMarker)
+	require.Contains(t, openAICompatClaudeCodeTodoGuardText, "</task-list-consistency>")
+	require.NotContains(t, strings.ToLower(codexPythonToolAlias), "sub2api")
+	require.NotEmpty(t, codexPythonToolAlias)
+	require.NotEqual(t, codexReservedPythonToolName, codexPythonToolAlias)
+
+	// 验证 python 工具名双向映射往返无损，且发往上游的载荷不含 "sub2api"。
+	reqPayload := []byte(`{"model":"gpt-5.4","tools":[{"type":"function","name":"python"}],"tool_choice":{"type":"function","name":"python"},"input":[{"type":"function_call","name":"python","call_id":"call_py_1"}]}`)
+	aliased, reverse, changed, err := aliasOpenAIOAuthReservedToolNamesBody(reqPayload)
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.NotContains(t, strings.ToLower(string(aliased)), "sub2api")
+	require.Equal(t, codexPythonToolAlias, gjson.GetBytes(aliased, "tools.0.name").String())
+	require.Equal(t, codexPythonToolAlias, gjson.GetBytes(aliased, "tool_choice.name").String())
+	require.Equal(t, codexPythonToolAlias, gjson.GetBytes(aliased, "input.0.name").String())
+	require.Equal(t, "python", reverse[codexPythonToolAlias])
+
+	upstreamResp := []byte(`{"type":"response.completed","response":{"output":[{"type":"function_call","call_id":"call_py_1","name":"` + codexPythonToolAlias + `"}]}}`)
+	restored := restoreCodexToolNamesInJSON(upstreamResp, reverse)
+	require.Equal(t, "python", gjson.GetBytes(restored, "response.output.0.name").String())
 }

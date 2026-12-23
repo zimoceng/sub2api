@@ -1320,6 +1320,10 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				}
 				eventType, _, _ := parseOpenAIWSEventEnvelope(payload)
 				encOwnerRecorder.ObserveEvent(ctx, eventType, payload)
+				switch strings.TrimSpace(eventType) {
+				case "response.completed", "response.done", "response.incomplete", "response.failed":
+					encOwnerRecorder.Reset()
+				}
 				if eventType == "response.created" {
 					failureAccountSideEffectsApplied = false
 				}

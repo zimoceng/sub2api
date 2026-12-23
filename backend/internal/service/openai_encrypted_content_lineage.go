@@ -393,7 +393,7 @@ func (s *OpenAIGatewayService) stripSessionInvalidEncryptedContentLogged(
 //
 // 支持以下输出形态：
 //   - 直接 item 对象（{"type":"reasoning"|"compaction"|"compaction_summary","encrypted_content":"..."}）
-//   - SSE 事件 response.output_item.done（item）
+//   - SSE 事件 response.output_item.added / response.output_item.done（item）
 //   - 终态事件 response.completed / response.done / response.incomplete（response.output[] / output[]）
 //   - 非流式 Responses 与 /v1/responses/compact JSON（无顶层 type，查 output[] / response.output[] / item）
 //
@@ -446,7 +446,7 @@ func collectOpenAIResponseEncryptedContentDigestsRaw(payload []byte) []string {
 		return digests
 	}
 	switch rootType {
-	case "response.output_item.done":
+	case "response.output_item.added", "response.output_item.done":
 		appendItem(root.Get("item"))
 	case "response.completed", "response.done", "response.incomplete":
 		appendOutput(root.Get("response.output"))
@@ -528,9 +528,18 @@ func (r *openAIEncryptedContentOwnerRecorder) Observe(ctx context.Context, paylo
 
 func (r *openAIEncryptedContentOwnerRecorder) ObserveEvent(ctx context.Context, eventType string, payload []byte) {
 	switch strings.TrimSpace(eventType) {
-	case "response.output_item.done", "response.completed", "response.done", "response.incomplete":
+	case "response.output_item.added", "response.output_item.done", "response.completed", "response.done", "response.incomplete":
 		r.Observe(ctx, payload)
 	}
+}
+
+// Reset 清空单回合去重集合，供多回合长连接（如 WSv2 passthrough）在回合终态后重置，
+// 防止 seen map 随连接生命周期单调增长。
+func (r *openAIEncryptedContentOwnerRecorder) Reset() {
+	if r == nil {
+		return
+	}
+	r.seen = nil
 }
 
 func openAIForeignEncryptedContentDigests(digests []string, owners map[string]int64, targetOwnerID int64) map[string]struct{} {
@@ -564,6 +573,15 @@ func (s *OpenAIGatewayService) stripForeignOpenAIEncryptedContentRaw(
 	account *Account,
 	payload []byte,
 ) ([]byte, int, error) {
+	return s.stripForeignOpenAIEncryptedContentRawWithMetrics(ctx, account, payload, true)
+}
+
+func (s *OpenAIGatewayService) stripForeignOpenAIEncryptedContentRawWithMetrics(
+	ctx context.Context,
+	account *Account,
+	payload []byte,
+	recordMetric bool,
+) ([]byte, int, error) {
 	if s == nil || len(payload) == 0 || !bytes.Contains(payload, openAIEncryptedContentKeyBytes) {
 		return payload, 0, nil
 	}
@@ -588,7 +606,7 @@ func (s *OpenAIGatewayService) stripForeignOpenAIEncryptedContentRaw(
 	if err != nil {
 		return payload, 0, err
 	}
-	if strippedCount > 0 {
+	if strippedCount > 0 && recordMetric {
 		s.RecordOpenAIProactiveEncryptedContentStrip(strippedCount)
 	}
 	return strippedPayload, strippedCount, nil
@@ -603,7 +621,18 @@ func (s *OpenAIGatewayService) stripForeignOpenAIEncryptedContentLogged(
 	logKey string,
 	turn int,
 ) ([]byte, int) {
-	strippedPayload, strippedCount, stripErr := s.stripForeignOpenAIEncryptedContentRaw(ctx, account, payload)
+	return s.stripForeignOpenAIEncryptedContentLoggedWithMetrics(ctx, account, payload, logKey, turn, true)
+}
+
+func (s *OpenAIGatewayService) stripForeignOpenAIEncryptedContentLoggedWithMetrics(
+	ctx context.Context,
+	account *Account,
+	payload []byte,
+	logKey string,
+	turn int,
+	recordMetric bool,
+) ([]byte, int) {
+	strippedPayload, strippedCount, stripErr := s.stripForeignOpenAIEncryptedContentRawWithMetrics(ctx, account, payload, recordMetric)
 	if stripErr != nil {
 		accountID := int64(0)
 		if account != nil {
@@ -699,4 +728,47 @@ func (s *OpenAIGatewayService) stripForeignOpenAIEncryptedContentFromReplayItems
 		s.RecordOpenAIProactiveEncryptedContentStrip(strippedCount)
 	}
 	return next, strippedCount
+}
+
+// stripForeignOpenAIEncryptedContentForWSTurn 在 WS 单回合内同时对当前帧 payload 与主 replay
+// 序列执行跨账号密文主动预剥离，并可选同步清理 failover 镜像副本（镜像副本不计指标）。
+// 合并当前帧与主 replay 序列的实际剥离项数后，仅记录一次 proactive strip 事件，避免同回合
+// 既剥当前帧又剥 replay 时漏计 items 或重复计 event。
+func (s *OpenAIGatewayService) stripForeignOpenAIEncryptedContentForWSTurn(
+	ctx context.Context,
+	account *Account,
+	payload []byte,
+	logKey string,
+	turn int,
+	replayItems []json.RawMessage,
+	replayExists bool,
+	failoverMirrorItems []json.RawMessage,
+	failoverMirrorExists bool,
+) ([]byte, []json.RawMessage, []json.RawMessage, int) {
+	nextPayload := payload
+	nextReplay := replayItems
+	nextFailoverMirror := failoverMirrorItems
+
+	strippedPayload, strippedCurrent := s.stripForeignOpenAIEncryptedContentLoggedWithMetrics(
+		ctx, account, payload, logKey, turn, false,
+	)
+	if strippedCurrent > 0 {
+		nextPayload = strippedPayload
+	}
+	strippedReplay := 0
+	if replayExists {
+		nextReplay, strippedReplay = s.stripForeignOpenAIEncryptedContentFromReplayItemsWithMetrics(
+			ctx, account, replayItems, false,
+		)
+	}
+	if failoverMirrorExists {
+		nextFailoverMirror, _ = s.stripForeignOpenAIEncryptedContentFromReplayItemsWithMetrics(
+			ctx, account, failoverMirrorItems, false,
+		)
+	}
+	totalStripped := strippedCurrent + strippedReplay
+	if totalStripped > 0 {
+		s.RecordOpenAIProactiveEncryptedContentStrip(totalStripped)
+	}
+	return nextPayload, nextReplay, nextFailoverMirror, totalStripped
 }

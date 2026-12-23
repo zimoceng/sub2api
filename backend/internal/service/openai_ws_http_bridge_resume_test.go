@@ -122,8 +122,8 @@ func TestOpenAIWSHTTPBridgeLaterTurn429RetriesCurrentTurnOnReplacementAccount(t 
 		{
 			StatusCode: http.StatusOK,
 			Header: http.Header{
-				"Content-Type":          []string{"text/event-stream"},
-				openAIWSTurnStateHeader: []string{"old-account-state"},
+				"Content-Type":                              []string{"text/event-stream"},
+				http.CanonicalHeaderKey(openAIWSTurnStateHeader): []string{"old-account-state"},
 			},
 			Body: io.NopCloser(strings.NewReader(
 				"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_first\",\"output\":[{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"first-ok\"}]},{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"inspect\",\"arguments\":\"{}\"}],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n",
@@ -261,6 +261,7 @@ func TestOpenAIWSHTTPBridgeLaterTurn429RetriesCurrentTurnOnReplacementAccount(t 
 	require.Contains(t, string(upstream.bodies[2]), "second")
 	require.Equal(t, scopeCodexAccountIdentityValue(&nextAccount, 0, "session", "client-session"), gjson.GetBytes(upstream.bodies[2], "client_metadata.session_id").String())
 	require.Equal(t, scopeCodexAccountIdentityValue(&nextAccount, 0, "thread", "client-thread"), gjson.GetBytes(upstream.bodies[2], "client_metadata.thread_id").String())
+	require.Equal(t, "old-account-state", upstream.requests[1].Header.Get(openAIWSTurnStateHeader))
 	require.Empty(t, upstream.requests[2].Header.Get(openAIWSTurnStateHeader))
 }
 
@@ -431,4 +432,345 @@ func TestOpenAIWSHTTPBridgeDelegatedSessionCompactionDoesNotReplayOldWindowHisto
 	require.Contains(t, string(upstream.bodies[3]), "compacted-summary")
 	require.Contains(t, string(upstream.bodies[3]), "after-compaction")
 	require.Equal(t, scopedWindow1, gjson.Get(gjson.GetBytes(upstream.bodies[3], "client_metadata.x-codex-turn-metadata").String(), "window_id").String())
+}
+
+func TestOpenAIWSHTTPBridgeTurnStateNoCrossAccountLeakWithoutSessionID(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	cfg := &config.Config{}
+	cfg.Security.URLAllowlist.Enabled = false
+	cfg.Security.URLAllowlist.AllowInsecureHTTP = true
+	cfg.Gateway.OpenAIWS.Enabled = true
+	cfg.Gateway.OpenAIWS.OAuthEnabled = true
+	cfg.Gateway.OpenAIWS.ResponsesWebsocketsV2 = true
+	cfg.Gateway.OpenAIWS.ModeRouterV2Enabled = true
+	cfg.Gateway.OpenAIWS.ReadTimeoutSeconds = 3
+	cfg.Gateway.OpenAIWS.WriteTimeoutSeconds = 3
+
+	// Turn 1 on Account A returns x-codex-turn-state: blob-A.
+	// Turn 2 on Account A hits 429 and returns UpstreamFailoverError.
+	// Handler reuses the exact same gin.Context (c) to fail over to Account B.
+	// Client sent NO session-id header AND NO prompt_cache_key.
+	upstream := &httpUpstreamRecorder{responses: []*http.Response{
+		{
+			StatusCode: http.StatusOK,
+			Header: http.Header{
+				"Content-Type": []string{"text/event-stream"},
+				http.CanonicalHeaderKey(openAIWSTurnStateHeader): []string{"blob-A"},
+			},
+			Body: io.NopCloser(strings.NewReader(
+				"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_a1\",\"output\":[{\"id\":\"msg_a1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"turn1-a\"}]}],\"usage\":{\"input_tokens\":2,\"output_tokens\":1}}}\n\n",
+			)),
+		},
+		{
+			StatusCode: http.StatusTooManyRequests,
+			Header:     http.Header{"Retry-After": []string{"60"}},
+			Body:       io.NopCloser(strings.NewReader(`{"error":{"type":"usage_limit_reached","message":"rate limited on A"}}`)),
+		},
+		{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+			Body: io.NopCloser(strings.NewReader(
+				"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_b2\",\"output\":[{\"id\":\"msg_b2\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"turn2-b\"}]}],\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}\n\n",
+			)),
+		},
+	}}
+	svc := &OpenAIGatewayService{
+		cfg:              cfg,
+		httpUpstream:     upstream,
+		cache:            &stubGatewayCache{},
+		openaiWSResolver: NewOpenAIWSProtocolResolver(cfg),
+		toolCorrector:    NewCodexToolCorrector(),
+	}
+	accountA := &Account{
+		ID: 201, Name: "acc-a", Platform: PlatformOpenAI, Type: AccountTypeOAuth,
+		Status: StatusActive, Schedulable: true, Concurrency: 1,
+		Extra:       map[string]any{"openai_oauth_responses_websockets_v2_mode": OpenAIWSIngressModeHTTPBridge},
+		Credentials: map[string]any{"chatgpt_account_id": "chatgpt-a", "chatgpt_user_id": "user-a"},
+	}
+	accountB := *accountA
+	accountB.ID = 202
+	accountB.Name = "acc-b"
+	accountB.Credentials = map[string]any{"chatgpt_account_id": "chatgpt-b", "chatgpt_user_id": "user-b"}
+
+	serverErrCh := make(chan error, 1)
+	var sharedGinCtx *gin.Context
+	wsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			serverErrCh <- err
+			return
+		}
+		defer func() { _ = conn.CloseNow() }()
+
+		rec := httptest.NewRecorder()
+		ginCtx, _ := gin.CreateTestContext(rec)
+		ginCtx.Request = r.Clone(r.Context())
+		// Explicitly ensure no session-id / session_id / turn-state header from client.
+		ginCtx.Request.Header.Del("session-id")
+		ginCtx.Request.Header.Del("session_id")
+		ginCtx.Request.Header.Del(openAIWSTurnStateHeader)
+		sharedGinCtx = ginCtx
+
+		readCtx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+		_, firstMessage, readErr := conn.Read(readCtx)
+		cancel()
+		if readErr != nil {
+			serverErrCh <- readErr
+			return
+		}
+		proxyErr := svc.ProxyResponsesWebSocketFromClient(r.Context(), ginCtx, conn, accountA, "token-a", firstMessage, nil)
+		var failoverErr *UpstreamFailoverError
+		if !errors.As(proxyErr, &failoverErr) {
+			serverErrCh <- proxyErr
+			return
+		}
+		retryPayload, retryCurrentTurn := OpenAIWSCurrentTurnRetryPayload(proxyErr)
+		if !retryCurrentTurn || len(retryPayload) == 0 {
+			serverErrCh <- errors.New("missing current-turn retry payload")
+			return
+		}
+		serverErrCh <- svc.ProxyResponsesWebSocketFromClient(
+			r.Context(), ginCtx, conn, &accountB, "token-b", retryPayload, nil,
+		)
+	}))
+	defer wsServer.Close()
+
+	dialCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	clientConn, _, err := websocket.Dial(dialCtx, "ws"+strings.TrimPrefix(wsServer.URL, "http"), nil)
+	cancel()
+	require.NoError(t, err)
+	defer func() { _ = clientConn.CloseNow() }()
+
+	// Turn 1: no session-id, no prompt_cache_key.
+	writeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	require.NoError(t, clientConn.Write(writeCtx, websocket.MessageText, []byte(`{"type":"response.create","model":"gpt-5.4","input":[{"role":"user","content":"hello-1"}]}`)))
+	cancel()
+	readCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	_, msg1, err := clientConn.Read(readCtx)
+	cancel()
+	require.NoError(t, err)
+	require.Equal(t, "resp_a1", gjson.GetBytes(msg1, "response.id").String())
+
+	// Turn 2: no session-id, no prompt_cache_key -> hits 429 on A -> fails over to B.
+	writeCtx, cancel = context.WithTimeout(context.Background(), 3*time.Second)
+	require.NoError(t, clientConn.Write(writeCtx, websocket.MessageText, []byte(`{"type":"response.create","model":"gpt-5.4","previous_response_id":"resp_a1","input":[{"role":"user","content":"hello-2"}]}`)))
+	cancel()
+	readCtx, cancel = context.WithTimeout(context.Background(), 3*time.Second)
+	_, msg2, err := clientConn.Read(readCtx)
+	cancel()
+	require.NoError(t, err)
+	require.Equal(t, "resp_b2", gjson.GetBytes(msg2, "response.id").String())
+	_ = clientConn.Close(websocket.StatusNormalClosure, "done")
+
+	select {
+	case proxyErr := <-serverErrCh:
+		require.NoError(t, proxyErr)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for bridge failover completion")
+	}
+
+	require.Len(t, upstream.requests, 3)
+	require.Empty(t, upstream.requests[0].Header.Get(openAIWSTurnStateHeader), "Account A turn 1 must have no turn_state")
+	require.Equal(t, "blob-A", upstream.requests[1].Header.Get(openAIWSTurnStateHeader), "Account A turn 2 must carry its own blob-A")
+	require.Empty(t, upstream.requests[2].Header.Get(openAIWSTurnStateHeader), "Account B after failover must NEVER receive Account A's blob-A even without session-id")
+	require.NotNil(t, sharedGinCtx)
+	require.Empty(t, sharedGinCtx.Request.Header.Get(openAIWSTurnStateHeader), "shared gin.Context request header must never be mutated by http_bridge")
+
+	// Also verify proxyOpenAIWSHTTPBridgeTurn records turn-state provenance when session-id is present.
+	provRec := httptest.NewRecorder()
+	provCtx, _ := gin.CreateTestContext(provRec)
+	provCtx.Request = httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
+	provCtx.Request.Header.Set("session-id", "sess-prov-check")
+	provCtx.Set("api_key", &APIKey{ID: 77})
+	provUpstream := &httpUpstreamRecorder{resp: &http.Response{
+		StatusCode: http.StatusOK,
+		Header: http.Header{
+			"Content-Type": []string{"text/event-stream"},
+			http.CanonicalHeaderKey(openAIWSTurnStateHeader): []string{"blob-A-prov"},
+		},
+		Body: io.NopCloser(strings.NewReader(
+			"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_prov\",\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n",
+		)),
+	}}
+	provSvc := &OpenAIGatewayService{cfg: cfg, httpUpstream: provUpstream}
+	turnBody := []byte(`{"type":"response.create","model":"gpt-5.4","input":"hi"}`)
+	_, err = provSvc.proxyOpenAIWSHTTPBridgeTurn(
+		context.Background(), provCtx, accountA, "token-a", turnBody, len(turnBody),
+		"gpt-5.4", "", "", "", "", 1, nil, func([]byte) error { return nil },
+	)
+	require.NoError(t, err)
+
+	outboundForB := http.Header{}
+	outboundForB.Set(openAIWSTurnStateHeader, "blob-A-prov")
+	provSvc.guardOpenAICodexTurnStateEchoWithBody(provCtx, &accountB, outboundForB, turnBody)
+	require.Empty(t, outboundForB.Get(openAIWSTurnStateHeader), "provenance recorded by http_bridge must strip foreign turn-state on Account B")
+}
+
+func TestOpenAIWSHTTPBridgeHandshakeTurnStateNoCrossAccountLeakOnLaterTurnFailover(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	cases := []struct {
+		name               string
+		turn1Payload       string
+		turn1UpstreamState string
+		expectFallbackKey  string
+	}{
+		{
+			name:               "turn1_prompt_cache_key_preserved_when_turn2_omits_it",
+			turn1Payload:       `{"type":"response.create","model":"gpt-5.4","prompt_cache_key":"pck-ws-turn1","input":[{"role":"user","content":"hello-1"}]}`,
+			turn1UpstreamState: "blob-A-resp",
+			expectFallbackKey:  "pck-ws-turn1",
+		},
+		{
+			name:               "no_session_id_and_no_prompt_cache_key_cold_provenance",
+			turn1Payload:       `{"type":"response.create","model":"gpt-5.4","input":[{"role":"user","content":"hello-1"}]}`,
+			turn1UpstreamState: "",
+			expectFallbackKey:  "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &config.Config{}
+			cfg.Security.URLAllowlist.Enabled = false
+			cfg.Security.URLAllowlist.AllowInsecureHTTP = true
+			cfg.Gateway.OpenAIWS.Enabled = true
+			cfg.Gateway.OpenAIWS.OAuthEnabled = true
+			cfg.Gateway.OpenAIWS.ResponsesWebsocketsV2 = true
+			cfg.Gateway.OpenAIWS.ModeRouterV2Enabled = true
+			cfg.Gateway.OpenAIWS.ReadTimeoutSeconds = 3
+			cfg.Gateway.OpenAIWS.WriteTimeoutSeconds = 3
+
+			turn1Headers := http.Header{"Content-Type": []string{"text/event-stream"}}
+			if tc.turn1UpstreamState != "" {
+				turn1Headers.Set(openAIWSTurnStateHeader, tc.turn1UpstreamState)
+			}
+			upstream := &httpUpstreamRecorder{responses: []*http.Response{
+				{
+					StatusCode: http.StatusOK,
+					Header:     turn1Headers,
+					Body: io.NopCloser(strings.NewReader(
+						"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_a1\",\"output\":[{\"id\":\"msg_a1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"turn1-a\"}]}],\"usage\":{\"input_tokens\":2,\"output_tokens\":1}}}\n\n",
+					)),
+				},
+				{
+					StatusCode: http.StatusTooManyRequests,
+					Header:     http.Header{"Retry-After": []string{"30"}},
+					Body:       io.NopCloser(strings.NewReader(`{"error":{"type":"usage_limit_reached","message":"limit reached"}}`)),
+				},
+				{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+					Body: io.NopCloser(strings.NewReader(
+						"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_b2\",\"output\":[{\"id\":\"msg_b2\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"turn2-b\"}]}],\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}\n\n",
+					)),
+				},
+			}}
+			svc := &OpenAIGatewayService{
+				cfg:              cfg,
+				httpUpstream:     upstream,
+				cache:            &stubGatewayCache{},
+				openaiWSResolver: NewOpenAIWSProtocolResolver(cfg),
+				toolCorrector:    NewCodexToolCorrector(),
+			}
+			accountA := &Account{
+				ID: 301, Name: "acc-a", Platform: PlatformOpenAI, Type: AccountTypeOAuth,
+				Status: StatusActive, Schedulable: true, Concurrency: 1,
+				Extra:       map[string]any{"openai_oauth_responses_websockets_v2_mode": OpenAIWSIngressModeHTTPBridge},
+				Credentials: map[string]any{"chatgpt_account_id": "chatgpt-a", "chatgpt_user_id": "user-a"},
+			}
+			accountB := *accountA
+			accountB.ID = 302
+			accountB.Name = "acc-b"
+			accountB.Credentials = map[string]any{"chatgpt_account_id": "chatgpt-b", "chatgpt_user_id": "user-b"}
+
+			serverErrCh := make(chan error, 1)
+			var sharedGinCtx *gin.Context
+			wsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				conn, err := websocket.Accept(w, r, nil)
+				if err != nil {
+					serverErrCh <- err
+					return
+				}
+				defer func() { _ = conn.CloseNow() }()
+
+				rec := httptest.NewRecorder()
+				ginCtx, _ := gin.CreateTestContext(rec)
+				ginCtx.Request = r.Clone(r.Context())
+				ginCtx.Request.Header.Del("session-id")
+				ginCtx.Request.Header.Del("session_id")
+				ginCtx.Request.Header.Set(openAIWSTurnStateHeader, "client-handshake-blob-A")
+				ginCtx.Set("api_key", &APIKey{ID: 88})
+				sharedGinCtx = ginCtx
+
+				readCtx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+				_, firstMessage, readErr := conn.Read(readCtx)
+				cancel()
+				if readErr != nil {
+					serverErrCh <- readErr
+					return
+				}
+				proxyErr := svc.ProxyResponsesWebSocketFromClient(r.Context(), ginCtx, conn, accountA, "token-a", firstMessage, nil)
+				var failoverErr *UpstreamFailoverError
+				if !errors.As(proxyErr, &failoverErr) {
+					serverErrCh <- proxyErr
+					return
+				}
+				retryPayload, retryCurrentTurn := OpenAIWSCurrentTurnRetryPayload(proxyErr)
+				if !retryCurrentTurn || len(retryPayload) == 0 {
+					serverErrCh <- errors.New("missing current-turn retry payload")
+					return
+				}
+				serverErrCh <- svc.ProxyResponsesWebSocketFromClient(
+					r.Context(), ginCtx, conn, &accountB, "token-b", retryPayload, nil,
+				)
+			}))
+			defer wsServer.Close()
+
+			dialCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			clientConn, _, err := websocket.Dial(dialCtx, "ws"+strings.TrimPrefix(wsServer.URL, "http"), nil)
+			cancel()
+			require.NoError(t, err)
+			defer func() { _ = clientConn.CloseNow() }()
+
+			writeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			require.NoError(t, clientConn.Write(writeCtx, websocket.MessageText, []byte(tc.turn1Payload)))
+			cancel()
+			readCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_, msg1, err := clientConn.Read(readCtx)
+			cancel()
+			require.NoError(t, err)
+			require.Equal(t, "resp_a1", gjson.GetBytes(msg1, "response.id").String())
+
+			// Turn 2 omits prompt_cache_key and fails over from A to B.
+			writeCtx, cancel = context.WithTimeout(context.Background(), 3*time.Second)
+			require.NoError(t, clientConn.Write(writeCtx, websocket.MessageText, []byte(`{"type":"response.create","model":"gpt-5.4","previous_response_id":"resp_a1","input":[{"role":"user","content":"hello-2"}]}`)))
+			cancel()
+			readCtx, cancel = context.WithTimeout(context.Background(), 3*time.Second)
+			_, msg2, err := clientConn.Read(readCtx)
+			cancel()
+			require.NoError(t, err)
+			require.Equal(t, "resp_b2", gjson.GetBytes(msg2, "response.id").String())
+			_ = clientConn.Close(websocket.StatusNormalClosure, "done")
+
+			select {
+			case proxyErr := <-serverErrCh:
+				require.NoError(t, proxyErr)
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for bridge failover completion")
+			}
+
+			require.Len(t, upstream.requests, 3)
+			require.Equal(t, "client-handshake-blob-A", upstream.requests[0].Header.Get(openAIWSTurnStateHeader))
+			require.Empty(t, upstream.requests[2].Header.Get(openAIWSTurnStateHeader), "Account B after Turn 2 failover must NEVER inherit Account A's handshake x-codex-turn-state")
+			require.NotNil(t, sharedGinCtx)
+			require.Equal(t, "client-handshake-blob-A", sharedGinCtx.Request.Header.Get(openAIWSTurnStateHeader), "shared gin.Context header must remain unmutated")
+			if tc.expectFallbackKey != "" {
+				gotFallback, exists := sharedGinCtx.Get(openAICodexTurnStateBodyFallbackKey)
+				require.True(t, exists)
+				require.Equal(t, tc.expectFallbackKey, gotFallback, "Turn 2 omitting prompt_cache_key must not wipe Turn 1's fallback key")
+			}
+		})
+	}
 }

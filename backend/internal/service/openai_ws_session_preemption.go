@@ -95,7 +95,7 @@ func (s *OpenAIGatewayService) BeginOpenAIWSIngressSessionPreemptionWithClient(
 	if s != nil && s.cfg != nil && s.cfg.Gateway.OpenAIWS.ModeRouterV2Enabled && account != nil {
 		resolvedMode := account.ResolveOpenAIResponsesWebSocketV2Mode(s.cfg.Gateway.OpenAIWS.IngressModeDefault)
 		if resolvedMode == OpenAIWSIngressModePassthrough || resolvedMode == OpenAIWSIngressModeHTTPBridge ||
-			(resolvedMode != OpenAIWSIngressModeOff && (isOpenAIWSForceHTTPEnvEnabled() || s.cfg.Gateway.OpenAIWS.ForceHTTP)) {
+			(resolvedMode != OpenAIWSIngressModeOff && (isOpenAIWSForceHTTPEnvEnabled() || s.cfg.Gateway.OpenAIWS.ForceHTTP || account.IsOpenAIWSForceHTTPEnabled())) {
 			// These modes own their upstream transport and replay state per
 			// inbound connection. Sharing a sticky/cache identity does not mean
 			// a new connection should cancel an independent in-flight request.

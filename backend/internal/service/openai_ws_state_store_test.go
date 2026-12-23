@@ -329,6 +329,7 @@ type stubEncryptedContentOwnerGatewayCache struct {
 	lastGetDelta   time.Duration
 	bindErr        error
 	getErr         error
+	bindDelay      time.Duration
 	getDelay       time.Duration
 }
 
@@ -339,6 +340,21 @@ func newStubEncryptedContentOwnerGatewayCache() *stubEncryptedContentOwnerGatewa
 }
 
 func (c *stubEncryptedContentOwnerGatewayCache) BindEncryptedContentOwners(ctx context.Context, digests []string, ownerAccountID int64, _ time.Duration) error {
+	c.mu.Lock()
+	delay := c.bindDelay
+	c.mu.Unlock()
+	if delay > 0 {
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			c.mu.Lock()
+			c.lastBindCtxErr = ctx.Err()
+			c.mu.Unlock()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.bindCalls++
@@ -401,6 +417,7 @@ func TestOpenAIWSStateStore_EncryptedContentOwners_TwoTierBackfillAndTimeouts(t 
 	canceledCtx, cancel := context.WithCancel(context.Background())
 	cancel()
 	replicaA.BindEncryptedContentOwners(canceledCtx, []string{"d1", "d2", "d1"}, 101, time.Hour)
+	waitOpenAIWSStateStoreEncryptedOwnerPersistForTest(replicaA)
 
 	sharedCache.mu.Lock()
 	require.Equal(t, 1, sharedCache.bindCalls)
@@ -516,4 +533,81 @@ func TestOpenAIWSStateStore_EncryptedContentOwners_TTLExpiryCleanupAndFailOpen(t
 		require.True(t, hasNew1)
 		require.True(t, hasNew2)
 	})
+}
+
+func TestOpenAIWSStateStore_SessionTurnStateRejectsNonPositiveAccountID(t *testing.T) {
+	store := NewOpenAIWSStateStore(nil)
+
+	// L-1: accountID <= 0 必须返回空键且不写入、不读取、不串号。
+	require.Empty(t, openAIWSSessionTurnStateKey(7, 0, "sess_hash"))
+	require.Empty(t, openAIWSSessionTurnStateKey(7, -1, "sess_hash"))
+	require.NotEmpty(t, openAIWSSessionTurnStateKey(7, 1, "sess_hash"))
+
+	store.BindSessionTurnState(7, 0, "sess_hash", "bad-zero-state", time.Minute)
+	store.BindSessionTurnState(7, -5, "sess_hash", "bad-neg-state", time.Minute)
+
+	gotZero, okZero := store.GetSessionTurnState(7, 0, "sess_hash")
+	require.False(t, okZero)
+	require.Empty(t, gotZero)
+
+	gotNeg, okNeg := store.GetSessionTurnState(7, -5, "sess_hash")
+	require.False(t, okNeg)
+	require.Empty(t, gotNeg)
+
+	// 正常账号不受影响
+	store.BindSessionTurnState(7, 42, "sess_hash", "good-state-42", time.Minute)
+	store.DeleteSessionTurnState(7, 0, "sess_hash")
+	store.DeleteSessionTurnState(7, -5, "sess_hash")
+	gotGood, okGood := store.GetSessionTurnState(7, 42, "sess_hash")
+	require.True(t, okGood)
+	require.Equal(t, "good-state-42", gotGood)
+}
+
+func TestOpenAIWSStateStore_EncryptedContentOwners_AsyncPersistNonBlockingAndCanceledCtx(t *testing.T) {
+	// M-2: 慢速阻塞 Redis（300ms）下 BindEncryptedContentOwners 必须同步写 L1 并在 <20ms 返回，
+	// 同时在后台完成持久化，且请求 ctx 已取消时依然落盘成功。
+	slowCache := newStubEncryptedContentOwnerGatewayCache()
+	slowCache.bindDelay = 300 * time.Millisecond
+	store := NewOpenAIWSStateStore(slowCache)
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	started := time.Now()
+	store.BindEncryptedContentOwners(canceledCtx, []string{"async_d1", "async_d2"}, 303, time.Hour)
+	elapsed := time.Since(started)
+	require.Less(t, elapsed, 20*time.Millisecond, "BindEncryptedContentOwners must not block streaming hot path on slow Redis")
+
+	// L1 必须立刻可见（0 竞态）。
+	gotLocal := store.GetEncryptedContentOwners(context.Background(), []string{"async_d1", "async_d2"})
+	require.Equal(t, map[string]int64{"async_d1": 303, "async_d2": 303}, gotLocal)
+
+	// 等待后台有界异步任务完成，验证即使请求 ctx 已取消也成功落盘 Redis。
+	waitOpenAIWSStateStoreEncryptedOwnerPersistForTest(store)
+	slowCache.mu.Lock()
+	require.Equal(t, 1, slowCache.bindCalls)
+	require.NoError(t, slowCache.lastBindCtxErr)
+	require.Equal(t, int64(303), slowCache.owners["async_d1"])
+	require.Equal(t, int64(303), slowCache.owners["async_d2"])
+	slowCache.mu.Unlock()
+}
+
+func TestOpenAIWSStateStore_EncryptedContentOwners_MultiChunk80PlusDigests(t *testing.T) {
+	// H-2: 100 条 digest（> 64）跨副本冷 L1 读写 100% 命中，包含尾部 65-100 条。
+	sharedCache := newStubEncryptedContentOwnerGatewayCache()
+	replicaA := NewOpenAIWSStateStore(sharedCache)
+	replicaB := NewOpenAIWSStateStore(sharedCache)
+
+	digests := make([]string, 100)
+	for i := range digests {
+		digests[i] = fmt.Sprintf("chunk_digest_%03d", i)
+	}
+	replicaA.BindEncryptedContentOwners(context.Background(), digests, 505, time.Hour)
+	waitOpenAIWSStateStoreEncryptedOwnerPersistForTest(replicaA)
+
+	owners := replicaB.GetEncryptedContentOwners(context.Background(), digests)
+	require.Len(t, owners, 100)
+	for i, d := range digests {
+		require.Equal(t, int64(505), owners[d], "digest index %d (%s) must be resolved on cold replica", i, d)
+	}
 }

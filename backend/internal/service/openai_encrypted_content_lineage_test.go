@@ -400,11 +400,13 @@ func TestOpenAIEncryptedContentOwnerRecorder_SingleStreamDedup(t *testing.T) {
 
 	rec.ObserveEvent(context.Background(), "response.output_item.done", itemDone)
 	rec.ObserveEvent(context.Background(), "response.completed", completedSame)
+	waitOpenAIWSStateStoreEncryptedOwnerPersistForTest(svc.openaiWSStateStore)
 	sharedCache.mu.Lock()
 	require.Equal(t, 1, sharedCache.bindCalls, "same digest in output_item.done + response.completed must only write once")
 	sharedCache.mu.Unlock()
 
 	rec.ObserveEvent(context.Background(), "response.completed", completedWithNew)
+	waitOpenAIWSStateStoreEncryptedOwnerPersistForTest(svc.openaiWSStateStore)
 	sharedCache.mu.Lock()
 	require.Equal(t, 2, sharedCache.bindCalls)
 	require.Equal(t, []string{openAIEncryptedContentDigest("new-comp")}, sharedCache.lastBindArgs)
@@ -848,4 +850,309 @@ func TestProactiveEncryptedContentPreStrip_CursorChatCompletionsResponsesShape(t
 	snap := svc.SnapshotOpenAISessionContinuityMetrics()
 	require.Equal(t, int64(1), snap.ProactiveEncryptedStripEventsTotal)
 	require.Equal(t, int64(1), snap.ProactiveEncryptedStripItemsTotal)
+}
+
+func TestOpenAIEncryptedContentOwnerRecorder_OutputItemAddedCompactionAndReset(t *testing.T) {
+	// L-2: 仅在 response.output_item.added 中出现的 compaction 项必须正确提取并登记归属。
+	addedCompaction := []byte(`{"type":"response.output_item.added","output_index":0,"item":{"type":"compaction","id":"cmp_added_1","encrypted_content":"added-only-compaction-cipher"}}`)
+	expectedDigest := openAIEncryptedContentDigest("added-only-compaction-cipher")
+	require.Equal(t, []string{expectedDigest}, collectOpenAIResponseEncryptedContentDigestsRaw(addedCompaction))
+
+	sharedCache := newStubEncryptedContentOwnerGatewayCache()
+	stateStore := NewOpenAIWSStateStore(sharedCache)
+	svc := &OpenAIGatewayService{
+		cache:              sharedCache,
+		openaiWSStateStore: stateStore,
+	}
+	accA := newOpenAIAPIKeyAccountForPreStrip(91, false)
+	rec := openAIEncryptedContentOwnerRecorder{svc: svc, account: accA}
+
+	rec.ObserveEvent(context.Background(), "response.output_item.added", addedCompaction)
+	waitOpenAIWSStateStoreEncryptedOwnerPersistForTest(stateStore)
+	require.Equal(t, map[string]int64{expectedDigest: 91}, stateStore.GetEncryptedContentOwners(context.Background(), []string{expectedDigest}))
+	sharedCache.mu.Lock()
+	require.Equal(t, 1, sharedCache.bindCalls)
+	sharedCache.mu.Unlock()
+
+	// 同 turn 再次遇到同一 digest 会去重；调用 Reset()（模拟 WSv2 passthrough 终态重置）后 seen 清空，
+	// 防止超长连接 map 单调增长，且后续新 turn 可重新登记。
+	rec.ObserveEvent(context.Background(), "response.output_item.done", []byte(`{"type":"response.output_item.done","item":{"type":"compaction","id":"cmp_added_1","encrypted_content":"added-only-compaction-cipher"}}`))
+	waitOpenAIWSStateStoreEncryptedOwnerPersistForTest(stateStore)
+	sharedCache.mu.Lock()
+	require.Equal(t, 1, sharedCache.bindCalls)
+	sharedCache.mu.Unlock()
+
+	rec.Reset()
+	require.Nil(t, rec.seen)
+
+	rec.ObserveEvent(context.Background(), "response.output_item.added", addedCompaction)
+	waitOpenAIWSStateStoreEncryptedOwnerPersistForTest(stateStore)
+	sharedCache.mu.Lock()
+	require.Equal(t, 2, sharedCache.bindCalls)
+	sharedCache.mu.Unlock()
+}
+
+func TestProactiveEncryptedContentPreStrip_80TurnsColdL1CrossReplica(t *testing.T) {
+	// H-2: 80 轮跨副本冷 L1 切号必须 100% 主动预剥离全部 80 条外号密文，0 撞 400，且绝不污染全局会话黑名单。
+	sharedCache := newStubEncryptedContentOwnerGatewayCache()
+	replicaAStore := NewOpenAIWSStateStore(sharedCache)
+	replicaBStore := NewOpenAIWSStateStore(sharedCache)
+
+	accA := newOpenAIAPIKeyAccountForPreStrip(101, false)
+	accB := newOpenAIAPIKeyAccountForPreStrip(102, false)
+
+	upstreamA := &encryptedPreStripMockUpstream{}
+	svcReplicaA := &OpenAIGatewayService{
+		cfg:                &config.Config{},
+		cache:              sharedCache,
+		openaiWSStateStore: replicaAStore,
+		httpUpstream:       upstreamA,
+	}
+
+	const turns = 80
+	inputItems := make([]string, 0, turns+1)
+	for i := 0; i < turns; i++ {
+		cipher := fmt.Sprintf("cipher-80-turn-%03d", i)
+		itemType := "reasoning"
+		if i%10 == 9 {
+			itemType = "compaction"
+		}
+		respJSON := fmt.Sprintf(
+			`{"id":"resp_a_%03d","object":"response","status":"completed","output":[{"type":%q,"id":"item_%03d","encrypted_content":%q}],"usage":{"input_tokens":5,"output_tokens":2}}`,
+			i, itemType, i, cipher,
+		)
+		upstreamA.handler = func(_ *http.Request, _ []byte, accountID int64) (*http.Response, error) {
+			require.Equal(t, int64(101), accountID)
+			return makeJSONHTTPResponse(http.StatusOK, respJSON), nil
+		}
+		turnReq := []byte(fmt.Sprintf(`{"model":"gpt-5.4","stream":false,"input":[{"type":"message","role":"user","content":"turn %d"}]}`, i))
+		cA, _ := newOpenAIGinContextForPreStrip(http.MethodPost, "/v1/responses", turnReq)
+		_, err := svcReplicaA.Forward(context.Background(), cA, accA, turnReq)
+		require.NoError(t, err)
+
+		if itemType == "reasoning" {
+			inputItems = append(inputItems, fmt.Sprintf(`{"type":"reasoning","id":"item_%03d","encrypted_content":%q,"summary":[{"type":"summary_text","text":"s%d"}]}`, i, cipher, i))
+		} else {
+			inputItems = append(inputItems, fmt.Sprintf(`{"type":"compaction","id":"item_%03d","encrypted_content":%q}`, i, cipher))
+		}
+	}
+	waitOpenAIWSStateStoreEncryptedOwnerPersistForTest(replicaAStore)
+	inputItems = append(inputItems, `{"type":"message","role":"user","content":"turn 81 after failover"}`)
+
+	// Replica B 冷 L1 切到 Account B，一次性携带全部 80 条历史密文。
+	// Account B 对任何残留 encrypted_content 直接返 400。
+	upstreamB := &encryptedPreStripMockUpstream{}
+	upstreamB.handler = func(_ *http.Request, body []byte, accountID int64) (*http.Response, error) {
+		require.Equal(t, int64(102), accountID)
+		if bytes.Contains(body, []byte("encrypted_content")) {
+			return makeJSONHTTPResponse(http.StatusBadRequest, `{"error":{"code":"invalid_encrypted_content","message":"foreign ciphertext leaked"}}`), nil
+		}
+		return makeJSONHTTPResponse(http.StatusOK, `{"id":"resp_b_81","object":"response","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok-81"}]}],"usage":{"input_tokens":20,"output_tokens":5}}`), nil
+	}
+	svcReplicaB := &OpenAIGatewayService{
+		cfg:                &config.Config{},
+		cache:              sharedCache,
+		openaiWSStateStore: replicaBStore,
+		httpUpstream:       upstreamB,
+	}
+
+	req81Body := []byte(`{"model":"gpt-5.4","stream":false,"input":[` + strings.Join(inputItems, ",") + `]}`)
+	cB, recB := newOpenAIGinContextForPreStrip(http.MethodPost, "/v1/responses", req81Body)
+	_, err := svcReplicaB.Forward(context.Background(), cB, accB, req81Body)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, recB.Code)
+
+	upstreamB.mu.Lock()
+	require.Equal(t, 1, upstreamB.calls, "all 80 foreign ciphertexts must be proactively pre-stripped on cold L1 with zero 400s")
+	require.NotContains(t, string(upstreamB.bodies[0]), "encrypted_content")
+	require.Contains(t, string(upstreamB.bodies[0]), "turn 81 after failover")
+	upstreamB.mu.Unlock()
+
+	require.False(t, replicaBStore.HasAnySessionInvalidEncryptedContent(), "proactive pre-strip must never pollute session invalid blacklist")
+	snap := svcReplicaB.SnapshotOpenAISessionContinuityMetrics()
+	require.Equal(t, int64(1), snap.ProactiveEncryptedStripEventsTotal)
+	require.Equal(t, int64(turns), snap.ProactiveEncryptedStripItemsTotal)
+	require.Equal(t, int64(0), snap.ReactiveEncryptedStripEventsTotal)
+	require.Equal(t, int64(turns), snap.EncryptedStripItemsTotal)
+}
+
+func TestProactiveEncryptedContentPreStrip_WSTurnCombinesPayloadAndReplayMetrics(t *testing.T) {
+	// L-3: WS 单回合当前帧与主 replay 序列同时剥离不同外号密文时，精确合并累计 items，
+	// 镜像副本（failover mirror）同步剥离但不重复计指标，仅记录 1 次 proactive strip 事件。
+	stateStore := NewOpenAIWSStateStore(nil)
+	svc := &OpenAIGatewayService{openaiWSStateStore: stateStore}
+	accA := newOpenAIAPIKeyAccountForPreStrip(111, false)
+	accB := newOpenAIAPIKeyAccountForPreStrip(112, false)
+
+	stateStore.BindEncryptedContentOwners(
+		context.Background(),
+		[]string{
+			openAIEncryptedContentDigest("cur-foreign-1"),
+			openAIEncryptedContentDigest("replay-foreign-1"),
+			openAIEncryptedContentDigest("replay-foreign-2"),
+		},
+		openAIEncryptedContentOwnerID(accA),
+		time.Hour,
+	)
+
+	currentPayload := []byte(`{"type":"response.create","model":"gpt-5.4","input":[` +
+		`{"type":"reasoning","id":"rs_cur","encrypted_content":"cur-foreign-1"},` +
+		`{"type":"message","role":"user","content":"next"}]}`)
+	replayItems := []json.RawMessage{
+		json.RawMessage(`{"type":"reasoning","id":"rs_r1","encrypted_content":"replay-foreign-1"}`),
+		json.RawMessage(`{"type":"compaction","id":"cmp_r2","encrypted_content":"replay-foreign-2"}`),
+		json.RawMessage(`{"type":"message","role":"user","content":"turn 1"}`),
+	}
+	failoverMirror := []json.RawMessage{
+		json.RawMessage(`{"type":"reasoning","id":"rs_r1","encrypted_content":"replay-foreign-1"}`),
+		json.RawMessage(`{"type":"compaction","id":"cmp_r2","encrypted_content":"replay-foreign-2"}`),
+		json.RawMessage(`{"type":"message","role":"assistant","content":"ok"}`),
+	}
+
+	nextPayload, nextReplay, nextMirror, totalStripped := svc.stripForeignOpenAIEncryptedContentForWSTurn(
+		context.Background(),
+		accB,
+		currentPayload,
+		"ingress_ws_http_bridge_proactive_foreign_encrypted_strip",
+		2,
+		replayItems,
+		true,
+		failoverMirror,
+		true,
+	)
+
+	require.Equal(t, 3, totalStripped, "1 item in current payload + 2 items in primary replay sequence")
+	require.NotContains(t, string(nextPayload), "cur-foreign-1")
+	require.Len(t, nextReplay, 2)
+	require.NotContains(t, string(nextReplay[0]), "replay-foreign-1")
+	require.Len(t, nextMirror, 2)
+	require.NotContains(t, string(nextMirror[0]), "replay-foreign-1")
+
+	snap := svc.SnapshotOpenAISessionContinuityMetrics()
+	require.Equal(t, int64(1), snap.ProactiveEncryptedStripEventsTotal, "must record exactly one event for the combined turn")
+	require.Equal(t, int64(3), snap.ProactiveEncryptedStripItemsTotal, "must count 1+2=3 items without double-counting failover mirror")
+	require.Equal(t, int64(1), snap.EncryptedStripEventsTotal)
+	require.Equal(t, int64(3), snap.EncryptedStripItemsTotal)
+}
+
+func TestProactiveEncryptedContentPreStrip_EndToEndAnthropicMessages(t *testing.T) {
+	// M-4: /v1/messages (ForwardAsAnthropic) 流式与非流式双路径：
+	// Account A 签发 reasoning encrypted_content（映射为 thinking.signature）->
+	// 切到 Account B 时主动预剥离他号密文并计入 proactive strip 指标 ->
+	// 切回 Account A 时完整保留。
+	for _, tc := range []struct {
+		name         string
+		clientStream bool
+		cipher       string
+	}{
+		{name: "streaming", clientStream: true, cipher: "anthropic-cipher-stream-A"},
+		{name: "buffered_non_streaming", clientStream: false, cipher: "anthropic-cipher-buffered-A"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sharedCache := newStubEncryptedContentOwnerGatewayCache()
+			stateStore := NewOpenAIWSStateStore(sharedCache)
+			upstream := &encryptedPreStripMockUpstream{}
+			svc := &OpenAIGatewayService{
+				cfg:                &config.Config{},
+				cache:              sharedCache,
+				openaiWSStateStore: stateStore,
+				httpUpstream:       upstream,
+			}
+
+			accA := newOpenAIAPIKeyAccountForPreStrip(150, false)
+			accA.Extra = map[string]any{"openai_responses_supported": true}
+			accB := newOpenAIAPIKeyAccountForPreStrip(160, false)
+			accB.Extra = map[string]any{"openai_responses_supported": true}
+
+			// Step 1: Account A issues reasoning encrypted_content via /v1/messages.
+			sseFromA := "" +
+				"event: response.output_item.added\n" +
+				"data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_m1\"}}\n\n" +
+				"event: response.reasoning_summary_text.delta\n" +
+				"data: {\"type\":\"response.reasoning_summary_text.delta\",\"output_index\":0,\"summary_index\":0,\"delta\":\"plan\"}\n\n" +
+				"event: response.reasoning_summary_text.done\n" +
+				"data: {\"type\":\"response.reasoning_summary_text.done\",\"output_index\":0,\"summary_index\":0,\"text\":\"plan\"}\n\n" +
+				"event: response.output_item.done\n" +
+				fmt.Sprintf("data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_m1\",\"status\":\"completed\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"plan\"}],\"encrypted_content\":%q}}\n\n", tc.cipher) +
+				"event: response.completed\n" +
+				fmt.Sprintf("data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_m1\",\"model\":\"gpt-5.4\",\"status\":\"completed\",\"output\":[{\"type\":\"reasoning\",\"id\":\"rs_m1\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"plan\"}],\"encrypted_content\":%q},{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"done\"}]}],\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}}\n\n", tc.cipher)
+
+			upstream.handler = func(_ *http.Request, _ []byte, accountID int64) (*http.Response, error) {
+				require.Equal(t, int64(150), accountID)
+				return makeSSEHTTPResponse(http.StatusOK, sseFromA), nil
+			}
+			req1 := []byte(fmt.Sprintf(`{"model":"claude-sonnet-4-5","max_tokens":1024,"stream":%v,"messages":[{"role":"user","content":"first question"}]}`, tc.clientStream))
+			c1, rec1 := newOpenAIGinContextForPreStrip(http.MethodPost, "/v1/messages", req1)
+			_, err := svc.ForwardAsAnthropic(context.Background(), c1, accA, req1, "", "gpt-5.4")
+			require.NoError(t, err)
+			require.Equal(t, http.StatusOK, rec1.Code)
+			require.Contains(t, rec1.Body.String(), tc.cipher, "Anthropic client must receive thinking.signature mapped from encrypted_content")
+
+			digest := openAIEncryptedContentDigest(tc.cipher)
+			require.Equal(t, map[string]int64{digest: 150}, stateStore.GetEncryptedContentOwners(context.Background(), []string{digest}))
+
+			// Step 2: Turn 2 switches to Account B carrying thinking.signature -> must proactively pre-strip before upstream send.
+			req2 := []byte(fmt.Sprintf(`{"model":"claude-sonnet-4-5","max_tokens":1024,"stream":%v,"messages":[`+
+				`{"role":"user","content":"first question"},`+
+				`{"role":"assistant","content":[{"type":"thinking","thinking":"plan","signature":%q},{"type":"text","text":"done"}]},`+
+				`{"role":"user","content":"second question"}`+
+				`]}`, tc.clientStream, tc.cipher))
+
+			upstream.mu.Lock()
+			upstream.bodies = nil
+			upstream.calls = 0
+			upstream.mu.Unlock()
+			upstream.handler = func(_ *http.Request, body []byte, accountID int64) (*http.Response, error) {
+				require.Equal(t, int64(160), accountID)
+				if len(collectOpenAIEncryptedContentDigestsRaw(body)) > 0 {
+					return makeJSONHTTPResponse(http.StatusBadRequest, `{"error":{"code":"invalid_encrypted_content","message":"cannot decrypt"}}`), nil
+				}
+				sseOK := "event: response.completed\n" +
+					"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_m2\",\"model\":\"gpt-5.4\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok-from-B\"}]}],\"usage\":{\"input_tokens\":12,\"output_tokens\":4}}}\n\n"
+				return makeSSEHTTPResponse(http.StatusOK, sseOK), nil
+			}
+			c2, rec2 := newOpenAIGinContextForPreStrip(http.MethodPost, "/v1/messages", req2)
+			_, err = svc.ForwardAsAnthropic(context.Background(), c2, accB, req2, "", "gpt-5.4")
+			require.NoError(t, err)
+			require.Equal(t, http.StatusOK, rec2.Code)
+
+			upstream.mu.Lock()
+			require.Equal(t, 1, upstream.calls)
+			require.NotContains(t, string(upstream.bodies[0]), tc.cipher)
+			require.NotContains(t, gjson.GetBytes(upstream.bodies[0], "input").Raw, "encrypted_content")
+			require.Contains(t, string(upstream.bodies[0]), "second question")
+			upstream.mu.Unlock()
+
+			require.False(t, stateStore.HasAnySessionInvalidEncryptedContent(), "proactive strip on /v1/messages must not blacklist session")
+			snap := svc.SnapshotOpenAISessionContinuityMetrics()
+			require.Equal(t, int64(1), snap.ProactiveEncryptedStripEventsTotal)
+			require.Equal(t, int64(1), snap.ProactiveEncryptedStripItemsTotal)
+
+			// Step 3: Switching back to Account A (with full replay / no previous_response_id trim)
+			// preserves Account A's own encrypted_content intact and does not increment strip metrics.
+			upstream.mu.Lock()
+			upstream.bodies = nil
+			upstream.calls = 0
+			upstream.mu.Unlock()
+			upstream.handler = func(_ *http.Request, _ []byte, accountID int64) (*http.Response, error) {
+				require.Equal(t, int64(150), accountID)
+				sseOK := "event: response.completed\n" +
+					"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_m3\",\"model\":\"gpt-5.4\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok-from-A\"}]}],\"usage\":{\"input_tokens\":12,\"output_tokens\":4}}}\n\n"
+				return makeSSEHTTPResponse(http.StatusOK, sseOK), nil
+			}
+			c3, rec3 := newOpenAIGinContextForPreStrip(http.MethodPost, "/v1/messages", req2)
+			_, err = svc.ForwardAsAnthropic(context.Background(), c3, accA, req2, "return-to-issuer-full-replay", "gpt-5.4")
+			require.NoError(t, err)
+			require.Equal(t, http.StatusOK, rec3.Code)
+
+			upstream.mu.Lock()
+			require.Equal(t, 1, upstream.calls)
+			require.Contains(t, string(upstream.bodies[0]), tc.cipher, "returning to issuer Account A must preserve encrypted_content")
+			upstream.mu.Unlock()
+
+			snapAfterReturn := svc.SnapshotOpenAISessionContinuityMetrics()
+			require.Equal(t, int64(1), snapAfterReturn.ProactiveEncryptedStripEventsTotal)
+			require.Equal(t, int64(1), snapAfterReturn.ProactiveEncryptedStripItemsTotal)
+		})
+	}
 }

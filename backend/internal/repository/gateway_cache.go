@@ -618,7 +618,8 @@ func (c *gatewayCache) MarkLiveCallClosed(ctx context.Context, callHash string, 
 
 const (
 	openAIEncryptedContentOwnerPrefix       = "openai:enc_owner:"
-	openAIEncryptedContentOwnerMaxBatch     = 64
+	openAIEncryptedContentOwnerBatchSize    = 64
+	openAIEncryptedContentOwnerMaxDigests   = 512
 	openAIEncryptedContentOwnerDefaultTTL   = 2 * time.Hour
 	openAIEncryptedContentOwnerWriteTimeout = 2 * time.Second
 	openAIEncryptedContentOwnerReadTimeout  = 500 * time.Millisecond
@@ -628,14 +629,28 @@ func normalizeEncryptedContentOwnerDigests(digests []string) []string {
 	if len(digests) == 0 {
 		return nil
 	}
-	limit := len(digests)
-	if limit > openAIEncryptedContentOwnerMaxBatch {
-		limit = openAIEncryptedContentOwnerMaxBatch
+	if len(digests) <= openAIEncryptedContentOwnerMaxDigests {
+		seen := make(map[string]struct{}, len(digests))
+		out := make([]string, 0, len(digests))
+		for _, raw := range digests {
+			digest := strings.TrimSpace(raw)
+			if digest == "" {
+				continue
+			}
+			if _, dup := seen[digest]; dup {
+				continue
+			}
+			seen[digest] = struct{}{}
+			out = append(out, digest)
+		}
+		return out
 	}
-	seen := make(map[string]struct{}, limit)
-	out := make([]string, 0, limit)
-	for _, raw := range digests {
-		digest := strings.TrimSpace(raw)
+	// 输入超过单次安全护栏时从尾部反向去重，优先保留最新的 512 条（最新推理/compaction 最关键），
+	// 再反转为原时间顺序，同时保证内存与扫描严格有界。
+	seen := make(map[string]struct{}, openAIEncryptedContentOwnerMaxDigests)
+	out := make([]string, 0, openAIEncryptedContentOwnerMaxDigests)
+	for i := len(digests) - 1; i >= 0; i-- {
+		digest := strings.TrimSpace(digests[i])
 		if digest == "" {
 			continue
 		}
@@ -644,9 +659,12 @@ func normalizeEncryptedContentOwnerDigests(digests []string) []string {
 		}
 		seen[digest] = struct{}{}
 		out = append(out, digest)
-		if len(out) >= openAIEncryptedContentOwnerMaxBatch {
+		if len(out) >= openAIEncryptedContentOwnerMaxDigests {
 			break
 		}
+	}
+	for l, r := 0, len(out)-1; l < r; l, r = l+1, r-1 {
+		out[l], out[r] = out[r], out[l]
 	}
 	return out
 }
@@ -668,17 +686,25 @@ func (c *gatewayCache) BindEncryptedContentOwners(ctx context.Context, digests [
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	var cancel context.CancelFunc
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		ctx, cancel = context.WithTimeout(ctx, openAIEncryptedContentOwnerWriteTimeout)
-		defer cancel()
+	// 无条件封顶写超时，防止调用方携带 10 分钟长请求 deadline 绕过保护；
+	// 若调用方 deadline 更短，context.WithTimeout 会自动保留更早的 deadline。
+	ctx, cancel := context.WithTimeout(ctx, openAIEncryptedContentOwnerWriteTimeout)
+	defer cancel()
+
+	for start := 0; start < len(normalized); start += openAIEncryptedContentOwnerBatchSize {
+		end := start + openAIEncryptedContentOwnerBatchSize
+		if end > len(normalized) {
+			end = len(normalized)
+		}
+		pipe := c.rdb.Pipeline()
+		for _, digest := range normalized[start:end] {
+			pipe.Set(ctx, openAIEncryptedContentOwnerPrefix+digest, ownerAccountID, ttl)
+		}
+		if _, err := pipe.Exec(ctx); err != nil {
+			return err
+		}
 	}
-	pipe := c.rdb.Pipeline()
-	for _, digest := range normalized {
-		pipe.Set(ctx, openAIEncryptedContentOwnerPrefix+digest, ownerAccountID, ttl)
-	}
-	_, err := pipe.Exec(ctx)
-	return err
+	return nil
 }
 
 func (c *gatewayCache) GetEncryptedContentOwners(ctx context.Context, digests []string) (map[string]int64, error) {
@@ -695,46 +721,52 @@ func (c *gatewayCache) GetEncryptedContentOwners(ctx context.Context, digests []
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	var cancel context.CancelFunc
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		ctx, cancel = context.WithTimeout(ctx, openAIEncryptedContentOwnerReadTimeout)
-		defer cancel()
-	}
-	keys := make([]string, len(normalized))
-	for i, digest := range normalized {
-		keys[i] = openAIEncryptedContentOwnerPrefix + digest
-	}
-	values, err := c.rdb.MGet(ctx, keys...).Result()
-	if err != nil {
-		return nil, err
-	}
+	// 无条件封顶读超时，防止调用方携带长请求 deadline 绕过 500ms 读保护。
+	ctx, cancel := context.WithTimeout(ctx, openAIEncryptedContentOwnerReadTimeout)
+	defer cancel()
+
 	var result map[string]int64
-	for i, rawVal := range values {
-		if rawVal == nil || i >= len(normalized) {
-			continue
+	for start := 0; start < len(normalized); start += openAIEncryptedContentOwnerBatchSize {
+		end := start + openAIEncryptedContentOwnerBatchSize
+		if end > len(normalized) {
+			end = len(normalized)
 		}
-		var ownerID int64
-		switch v := rawVal.(type) {
-		case string:
-			parsed, parseErr := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
-			if parseErr == nil {
-				ownerID = parsed
+		chunk := normalized[start:end]
+		keys := make([]string, len(chunk))
+		for i, digest := range chunk {
+			keys[i] = openAIEncryptedContentOwnerPrefix + digest
+		}
+		values, err := c.rdb.MGet(ctx, keys...).Result()
+		if err != nil {
+			return result, err
+		}
+		for i, rawVal := range values {
+			if rawVal == nil || i >= len(chunk) {
+				continue
 			}
-		case []byte:
-			parsed, parseErr := strconv.ParseInt(strings.TrimSpace(string(v)), 10, 64)
-			if parseErr == nil {
-				ownerID = parsed
+			var ownerID int64
+			switch v := rawVal.(type) {
+			case string:
+				parsed, parseErr := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+				if parseErr == nil {
+					ownerID = parsed
+				}
+			case []byte:
+				parsed, parseErr := strconv.ParseInt(strings.TrimSpace(string(v)), 10, 64)
+				if parseErr == nil {
+					ownerID = parsed
+				}
+			case int64:
+				ownerID = v
 			}
-		case int64:
-			ownerID = v
+			if ownerID <= 0 {
+				continue
+			}
+			if result == nil {
+				result = make(map[string]int64, len(normalized))
+			}
+			result[chunk[i]] = ownerID
 		}
-		if ownerID <= 0 {
-			continue
-		}
-		if result == nil {
-			result = make(map[string]int64, len(normalized))
-		}
-		result[normalized[i]] = ownerID
 	}
 	return result, nil
 }

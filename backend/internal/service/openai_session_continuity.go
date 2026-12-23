@@ -1130,8 +1130,6 @@ type openAISessionContinuityCoordinator struct {
 	failoverSwitchTotal                atomic.Int64
 	cacheColdStartTokensOnSwitch       atomic.Int64
 	switchObservedResponses            atomic.Int64
-	encryptedStripEventsTotal          atomic.Int64
-	encryptedStripItemsTotal           atomic.Int64
 	proactiveEncryptedStripEventsTotal atomic.Int64
 	proactiveEncryptedStripItemsTotal  atomic.Int64
 	reactiveEncryptedStripEventsTotal  atomic.Int64
@@ -1196,8 +1194,6 @@ func (c *openAISessionContinuityCoordinator) recordProactiveEncryptedStrip(items
 	}
 	c.proactiveEncryptedStripEventsTotal.Add(1)
 	c.proactiveEncryptedStripItemsTotal.Add(int64(itemsStripped))
-	c.encryptedStripEventsTotal.Add(1)
-	c.encryptedStripItemsTotal.Add(int64(itemsStripped))
 }
 
 func (c *openAISessionContinuityCoordinator) recordEncryptedStrip(itemsStripped int) {
@@ -1206,8 +1202,6 @@ func (c *openAISessionContinuityCoordinator) recordEncryptedStrip(itemsStripped 
 	}
 	c.reactiveEncryptedStripEventsTotal.Add(1)
 	c.reactiveEncryptedStripItemsTotal.Add(int64(itemsStripped))
-	c.encryptedStripEventsTotal.Add(1)
-	c.encryptedStripItemsTotal.Add(int64(itemsStripped))
 }
 
 func (c *openAISessionContinuityCoordinator) recordDrainTokens(totalTokens int64) {

@@ -377,6 +377,17 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	// 改写全部完成后、构建上游请求前最后一次改写 body。
 	responsesBody = ollamaCloudClampResponsesMaxOutputTokensBody(account, upstreamModel, responsesBody)
 
+	// 事前主动预剥离（Milestone 2）：当 /v1/messages 转换后的 Responses 请求携带由其他 OpenAI
+	// 账号签发的 encrypted_content（例如 thinking.signature 映射的 reasoning.encrypted_content），
+	// 在发往上游前主动剥离，避免跨号切换撞 400。
+	if account != nil && account.IsOpenAI() {
+		if strippedBody, strippedCount := s.stripForeignOpenAIEncryptedContentLogged(
+			ctx, account, responsesBody, "http_messages_proactive_foreign_encrypted_strip", 1,
+		); strippedCount > 0 {
+			responsesBody = strippedBody
+		}
+	}
+
 	// 5. Get access token
 	token, _, err := s.getRequestCredential(ctx, c, account)
 	if err != nil {
@@ -874,6 +885,11 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 	recordPrior := func(event *apicompat.ResponsesStreamEvent) {
 		prior.record(event)
 	}
+	reqCtx := context.Background()
+	if c != nil && c.Request != nil {
+		reqCtx = c.Request.Context()
+	}
+	encOwnerRecorder := openAIEncryptedContentOwnerRecorder{svc: s, account: account}
 
 	scanner := s.newUpstreamSSEScanner(resp.Body)
 
@@ -957,6 +973,7 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 					outputSlots.Observe([]byte(payload))
 					var event apicompat.ResponsesStreamEvent
 					if err := json.Unmarshal([]byte(payload), &event); err == nil {
+						encOwnerRecorder.ObserveEvent(reqCtx, event.Type, []byte(payload))
 						s.parseSSEUsageBytesWithType([]byte(payload), event.Type, &usage)
 						acc.ProcessEvent(&event)
 						recordPrior(&event)
@@ -1007,6 +1024,7 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 				)
 				continue
 			}
+			encOwnerRecorder.ObserveEvent(reqCtx, event.Type, []byte(payload))
 			s.parseSSEUsageBytesWithType([]byte(payload), event.Type, &usage)
 
 			acc.ProcessEvent(&event)
@@ -1089,6 +1107,11 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 	if observer == nil {
 		observer = beginUpstreamResponseModelObservation(c)
 	}
+	reqCtx := context.Background()
+	if c != nil && c.Request != nil {
+		reqCtx = c.Request.Context()
+	}
+	encOwnerRecorder := openAIEncryptedContentOwnerRecorder{svc: s, account: account}
 
 	// resultWithUsage builds the final result snapshot.
 	resultWithUsage := func() *OpenAIForwardResult {
@@ -1164,6 +1187,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 			return false
 		}
 		observer.ObserveOpenAI([]byte(payload), event.Type)
+		encOwnerRecorder.ObserveEvent(reqCtx, event.Type, []byte(payload))
 		s.parseSSEUsageBytesWithType([]byte(payload), event.Type, &usage)
 
 		eventType := strings.TrimSpace(event.Type)

@@ -119,9 +119,11 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 	forceHTTPBridge := account.Platform == PlatformGrok ||
 		(s.pluginManager != nil && s.pluginManager.ShouldRouteOpenAIOAuth(account))
 	modeRouterV2Enabled := s != nil && s.cfg != nil && s.cfg.Gateway.OpenAIWS.ModeRouterV2Enabled
-	globalForceHTTP := wsDecision.Reason == "global_force_http" ||
+	effectiveForceHTTP := wsDecision.Reason == "global_force_http" ||
+		wsDecision.Reason == "account_force_http" ||
 		isOpenAIWSForceHTTPEnvEnabled() ||
-		(s != nil && s.cfg != nil && s.cfg.Gateway.OpenAIWS.ForceHTTP)
+		(s != nil && s.cfg != nil && s.cfg.Gateway.OpenAIWS.ForceHTTP) ||
+		account.IsOpenAIWSForceHTTPEnabled()
 	ingressMode := OpenAIWSIngressModeCtxPool
 	if modeRouterV2Enabled && !forceHTTPBridge {
 		ingressMode = account.ResolveOpenAIResponsesWebSocketV2Mode(s.cfg.Gateway.OpenAIWS.IngressModeDefault)
@@ -134,7 +136,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		}
 		switch ingressMode {
 		case OpenAIWSIngressModePassthrough:
-			if globalForceHTTP {
+			if effectiveForceHTTP {
 				forceHTTPBridge = true
 				break
 			}
@@ -167,7 +169,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		case OpenAIWSIngressModeHTTPBridge:
 			forceHTTPBridge = true
 		case OpenAIWSIngressModeCtxPool, OpenAIWSIngressModeShared, OpenAIWSIngressModeDedicated:
-			if globalForceHTTP {
+			if effectiveForceHTTP {
 				forceHTTPBridge = true
 			}
 		default:
@@ -365,6 +367,9 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				return openAIWSClientPayload{}, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket request payload", setErr)
 			}
 			normalized = next
+		}
+		if extractOpenAICodexTurnStatePromptCacheKey(normalized) != "" {
+			rememberOpenAICodexTurnStateBodyFallback(c, normalized)
 		}
 		accountIdentitySourceRaw := append([]byte(nil), normalized...)
 		accountScopedPayload, accountScoped, scopeErr := applyCodexAccountIdentityClientMetadataRaw(normalized, codexAccountIdentitySource(c, account), getAPIKeyIDFromContext(c), codexClientSessionID(c))
@@ -648,6 +653,9 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		bridgeLastResponseID := ""
 		var bridgeAccountFailoverInput []json.RawMessage
 		bridgeAccountFailoverInputExists := false
+		// bridgeTurnState 严格限定于当前连接与当前账号的 http_bridge 回合循环，
+		// 显式透传给单次上游请求构造器，绝不原地写入跨 failover 共享的 c.Request.Header。
+		bridgeTurnState := ""
 		for turn := 1; ; turn++ {
 			if turn > 1 && hooks != nil && hooks.BeforeRequest != nil {
 				if err := hooks.BeforeRequest(turn, currentBridgePayload.rawForHash, currentBridgePayload.originalModel); err != nil {
@@ -658,9 +666,6 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				if err := hooks.BeforeTurn(turn); err != nil {
 					return err
 				}
-			}
-			if turnState != "" && c != nil && c.Request != nil {
-				c.Request.Header.Set(openAIWSTurnStateHeader, turnState)
 			}
 			if c != nil && sessionHash != "" {
 				c.Set(openAIWSIngressSessionHashContextKey, sessionHash)
@@ -700,32 +705,22 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				)
 			}
 			// 事前主动预剥离：剥离已知由其他 OpenAI 账号签发的 encrypted_content，
-			// 实现跨号切换零撞 400；同步剥离 replay 序列以保持前缀一致。
-			strippedProactiveCount := 0
-			if strippedPayload, strippedCount := s.stripForeignOpenAIEncryptedContentLogged(
-				ctx, account, currentBridgePayload.payloadRaw, "ingress_ws_http_bridge_proactive_foreign_encrypted_strip", turn,
-			); strippedCount > 0 {
-				currentBridgePayload.payloadRaw = strippedPayload
-				currentBridgePayload.payloadBytes = len(strippedPayload)
-				strippedProactiveCount += strippedCount
-			}
-			if bridgeReplayInputExists {
-				nextReplay, strippedReplay := s.stripForeignOpenAIEncryptedContentFromReplayItemsWithMetrics(
-					ctx, account, bridgeReplayInput, strippedProactiveCount == 0,
-				)
-				if strippedReplay > 0 {
-					bridgeReplayInput = nextReplay
-					strippedProactiveCount += strippedReplay
-				}
-			}
-			if bridgeAccountFailoverInputExists {
-				nextFailover, strippedFailover := s.stripForeignOpenAIEncryptedContentFromReplayItemsWithMetrics(
-					ctx, account, bridgeAccountFailoverInput, strippedProactiveCount == 0,
-				)
-				if strippedFailover > 0 {
-					bridgeAccountFailoverInput = nextFailover
-				}
-			}
+			// 实现跨号切换零撞 400；同步剥离 replay 序列以保持前缀一致，合并计入一次指标。
+			nextBridgePayload, nextReplay, nextFailover, _ := s.stripForeignOpenAIEncryptedContentForWSTurn(
+				ctx,
+				account,
+				currentBridgePayload.payloadRaw,
+				"ingress_ws_http_bridge_proactive_foreign_encrypted_strip",
+				turn,
+				bridgeReplayInput,
+				bridgeReplayInputExists,
+				bridgeAccountFailoverInput,
+				bridgeAccountFailoverInputExists,
+			)
+			currentBridgePayload.payloadRaw = nextBridgePayload
+			currentBridgePayload.payloadBytes = len(nextBridgePayload)
+			bridgeReplayInput = nextReplay
+			bridgeAccountFailoverInput = nextFailover
 			// 剥离本会话已知失效的加密项，阻断同一失效密文随历史反复触发上游拒绝。
 			// 历史序列须同步剥离，否则与已剥离的当前 input 项错位，prefix 复用失配。
 			if invalidDigests := s.sessionInvalidEncryptedContentDigests(groupID, sessionHash); len(invalidDigests) > 0 {
@@ -860,7 +855,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				reserve:  history.reserve,
 				disabled: !cacheTurn,
 			}
-			result, bridgeErr := s.proxyOpenAIWSHTTPBridgeTurn(
+			result, bridgeErr := s.proxyOpenAIWSHTTPBridgeTurnWithTurnState(
 				ctx,
 				c,
 				account,
@@ -872,6 +867,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				currentBridgePayload.imageSizeTier,
 				currentBridgePayload.imageInputSize,
 				grokCacheIdentity,
+				bridgeTurnState,
 				turn,
 				collector,
 				writeClientMessage,
@@ -941,10 +937,11 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				}
 			}
 			history.budget.LogSize(openAIWSLegacyBridgeHistoryPath)
-			if bridgeTurnState := strings.TrimSpace(result.ResponseHeaders.Get(openAIWSTurnStateHeader)); bridgeTurnState != "" {
+			if nextTurnState := strings.TrimSpace(result.ResponseHeaders.Get(openAIWSTurnStateHeader)); nextTurnState != "" {
 				// Follow-up turns on this bridge retain their own upstream state;
-				// publishing it by session hash would leak it to independent bridges.
-				turnState = bridgeTurnState
+				// publishing it by session hash would leak it to independent bridges,
+				// and mutating c.Request.Header would leak it across failover accounts.
+				bridgeTurnState = nextTurnState
 			}
 			if contextWindowBoundary.WindowID != "" {
 				lastBridgeWindowID = contextWindowBoundary.WindowID
@@ -1760,23 +1757,21 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			)
 		}
 		// 事前主动预剥离：剥离已知由其他 OpenAI 账号签发的 encrypted_content，
-		// 实现跨号切换零撞 400；同步剥离 replay 序列以保持前缀一致。
-		strippedProactiveCount := 0
-		if strippedPayload, strippedCount := s.stripForeignOpenAIEncryptedContentLogged(
-			ctx, account, currentPayload, "ingress_ws_proactive_foreign_encrypted_strip", turn,
-		); strippedCount > 0 {
-			currentPayload = strippedPayload
-			currentPayloadBytes = len(strippedPayload)
-			strippedProactiveCount += strippedCount
-		}
-		if lastTurnReplayInputExists {
-			nextReplay, strippedReplay := s.stripForeignOpenAIEncryptedContentFromReplayItemsWithMetrics(
-				ctx, account, lastTurnReplayInput, strippedProactiveCount == 0,
-			)
-			if strippedReplay > 0 {
-				lastTurnReplayInput = nextReplay
-			}
-		}
+		// 实现跨号切换零撞 400；同步剥离 replay 序列以保持前缀一致，合并计入一次指标。
+		nextCurrentPayload, nextLastTurnReplay, _, _ := s.stripForeignOpenAIEncryptedContentForWSTurn(
+			ctx,
+			account,
+			currentPayload,
+			"ingress_ws_proactive_foreign_encrypted_strip",
+			turn,
+			lastTurnReplayInput,
+			lastTurnReplayInputExists,
+			nil,
+			false,
+		)
+		currentPayload = nextCurrentPayload
+		currentPayloadBytes = len(nextCurrentPayload)
+		lastTurnReplayInput = nextLastTurnReplay
 		// 剥离本会话已知失效的加密项，阻断同一失效密文随历史反复触发上游拒绝。
 		// 历史序列须同步剥离，否则与已剥离的当前 input 项错位，prefix 复用失配。
 		if invalidDigests := s.sessionInvalidEncryptedContentDigests(groupID, sessionHash); len(invalidDigests) > 0 {
