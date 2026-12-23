@@ -66,7 +66,7 @@ func DefaultOpenAISessionContinuityConfig() config.GatewayOpenAISessionContinuit
 
 func openAIHandoffWarn5hThreshold(cfg config.GatewayOpenAISessionContinuityConfig) float64 {
 	if math.IsNaN(cfg.HandoffWarn5hThreshold) || math.IsInf(cfg.HandoffWarn5hThreshold, 0) ||
-		cfg.HandoffWarn5hThreshold <= 0 || cfg.HandoffWarn5hThreshold >= 1 {
+		cfg.HandoffWarn5hThreshold <= 0 || cfg.HandoffWarn5hThreshold >= openAIHandoffHardCeiling5h {
 		return defaultOpenAIHandoffWarn5hThreshold
 	}
 	return cfg.HandoffWarn5hThreshold
@@ -730,6 +730,15 @@ func (t *openAIActiveHeavySessionTracker) deleteFromAccountLocked(accountID int6
 // If sessionHash was previously tracked on a different account, that old slot is
 // atomically released before inserting into accountID.
 func (t *openAIActiveHeavySessionTracker) Touch(accountID int64, sessionHash string, ttl time.Duration, now time.Time) {
+	t.touchWithPrevAccount(accountID, 0, sessionHash, ttl, now)
+}
+
+// touchWithPrevAccount records or refreshes (accountID, sessionHash) and also
+// cleans up prevAccountID in L1 when migrating across accounts (e.g. when this
+// pod's L1 had a stale/disconnected slot for prevAccountID), while issuing only
+// a single atomic TouchActiveHeavySession Lua write that clears the prior owner
+// remotely.
+func (t *openAIActiveHeavySessionTracker) touchWithPrevAccount(accountID, prevAccountID int64, sessionHash string, ttl time.Duration, now time.Time) {
 	if t == nil || accountID <= 0 || ttl <= 0 {
 		return
 	}
@@ -759,6 +768,16 @@ func (t *openAIActiveHeavySessionTracker) Touch(accountID int64, sessionHash str
 
 	if hadOld && oldAccID != accountID {
 		t.deleteFromAccountLocked(oldAccID, sessionHash)
+	}
+	if prevAccountID > 0 && prevAccountID != accountID && (!hadOld || oldAccID != prevAccountID) {
+		if prevSessions := t.accounts[prevAccountID]; prevSessions != nil {
+			if prevExp := prevSessions[sessionHash]; prevExp > nowNano && !wasActiveOnOther {
+				oldAccID = prevAccountID
+				oldExp = prevExp
+				wasActiveOnOther = true
+			}
+		}
+		t.deleteFromAccountLocked(prevAccountID, sessionHash)
 	}
 
 	sessions := t.accounts[accountID]
@@ -1651,7 +1670,7 @@ func (s OpenAISessionContinuityMetricsSnapshot) RenderPrometheus() string {
 		handoffEnabledVal = 1
 	}
 	writeGaugeInt("sub2api_openai_session_continuity_handoff_checkpoint_enabled", "Whether opt-in proactive handoff checkpoint generation and injection is enabled (1=enabled, 0=disabled).", handoffEnabledVal)
-	writeGaugeFloat("sub2api_openai_session_continuity_handoff_warn_5h_threshold", "Configured 5h utilization warning ratio (0, 1) that triggers proactive handoff checkpoint generation.", s.HandoffWarn5hThreshold)
+	writeGaugeFloat("sub2api_openai_session_continuity_handoff_warn_5h_threshold", "Configured 5h utilization warning ratio (0, 0.95) that triggers proactive handoff checkpoint generation.", s.HandoffWarn5hThreshold)
 	writeCounterInt("sub2api_openai_session_continuity_handoff_checkpoint_generated_total", "Total proactive handoff checkpoint summaries generated and cached.", s.HandoffCheckpointGeneratedTotal)
 	writeCounterInt("sub2api_openai_session_continuity_handoff_checkpoint_injected_total", "Total turns where a cached handoff checkpoint summary was injected in place of a stripped foreign compaction item.", s.HandoffCheckpointInjectedTotal)
 	writeCounterInt("sub2api_openai_session_continuity_handoff_checkpoint_failed_total", "Total proactive handoff checkpoint background generation attempts that failed or aborted fail-closed.", s.HandoffCheckpointFailedTotal)
@@ -1789,14 +1808,18 @@ func (c *openAISessionContinuityCoordinator) updateTrackerForSelection(
 	if trimmedSession == "" {
 		return
 	}
-	if midwaySwitch && prevStickyAccountID > 0 {
+	if workload.Class == OpenAIWorkloadHeavy {
+		prevAccID := int64(0)
+		if midwaySwitch && prevStickyAccountID > 0 && prevStickyAccountID != selectedAccount.ID {
+			prevAccID = prevStickyAccountID
+		}
+		c.tracker.touchWithPrevAccount(selectedAccount.ID, prevAccID, trimmedSession, heavySessionTTLFromConfig(cfg), now)
+		return
+	}
+	if midwaySwitch && prevStickyAccountID > 0 && prevStickyAccountID != selectedAccount.ID {
 		c.tracker.Delete(prevStickyAccountID, trimmedSession)
 	}
-	if workload.Class == OpenAIWorkloadHeavy {
-		c.touchHeavySession(selectedAccount.ID, trimmedSession, cfg, now)
-	} else {
-		c.tracker.ReleaseOtherAccount(selectedAccount.ID, trimmedSession)
-	}
+	c.tracker.ReleaseOtherAccount(selectedAccount.ID, trimmedSession)
 }
 
 func (c *openAISessionContinuityCoordinator) recordSelectionCounters(

@@ -1548,7 +1548,7 @@ type GatewayOpenAISessionContinuityConfig struct {
 	HeavyToolsThreshold int `mapstructure:"heavy_tools_threshold"`
 	// HandoffCheckpointEnabled: opt-in proactive handoff summary checkpoint generation & injection (default false).
 	HandoffCheckpointEnabled bool `mapstructure:"handoff_checkpoint_enabled"`
-	// HandoffWarn5hThreshold: 5h utilization ratio (0, 1) where an OAuth account enters the handoff warning band (default 0.55).
+	// HandoffWarn5hThreshold: 5h utilization ratio (0, 0.95) where an OAuth account enters the handoff warning band (default 0.55).
 	HandoffWarn5hThreshold float64 `mapstructure:"handoff_warn_5h_threshold"`
 	// HandoffSummaryMaxTokens: prompt guidance token budget for generated handoff summaries [128, 4096] (default 800).
 	HandoffSummaryMaxTokens int `mapstructure:"handoff_summary_max_tokens"`
@@ -3856,8 +3856,8 @@ func (c *Config) Validate() error {
 	if math.IsNaN(c.Gateway.OpenAISessionContinuity.HandoffWarn5hThreshold) ||
 		math.IsInf(c.Gateway.OpenAISessionContinuity.HandoffWarn5hThreshold, 0) ||
 		c.Gateway.OpenAISessionContinuity.HandoffWarn5hThreshold <= 0 ||
-		c.Gateway.OpenAISessionContinuity.HandoffWarn5hThreshold >= 1 {
-		return fmt.Errorf("gateway.openai_session_continuity.handoff_warn_5h_threshold must be between 0 and 1 (exclusive)")
+		c.Gateway.OpenAISessionContinuity.HandoffWarn5hThreshold >= 0.95 {
+		return fmt.Errorf("gateway.openai_session_continuity.handoff_warn_5h_threshold must be > 0 and < 0.95")
 	}
 	if c.Gateway.OpenAISessionContinuity.HandoffSummaryMaxTokens < 128 ||
 		c.Gateway.OpenAISessionContinuity.HandoffSummaryMaxTokens > 4096 {

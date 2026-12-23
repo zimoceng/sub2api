@@ -9,6 +9,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
@@ -24,11 +25,14 @@ const (
 	openAIHandoffDefaultModel               = "gpt-5.4"
 	openAIHandoffCheckpointOpenTag          = "<context-handoff-checkpoint>"
 	openAIHandoffCheckpointCloseTag         = "</context-handoff-checkpoint>"
+	openAIHandoffFailureCooldown            = 10 * time.Minute
+	openAIHandoffFailureCooldownMaxEntries  = 1024
 )
 
 var (
 	openAICompactionKeyBytes           = []byte("compaction")
 	openAIHandoffCheckpointMarkerBytes = []byte("context-handoff-checkpoint")
+	openAIHandoffCheckpointTagPattern  = regexp.MustCompile(`(?i)<\s*/?\s*context-handoff-checkpoint\b[^>]*>`)
 )
 
 func isOpenAICompactionItemType(itemType string) bool {
@@ -213,6 +217,9 @@ func accountWithLatestCodexHeaders(account *Account, headers http.Header, now ti
 	if account == nil || headers == nil || account.IsShadow() {
 		return account
 	}
+	if now.IsZero() {
+		now = time.Now()
+	}
 	snapshot := ParseCodexRateLimitHeaders(headers)
 	if snapshot == nil {
 		return account
@@ -229,8 +236,99 @@ func accountWithLatestCodexHeaders(account *Account, headers http.Header, now ti
 	for k, v := range updates {
 		mergedExtra[k] = v
 	}
+	// 当响应头刷新了 5h 利用率但未携带新的 reset_after_seconds 时，若既有
+	// codex_5h_reset_at 已过期（<= now），主动清理陈旧重置时间戳，避免误判为
+	// window5h.reset == true 导致交班预警漏触发。
+	_, hasFresh5hUsed := updates["codex_5h_used_percent"]
+	_, hasFresh5hResetAt := updates["codex_5h_reset_at"]
+	_, hasFresh5hResetAfter := updates["codex_5h_reset_after_seconds"]
+	if hasFresh5hUsed && !hasFresh5hResetAt && !hasFresh5hResetAfter {
+		if resetAtRaw, ok := mergedExtra["codex_5h_reset_at"]; ok {
+			if resetAt, err := parseTime(fmt.Sprint(resetAtRaw)); err == nil && !now.Before(resetAt) {
+				delete(mergedExtra, "codex_5h_reset_at")
+			}
+		}
+	}
 	cloned.Extra = mergedExtra
 	return &cloned
+}
+
+func (s *OpenAIGatewayService) isOpenAIHandoffDigestInFailureCooldown(digest string, now time.Time) bool {
+	if s == nil || digest == "" {
+		return false
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	s.openaiHandoffFailedMu.RLock()
+	until, ok := s.openaiHandoffFailedUntil[digest]
+	s.openaiHandoffFailedMu.RUnlock()
+	if !ok {
+		return false
+	}
+	if now.Before(until) {
+		return true
+	}
+	s.openaiHandoffFailedMu.Lock()
+	if cur, exists := s.openaiHandoffFailedUntil[digest]; exists && !now.Before(cur) {
+		delete(s.openaiHandoffFailedUntil, digest)
+	}
+	s.openaiHandoffFailedMu.Unlock()
+	return false
+}
+
+func (s *OpenAIGatewayService) markOpenAIHandoffDigestFailed(digest string, now time.Time) {
+	if s == nil || digest == "" {
+		return
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	s.openaiHandoffFailedMu.Lock()
+	defer s.openaiHandoffFailedMu.Unlock()
+	if s.openaiHandoffFailedUntil == nil {
+		s.openaiHandoffFailedUntil = make(map[string]time.Time, 16)
+	}
+	if _, exists := s.openaiHandoffFailedUntil[digest]; !exists && len(s.openaiHandoffFailedUntil) >= openAIHandoffFailureCooldownMaxEntries {
+		for k, exp := range s.openaiHandoffFailedUntil {
+			if !now.Before(exp) {
+				delete(s.openaiHandoffFailedUntil, k)
+			}
+		}
+		if len(s.openaiHandoffFailedUntil) >= openAIHandoffFailureCooldownMaxEntries {
+			var oldestKey string
+			var oldestExp time.Time
+			first := true
+			for k, exp := range s.openaiHandoffFailedUntil {
+				if first || exp.Before(oldestExp) {
+					oldestKey = k
+					oldestExp = exp
+					first = false
+				}
+			}
+			if !first {
+				delete(s.openaiHandoffFailedUntil, oldestKey)
+			}
+		}
+	}
+	s.openaiHandoffFailedUntil[digest] = now.Add(openAIHandoffFailureCooldown)
+}
+
+func (s *OpenAIGatewayService) clearOpenAIHandoffDigestFailed(digest string) {
+	if s == nil || digest == "" {
+		return
+	}
+	s.openaiHandoffFailedMu.Lock()
+	delete(s.openaiHandoffFailedUntil, digest)
+	s.openaiHandoffFailedMu.Unlock()
+}
+
+func (s *OpenAIGatewayService) recordOpenAIHandoffCheckpointFailure(digest string) {
+	if s == nil {
+		return
+	}
+	s.markOpenAIHandoffDigestFailed(digest, time.Now())
+	s.RecordOpenAIHandoffCheckpointFailed()
 }
 
 func (s *OpenAIGatewayService) handoffCheckpointSem() chan struct{} {
@@ -305,8 +403,9 @@ func (s *OpenAIGatewayService) maybeTriggerOpenAIHandoffCheckpoint(
 		return
 	}
 	// Gate 3: 账号 A 有效 5h 利用率须处于 [handoff_warn_5h_threshold, 0.95) 预警带。
+	now := time.Now()
 	warn5h := openAIHandoffWarn5hThreshold(cfg)
-	if inBand, _, _ := openAIQuotaInHandoffWarnBand(ctx, account, warn5h, time.Now()); !inBand {
+	if inBand, _, _ := openAIQuotaInHandoffWarnBand(ctx, account, warn5h, now); !inBand {
 		return
 	}
 	// Gate 4: 提取最新 compaction 项；响应刚产出的天然归属 A，否则从请求体提取并校验归属 == A。
@@ -329,7 +428,10 @@ func (s *OpenAIGatewayService) maybeTriggerOpenAIHandoffCheckpoint(
 			return
 		}
 	}
-	// Gate 5: 已缓存则直接跳过，避免重复消费额度。
+	// Gate 5: 命中失败冷却退避或已缓存则直接跳过，避免反复消耗高水位账号余量。
+	if s.isOpenAIHandoffDigestInFailureCooldown(digest, now) {
+		return
+	}
 	if stateStore.GetHandoffCheckpoint(ctx, digest) != "" {
 		return
 	}
@@ -423,13 +525,13 @@ func (s *OpenAIGatewayService) runOpenAIHandoffCheckpointJob(
 	// 代理 100% Fail-Closed：凡绑定代理失效、缺失或解析失败一律中止，严禁直连宿主机 IP。
 	proxyURL, proxyErr := resolveAccountBoundProxyURL(bgCtx, account, s.proxyRepo)
 	if proxyErr != nil || proxyURL == blockedInitialProxyURL {
-		s.RecordOpenAIHandoffCheckpointFailed()
+		s.recordOpenAIHandoffCheckpointFailure(digest)
 		return
 	}
 
 	reqPayload, err := buildOpenAIHandoffCheckpointRequestBody(account, model, compactionRaw, openAIHandoffSummaryMaxTokens(cfg))
 	if err != nil {
-		s.RecordOpenAIHandoffCheckpointFailed()
+		s.recordOpenAIHandoffCheckpointFailure(digest)
 		return
 	}
 
@@ -442,7 +544,7 @@ func (s *OpenAIGatewayService) runOpenAIHandoffCheckpointJob(
 	reqCtx = withOpenAIBridgeAccountID(reqCtx, account)
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, targetURL, bytes.NewReader(reqPayload))
 	if err != nil {
-		s.RecordOpenAIHandoffCheckpointFailed()
+		s.recordOpenAIHandoffCheckpointFailure(digest)
 		return
 	}
 	if targetURL == chatgptCodexURL {
@@ -450,10 +552,14 @@ func (s *OpenAIGatewayService) runOpenAIHandoffCheckpointJob(
 	}
 
 	credAccount := account
-	if account.IsShadow() && s.accountRepo != nil {
+	if account.IsShadow() {
+		if s.accountRepo == nil || account.ParentAccountID == nil || *account.ParentAccountID <= 0 {
+			s.recordOpenAIHandoffCheckpointFailure(digest)
+			return
+		}
 		resolved, resolveErr := resolveCredentialAccount(bgCtx, s.accountRepo, account)
-		if resolveErr != nil {
-			s.RecordOpenAIHandoffCheckpointFailed()
+		if resolveErr != nil || resolved == nil {
+			s.recordOpenAIHandoffCheckpointFailure(digest)
 			return
 		}
 		credAccount = resolved
@@ -470,39 +576,120 @@ func (s *OpenAIGatewayService) runOpenAIHandoffCheckpointJob(
 
 	resp, err := s.httpUpstream.Do(req, proxyURL, openAICredentialBridgeAccountID(account), account.Concurrency)
 	if err != nil {
-		// 后台交班失败严禁扣分或暂停账号 A，仅记失败计数。
-		s.RecordOpenAIHandoffCheckpointFailed()
+		// 后台交班失败严禁扣分或暂停账号 A，仅记失败计数并进入有界冷却。
+		s.recordOpenAIHandoffCheckpointFailure(digest)
 		return
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		s.RecordOpenAIHandoffCheckpointFailed()
+		s.recordOpenAIHandoffCheckpointFailure(digest)
 		return
 	}
 
 	summary := extractOpenAIHandoffSummaryFromHTTPResponse(resp)
 	summary = strings.TrimSpace(truncateOpenAIUTF8Bytes(summary, openAIHandoffCheckpointMaxBytes))
 	if summary == "" {
-		s.RecordOpenAIHandoffCheckpointFailed()
+		s.recordOpenAIHandoffCheckpointFailure(digest)
 		return
 	}
 
+	s.clearOpenAIHandoffDigestFailed(digest)
 	stateStore.BindHandoffCheckpoint(bgCtx, digest, summary, openAIHandoffCacheTTL(cfg))
 	s.RecordOpenAIHandoffCheckpointGenerated()
+}
+
+type openAILimitedCountingReader struct {
+	r     io.Reader
+	limit int64
+	n     int64
+}
+
+func (c *openAILimitedCountingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	return n, err
+}
+
+func (c *openAILimitedCountingReader) truncated() bool {
+	return c.n > c.limit
+}
+
+func isOpenAIFailedOrIncompleteStatus(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "failed", "incomplete", "cancelled", "canceled":
+		return true
+	default:
+		return false
+	}
+}
+
+func isOpenAISSEFailureEventType(eventType string) bool {
+	switch strings.TrimSpace(eventType) {
+	case "response.failed", "error", "response.incomplete", "response.cancelled", "response.canceled":
+		return true
+	default:
+		return false
+	}
+}
+
+func gjsonResultHasNonEmptyError(errVal gjson.Result) bool {
+	if !errVal.Exists() || errVal.Type == gjson.Null || errVal.Type == gjson.False {
+		return false
+	}
+	switch errVal.Type {
+	case gjson.String:
+		return strings.TrimSpace(errVal.String()) != ""
+	case gjson.Number:
+		return errVal.Float() != 0
+	case gjson.True:
+		return true
+	case gjson.JSON:
+		if errVal.IsObject() {
+			hasKey := false
+			errVal.ForEach(func(_, _ gjson.Result) bool {
+				hasKey = true
+				return false
+			})
+			return hasKey
+		}
+		if errVal.IsArray() {
+			return len(errVal.Array()) > 0
+		}
+		return strings.TrimSpace(errVal.Raw) != ""
+	default:
+		return false
+	}
+}
+
+func openAIResponseRootHasFailure(root gjson.Result) bool {
+	if !root.IsObject() {
+		return false
+	}
+	if isOpenAISSEFailureEventType(root.Get("type").String()) {
+		return true
+	}
+	if gjsonResultHasNonEmptyError(root.Get("error")) || gjsonResultHasNonEmptyError(root.Get("response.error")) {
+		return true
+	}
+	if isOpenAIFailedOrIncompleteStatus(root.Get("status").String()) ||
+		isOpenAIFailedOrIncompleteStatus(root.Get("response.status").String()) {
+		return true
+	}
+	return false
 }
 
 func extractOpenAIHandoffSummaryFromHTTPResponse(resp *http.Response) string {
 	if resp == nil || resp.Body == nil {
 		return ""
 	}
-	limited := io.LimitReader(resp.Body, openAIHandoffCheckpointMaxResponseBytes)
 	if isEventStreamResponse(resp.Header) {
-		return extractOpenAIHandoffSummaryFromSSE(limited)
+		return extractOpenAIHandoffSummaryFromSSE(resp.Body)
 	}
+	limited := io.LimitReader(resp.Body, openAIHandoffCheckpointMaxResponseBytes+1)
 	raw, err := io.ReadAll(limited)
-	if err != nil || len(raw) == 0 {
+	if err != nil || len(raw) == 0 || int64(len(raw)) > openAIHandoffCheckpointMaxResponseBytes {
 		return ""
 	}
 	if bodyHasSSEFraming(raw) {
@@ -512,7 +699,14 @@ func extractOpenAIHandoffSummaryFromHTTPResponse(resp *http.Response) string {
 }
 
 func extractOpenAIHandoffSummaryFromSSE(r io.Reader) string {
-	scanner := bufio.NewScanner(r)
+	if r == nil {
+		return ""
+	}
+	cr := &openAILimitedCountingReader{
+		r:     io.LimitReader(r, openAIHandoffCheckpointMaxResponseBytes+1),
+		limit: openAIHandoffCheckpointMaxResponseBytes,
+	}
+	scanner := bufio.NewScanner(cr)
 	buf := make([]byte, 0, 16*1024)
 	scanner.Buffer(buf, 1<<20)
 
@@ -520,12 +714,18 @@ func extractOpenAIHandoffSummaryFromSSE(r io.Reader) string {
 	var doneFallback string
 	var completedFallback string
 	pendingEventType := ""
+	sawFailed := false
+	sawCompleted := false
 	const maxCollectBytes = openAIHandoffCheckpointMaxBytes + 256
 
 	for scanner.Scan() {
 		line := scanner.Text()
 		if ev, ok := extractOpenAISSEEventLine(line); ok {
 			pendingEventType = ev
+			if isOpenAISSEFailureEventType(ev) {
+				sawFailed = true
+				break
+			}
 			continue
 		}
 		if strings.TrimSpace(line) == "" {
@@ -537,31 +737,50 @@ func extractOpenAIHandoffSummaryFromSSE(r io.Reader) string {
 			continue
 		}
 		trimmed := strings.TrimSpace(data)
-		if trimmed == "" || trimmed == "[DONE]" {
+		if trimmed == "" {
+			continue
+		}
+		if trimmed == "[DONE]" {
+			if !sawFailed {
+				sawCompleted = true
+			}
 			continue
 		}
 		dataBytes := []byte(trimmed)
 		eventType := effectiveOpenAISSEEventType(dataBytes, pendingEventType)
+		if isOpenAISSEFailureEventType(eventType) {
+			sawFailed = true
+			break
+		}
+		root := gjson.Parse(openAIWSPayloadStringView(dataBytes))
+		if openAIResponseRootHasFailure(root) {
+			sawFailed = true
+			break
+		}
 		switch eventType {
 		case "response.output_text.delta":
 			if deltaBuilder.Len() < maxCollectBytes {
-				if delta := gjson.GetBytes(dataBytes, "delta").String(); delta != "" {
+				if delta := root.Get("delta").String(); delta != "" {
 					deltaBuilder.WriteString(delta)
 				}
 			}
 		case "response.output_text.done":
 			if deltaBuilder.Len() == 0 && doneFallback == "" {
-				if text := strings.TrimSpace(gjson.GetBytes(dataBytes, "text").String()); text != "" {
+				if text := strings.TrimSpace(root.Get("text").String()); text != "" {
 					doneFallback = text
 				}
 			}
 		case "response.completed", "response.done":
+			sawCompleted = true
 			if deltaBuilder.Len() == 0 && completedFallback == "" {
 				if text := strings.TrimSpace(extractOpenAIResponseOutputText(dataBytes)); text != "" {
 					completedFallback = text
 				}
 			}
 		}
+	}
+	if sawFailed || scanner.Err() != nil || cr.truncated() || !sawCompleted {
+		return ""
 	}
 	if s := strings.TrimSpace(deltaBuilder.String()); s != "" {
 		return s
@@ -577,7 +796,7 @@ func extractOpenAIResponseOutputText(payload []byte) string {
 		return ""
 	}
 	root := gjson.Parse(openAIWSPayloadStringView(payload))
-	if !root.IsObject() {
+	if !root.IsObject() || openAIResponseRootHasFailure(root) {
 		return ""
 	}
 	output := root.Get("response.output")
@@ -627,8 +846,44 @@ func extractOpenAIResponseOutputText(payload []byte) string {
 	return strings.TrimSpace(root.Get("response.output_text").String())
 }
 
+func truncateOpenAIHandoffEscapedUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := len(truncateOpenAIUTF8Bytes(s, maxBytes))
+	// 若截断点恰好落在 &lt; 或 &gt; 实体中间，回退到 '&' 之前，避免截出残缺实体。
+	start := cut - 3
+	if start < 0 {
+		start = 0
+	}
+	for i := start; i < cut; i++ {
+		if s[i] == '&' && i+4 <= len(s) {
+			entity := s[i : i+4]
+			if entity == "&lt;" || entity == "&gt;" {
+				cut = i
+				break
+			}
+		}
+	}
+	return s[:cut]
+}
+
 func formatOpenAIHandoffCheckpointText(summary string) string {
-	cleaned := strings.TrimSpace(truncateOpenAIUTF8Bytes(strings.TrimSpace(summary), openAIHandoffCheckpointMaxBytes))
+	cleaned := strings.TrimSpace(summary)
+	if cleaned == "" {
+		return ""
+	}
+	// 中和摘要内部任意大小写变体的 <context-handoff-checkpoint...> / </context-handoff-checkpoint...> 标签，
+	// 防止恶意或模型输出中的闭合标签在 role:"developer" 消息内提前关闭外层边界实现上下文越狱。
+	cleaned = openAIHandoffCheckpointTagPattern.ReplaceAllStringFunc(cleaned, func(match string) string {
+		match = strings.ReplaceAll(match, "<", "&lt;")
+		match = strings.ReplaceAll(match, ">", "&gt;")
+		return match
+	})
+	cleaned = strings.TrimSpace(truncateOpenAIHandoffEscapedUTF8Bytes(strings.TrimSpace(cleaned), openAIHandoffCheckpointMaxBytes))
 	if cleaned == "" {
 		return ""
 	}

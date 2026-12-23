@@ -548,8 +548,10 @@ type OpenAIGatewayService struct {
 	openaiCodexTurnStateOrigins sync.Map
 	openaiCodexTurnStateWrites  atomic.Uint64
 
-	// Milestone 3B: opt-in Proactive Handoff Checkpoint 后台单飞与有界并发控制
+	// Milestone 3B: opt-in Proactive Handoff Checkpoint 后台单飞、失败冷却与有界并发控制
 	openaiHandoffInFlight    sync.Map // key: compaction digest (string), value: struct{}
+	openaiHandoffFailedMu    sync.RWMutex
+	openaiHandoffFailedUntil map[string]time.Time
 	openaiHandoffSemOnce     sync.Once
 	openaiHandoffSem         chan struct{}
 	openaiHandoffWG          sync.WaitGroup

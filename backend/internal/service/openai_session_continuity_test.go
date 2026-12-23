@@ -1769,3 +1769,139 @@ func TestSessionContinuity_Milestone3A_MetricsBackendAndPrometheusGauge(t *testi
 	require.Equal(t, "redis", distSnap.HeavySessionStoreBackend)
 	require.Contains(t, distSnap.RenderPrometheus(), "sub2api_openai_session_continuity_heavy_session_store_redis 1\n")
 }
+
+func TestSessionContinuity_L3_HeavySwitchSingleTouchNoRedundantRelease(t *testing.T) {
+	now := time.Now().UTC()
+	ctxBase := withOpenAIQuotaAutoPauseSettings(context.Background(), OpsOpenAIAccountQuotaAutoPauseSettings{
+		DefaultThreshold5h: 0.65,
+		DefaultThreshold7d: 0.85,
+	})
+	heavyCtx := WithOpenAIWorkloadClassification(ctxBase, OpenAIWorkloadProfile{Class: OpenAIWorkloadHeavy, Reason: "tools"})
+	lightCtx := WithOpenAIWorkloadClassification(ctxBase, OpenAIWorkloadProfile{Class: OpenAIWorkloadLight, Reason: "light"})
+
+	cfg := DefaultOpenAISessionContinuityConfig()
+	cfg.Enabled = true
+	cfg.MaxActiveHeavySessions = 1
+
+	t.Run("Heavy switch A->B emits exactly 1 TouchActiveHeavySession and 0 ReleaseActiveHeavySession with zero jitter", func(t *testing.T) {
+		sharedCache := newMockDistributedHeavySessionGatewayCache()
+		accA := continuityTestOAuthAccount(961, 50, 10, now)
+		accB := continuityTestOAuthAccount(962, 50, 12, now)
+		svc := newContinuityAdvancedTestServiceWithCache([]Account{accA, accB}, sharedCache, cfg)
+
+		// Turn 1 (Heavy) selects initial account firstID.
+		sel1, _, err := svc.SelectAccountWithScheduler(heavyCtx, nil, "", "sess-l3-heavy-switch", "gpt-5.4", nil, OpenAIUpstreamTransportAny, false)
+		require.NoError(t, err)
+		firstID := sel1.Account.ID
+		secondID := int64(962)
+		if firstID == 962 {
+			secondID = 961
+		}
+		svc.waitHeavySessionPersistForTest()
+		require.Equal(t, map[int64]int{firstID: 1, secondID: 0}, svc.continuityCoordinator().tracker.BatchCountExcluding(context.Background(), []int64{firstID, secondID}, "other", time.Now()))
+
+		// Gate async Touch so we can inspect zero-jitter local overlay BEFORE Redis settles, and reset call counters.
+		gate := make(chan struct{})
+		sharedCache.mu.Lock()
+		sharedCache.touchCalls = 0
+		sharedCache.releaseCalls = 0
+		sharedCache.touchGate = gate
+		sharedCache.mu.Unlock()
+
+		// Turn 2 (Heavy) forced off firstID -> switches to secondID.
+		sel2, dec2, err := svc.SelectAccountWithScheduler(heavyCtx, nil, "", "sess-l3-heavy-switch", "gpt-5.4", map[int64]struct{}{firstID: {}}, OpenAIUpstreamTransportAny, false)
+		require.NoError(t, err)
+		require.Equal(t, secondID, sel2.Account.ID)
+		require.True(t, dec2.MidwaySwitch)
+
+		// Immediately (even before async Lua completes): L1 and BatchCountExcluding show firstID=0, secondID=1!
+		require.Equal(t, 0, svc.continuityCoordinator().tracker.CountExcluding(firstID, "other", time.Now()))
+		require.Equal(t, 1, svc.continuityCoordinator().tracker.CountExcluding(secondID, "other", time.Now()))
+		require.Equal(t, map[int64]int{firstID: 0, secondID: 1}, svc.continuityCoordinator().tracker.BatchCountExcluding(context.Background(), []int64{firstID, secondID}, "other", time.Now()))
+
+		close(gate)
+		svc.waitHeavySessionPersistForTest()
+
+		sharedCache.mu.Lock()
+		require.Equal(t, 1, sharedCache.touchCalls, "Heavy switch A->B must invoke TouchActiveHeavySession exactly once")
+		require.Equal(t, 0, sharedCache.releaseCalls, "Heavy switch A->B must NOT invoke redundant ReleaseActiveHeavySession")
+		sharedCache.mu.Unlock()
+
+		require.Equal(t, map[int64]int{firstID: 0, secondID: 1}, svc.continuityCoordinator().tracker.BatchCountExcluding(context.Background(), []int64{firstID, secondID}, "other", time.Now()))
+		assertHeavyTrackerReverseIndexConsistent(t, svc.continuityCoordinator().tracker)
+	})
+
+	t.Run("Cross-pod Heavy switch A->B on cold Pod 2 cleans stale L1 prevStickyAccountID and migrates remotely in 1 Touch", func(t *testing.T) {
+		sharedCache := newMockDistributedHeavySessionGatewayCache()
+		accA := continuityTestOAuthAccount(971, 50, 10, now)
+		accB := continuityTestOAuthAccount(972, 50, 12, now)
+		pod1 := newContinuityAdvancedTestServiceWithCache([]Account{accA, accB}, sharedCache, cfg)
+		pod2 := newContinuityAdvancedTestServiceWithCache([]Account{accA, accB}, sharedCache, cfg)
+
+		// Pod 1 occupies accA in Redis (and binds sticky session to accA via sharedCache).
+		sel1, _, err := pod1.SelectAccountWithScheduler(heavyCtx, nil, "", "sess-l3-cross-pod", "gpt-5.4", map[int64]struct{}{972: {}}, OpenAIUpstreamTransportAny, false)
+		require.NoError(t, err)
+		require.Equal(t, int64(971), sel1.Account.ID)
+		pod1.waitHeavySessionPersistForTest()
+
+		// Seed a disconnected stale entry on Pod 2's L1 for 971 (without sessionAccount pointing to it)
+		// to verify touchWithPrevAccount cleans prevStickyAccountID in L1 even without reverse index hit.
+		pod2Tracker := pod2.continuityCoordinator().tracker
+		pod2Tracker.mu.Lock()
+		pod2Tracker.accounts[971] = map[string]int64{"sess-l3-cross-pod": time.Now().Add(15 * time.Minute).UnixNano()}
+		pod2Tracker.mu.Unlock()
+
+		sharedCache.mu.Lock()
+		sharedCache.touchCalls = 0
+		sharedCache.releaseCalls = 0
+		sharedCache.mu.Unlock()
+
+		// Pod 2 switches sess-l3-cross-pod from 971 -> 972 on Heavy turn.
+		sel2, dec2, err := pod2.SelectAccountWithScheduler(heavyCtx, nil, "", "sess-l3-cross-pod", "gpt-5.4", map[int64]struct{}{971: {}}, OpenAIUpstreamTransportAny, false)
+		require.NoError(t, err)
+		require.Equal(t, int64(972), sel2.Account.ID)
+		require.True(t, dec2.MidwaySwitch)
+		pod2.waitHeavySessionPersistForTest()
+
+		sharedCache.mu.Lock()
+		require.Equal(t, 1, sharedCache.touchCalls)
+		require.Equal(t, 0, sharedCache.releaseCalls)
+		sharedCache.mu.Unlock()
+
+		require.Equal(t, 0, pod2Tracker.CountExcluding(971, "other", time.Now()))
+		require.Equal(t, 1, pod2Tracker.CountExcluding(972, "other", time.Now()))
+		require.Equal(t, map[int64]int{971: 0, 972: 1}, pod2Tracker.BatchCountExcluding(context.Background(), []int64{971, 972}, "other", time.Now()))
+		assertHeavyTrackerReverseIndexConsistent(t, pod2Tracker)
+	})
+
+	t.Run("Heavy->Light switch A->B still triggers exactly 1 ReleaseActiveHeavySession", func(t *testing.T) {
+		sharedCache := newMockDistributedHeavySessionGatewayCache()
+		accA := continuityTestOAuthAccount(981, 50, 10, now)
+		accB := continuityTestOAuthAccount(982, 50, 12, now)
+		svc := newContinuityAdvancedTestServiceWithCache([]Account{accA, accB}, sharedCache, cfg)
+
+		sel1, _, err := svc.SelectAccountWithScheduler(heavyCtx, nil, "", "sess-l3-heavy-to-light", "gpt-5.4", map[int64]struct{}{982: {}}, OpenAIUpstreamTransportAny, false)
+		require.NoError(t, err)
+		require.Equal(t, int64(981), sel1.Account.ID)
+		svc.waitHeavySessionPersistForTest()
+
+		sharedCache.mu.Lock()
+		sharedCache.touchCalls = 0
+		sharedCache.releaseCalls = 0
+		sharedCache.mu.Unlock()
+
+		sel2, dec2, err := svc.SelectAccountWithScheduler(lightCtx, nil, "", "sess-l3-heavy-to-light", "gpt-5.4", map[int64]struct{}{981: {}}, OpenAIUpstreamTransportAny, false)
+		require.NoError(t, err)
+		require.Equal(t, int64(982), sel2.Account.ID)
+		require.True(t, dec2.MidwaySwitch)
+		svc.waitHeavySessionPersistForTest()
+
+		sharedCache.mu.Lock()
+		require.Equal(t, 0, sharedCache.touchCalls, "Heavy->Light switch must not Touch new account as heavy")
+		require.Equal(t, 1, sharedCache.releaseCalls, "Heavy->Light switch must release old account exactly once")
+		sharedCache.mu.Unlock()
+
+		require.Equal(t, map[int64]int{981: 0, 982: 0}, svc.continuityCoordinator().tracker.BatchCountExcluding(context.Background(), []int64{981, 982}, "other", time.Now()))
+		assertHeavyTrackerReverseIndexConsistent(t, svc.continuityCoordinator().tracker)
+	})
+}

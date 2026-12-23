@@ -704,42 +704,6 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 					contextWindowBoundary.PreviousResponseIDRemoved,
 				)
 			}
-			// 事前主动预剥离：剥离已知由其他 OpenAI 账号签发的 encrypted_content，
-			// 实现跨号切换零撞 400；同步剥离 replay 序列以保持前缀一致，合并计入一次指标。
-			nextBridgePayload, nextReplay, nextFailover, _ := s.stripForeignOpenAIEncryptedContentForWSTurn(
-				ctx,
-				account,
-				currentBridgePayload.payloadRaw,
-				"ingress_ws_http_bridge_proactive_foreign_encrypted_strip",
-				turn,
-				bridgeReplayInput,
-				bridgeReplayInputExists,
-				bridgeAccountFailoverInput,
-				bridgeAccountFailoverInputExists,
-			)
-			currentBridgePayload.payloadRaw = nextBridgePayload
-			currentBridgePayload.payloadBytes = len(nextBridgePayload)
-			bridgeReplayInput = nextReplay
-			bridgeAccountFailoverInput = nextFailover
-			// 剥离本会话已知失效的加密项，阻断同一失效密文随历史反复触发上游拒绝。
-			// 历史序列须同步剥离，否则与已剥离的当前 input 项错位，prefix 复用失配。
-			if invalidDigests := s.sessionInvalidEncryptedContentDigests(groupID, sessionHash); len(invalidDigests) > 0 {
-				strippedPayload, strippedCount := s.stripSessionInvalidEncryptedContentLogged(
-					currentBridgePayload.payloadRaw, invalidDigests, "ingress_ws_http_bridge_invalid_encrypted_lineage_strip", account.ID, turn,
-				)
-				if strippedCount > 0 {
-					currentBridgePayload.payloadRaw = strippedPayload
-					currentBridgePayload.payloadBytes = len(strippedPayload)
-				}
-				if bridgeReplayInputExists {
-					bridgeReplayInput, _ = stripOpenAIInvalidEncryptedContentFromReplayItems(bridgeReplayInput, invalidDigests)
-				}
-				if bridgeAccountFailoverInputExists {
-					bridgeAccountFailoverInput, _ = stripOpenAIInvalidEncryptedContentFromReplayItems(bridgeAccountFailoverInput, invalidDigests)
-				}
-			}
-			bridgePayloadRaw := currentBridgePayload.payloadRaw
-			bridgePayloadBytes := currentBridgePayload.payloadBytes
 			toolOutputCoverage := AnalyzeToolCallOutputContextCoverageBytes(currentBridgePayload.payloadRaw)
 			needsBridgeReplay := currentBridgePayload.previousResponseID != "" ||
 				(toolOutputCoverage.HasFunctionCallOutput && !toolOutputCoverage.ContextCoversAllCallIDs)
@@ -774,6 +738,43 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				bridgeReplayInputExists, bridgeAccountFailoverInputExists = false, false
 				history.resize(0)
 			}
+			// 事前主动预剥离：剥离已知由其他 OpenAI 账号签发的 encrypted_content，
+			// 实现跨号切换零撞 400；仅在 needsBridgeReplay 时同步剥离 replay 序列，
+			// 避免对即将丢弃的旧 replay 误计 proactive strip / handoff_checkpoint_injected_total。
+			nextBridgePayload, nextReplay, nextFailover, _ := s.stripForeignOpenAIEncryptedContentForWSTurn(
+				ctx,
+				account,
+				currentBridgePayload.payloadRaw,
+				"ingress_ws_http_bridge_proactive_foreign_encrypted_strip",
+				turn,
+				bridgeReplayInput,
+				needsBridgeReplay && bridgeReplayInputExists,
+				bridgeAccountFailoverInput,
+				needsBridgeReplay && bridgeAccountFailoverInputExists,
+			)
+			currentBridgePayload.payloadRaw = nextBridgePayload
+			currentBridgePayload.payloadBytes = len(nextBridgePayload)
+			bridgeReplayInput = nextReplay
+			bridgeAccountFailoverInput = nextFailover
+			// 剥离本会话已知失效的加密项，阻断同一失效密文随历史反复触发上游拒绝。
+			// 历史序列须同步剥离，否则与已剥离的当前 input 项错位，prefix 复用失配。
+			if invalidDigests := s.sessionInvalidEncryptedContentDigests(groupID, sessionHash); len(invalidDigests) > 0 {
+				strippedPayload, strippedCount := s.stripSessionInvalidEncryptedContentLogged(
+					currentBridgePayload.payloadRaw, invalidDigests, "ingress_ws_http_bridge_invalid_encrypted_lineage_strip", account.ID, turn,
+				)
+				if strippedCount > 0 {
+					currentBridgePayload.payloadRaw = strippedPayload
+					currentBridgePayload.payloadBytes = len(strippedPayload)
+				}
+				if needsBridgeReplay && bridgeReplayInputExists {
+					bridgeReplayInput, _ = stripOpenAIInvalidEncryptedContentFromReplayItems(bridgeReplayInput, invalidDigests)
+				}
+				if needsBridgeReplay && bridgeAccountFailoverInputExists {
+					bridgeAccountFailoverInput, _ = stripOpenAIInvalidEncryptedContentFromReplayItems(bridgeAccountFailoverInput, invalidDigests)
+				}
+			}
+			bridgePayloadRaw := currentBridgePayload.payloadRaw
+			bridgePayloadBytes := currentBridgePayload.payloadBytes
 			var turnReplayInput, turnAccountFailoverInput []json.RawMessage
 			var turnReplayInputExists, turnAccountFailoverInputExists bool
 			var turnItems []json.RawMessage

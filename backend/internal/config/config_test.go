@@ -2647,9 +2647,19 @@ func TestValidateConfig_OpenAIWSRules(t *testing.T) {
 			wantErr: "gateway.openai_session_continuity.handoff_warn_5h_threshold",
 		},
 		{
+			name:    "openai_session_continuity handoff_warn_5h_threshold 不能等于 0.95",
+			mutate:  func(c *Config) { c.Gateway.OpenAISessionContinuity.HandoffWarn5hThreshold = 0.95 },
+			wantErr: "must be > 0 and < 0.95",
+		},
+		{
+			name:    "openai_session_continuity handoff_warn_5h_threshold 不能大于 0.95 (0.99)",
+			mutate:  func(c *Config) { c.Gateway.OpenAISessionContinuity.HandoffWarn5hThreshold = 0.99 },
+			wantErr: "must be > 0 and < 0.95",
+		},
+		{
 			name:    "openai_session_continuity handoff_warn_5h_threshold 不能大于等于 1",
 			mutate:  func(c *Config) { c.Gateway.OpenAISessionContinuity.HandoffWarn5hThreshold = 1.0 },
-			wantErr: "gateway.openai_session_continuity.handoff_warn_5h_threshold",
+			wantErr: "must be > 0 and < 0.95",
 		},
 		{
 			name:    "openai_session_continuity handoff_warn_5h_threshold 不能为 NaN",
@@ -3013,9 +3023,15 @@ func TestGatewayOpenAISessionContinuityConfigDefaultsAndEnv(t *testing.T) {
 		cfg.Gateway.OpenAISessionContinuity.HandoffCacheTTLSeconds = 60
 		require.NoError(t, cfg.Validate())
 
-		cfg.Gateway.OpenAISessionContinuity.HandoffWarn5hThreshold = 0.99
+		cfg.Gateway.OpenAISessionContinuity.HandoffWarn5hThreshold = 0.94
 		cfg.Gateway.OpenAISessionContinuity.HandoffSummaryMaxTokens = 4096
 		cfg.Gateway.OpenAISessionContinuity.HandoffCacheTTLSeconds = 604800
 		require.NoError(t, cfg.Validate())
+
+		cfg.Gateway.OpenAISessionContinuity.HandoffWarn5hThreshold = 0.95
+		require.ErrorContains(t, cfg.Validate(), "must be > 0 and < 0.95")
+
+		cfg.Gateway.OpenAISessionContinuity.HandoffWarn5hThreshold = 0.99
+		require.ErrorContains(t, cfg.Validate(), "must be > 0 and < 0.95")
 	})
 }
