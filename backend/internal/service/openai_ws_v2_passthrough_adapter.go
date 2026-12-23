@@ -1126,6 +1126,11 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				} else {
 					payload = next
 				}
+				if strippedPayload, strippedCount := s.stripForeignOpenAIEncryptedContentLogged(
+					ctx, account, payload, "ingress_ws_passthrough_proactive_foreign_encrypted_strip", turnNo,
+				); strippedCount > 0 {
+					payload = strippedPayload
+				}
 			}
 			out, blocked, policyErr := s.applyOpenAIFastPolicyToWSResponseCreate(ctx, account, model, payload)
 			// 多轮 passthrough usage：仅在成功（non-block / non-err）
@@ -1199,6 +1204,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		firstTurnStartedAt = hooks.InitialTurnStartedAt
 	}
 	failureAccountSideEffectsApplied := false
+	encOwnerRecorder := openAIEncryptedContentOwnerRecorder{svc: s, account: account}
 	relayResult, relayExit := openaiwsv2.RunEntry(openaiwsv2.EntryInput{
 		Ctx:                ctx,
 		ClientConn:         policyClientConn,
@@ -1313,6 +1319,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 					return nil
 				}
 				eventType, _, _ := parseOpenAIWSEventEnvelope(payload)
+				encOwnerRecorder.ObserveEvent(ctx, eventType, payload)
 				if eventType == "response.created" {
 					failureAccountSideEffectsApplied = false
 				}

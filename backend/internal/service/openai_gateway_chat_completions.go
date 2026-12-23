@@ -251,6 +251,11 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 				responsesBody = stripped
 			}
 		}
+		if strippedBody, strippedCount := s.stripForeignOpenAIEncryptedContentLogged(
+			ctx, account, responsesBody, "chat_completions_responses_shape_proactive_foreign_encrypted_strip", 0,
+		); strippedCount > 0 {
+			responsesBody = strippedBody
+		}
 		var normalizedServiceTier string
 		responsesBody, normalizedServiceTier, err = normalizeResponsesBodyServiceTier(responsesBody)
 		if err != nil {

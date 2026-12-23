@@ -2306,6 +2306,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 
 	usage := &OpenAIUsage{}
 	imageCounter := newOpenAIImageOutputCounter()
+	encOwnerRecorder := openAIEncryptedContentOwnerRecorder{svc: s, account: account}
 	var firstTokenMs *int
 	responseID := ""
 	ttftMode := s.openAITTFTMode(ctx)
@@ -2623,6 +2624,9 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 				ms := int(time.Since(startTime).Milliseconds())
 				firstTokenMs = &ms
 			}
+			if !sawFailedEvent {
+				encOwnerRecorder.ObserveEvent(ctx, eventType, dataBytes)
+			}
 			s.parseSSEUsageBytesWithType(dataBytes, eventType, usage)
 		}
 		if line == "" {
@@ -2821,6 +2825,7 @@ func (s *OpenAIGatewayService) handleNonStreamingResponsePassthrough(
 	if !writeOpenAICompactSSEBridge(c, resp.StatusCode, body) {
 		c.Data(resp.StatusCode, contentType, body)
 	}
+	s.recordOpenAIResponseEncryptedContentOwners(ctx, account, body)
 	return &openaiNonStreamingResultPassthrough{
 		OpenAIUsage:      usage,
 		usage:            usage,
@@ -2905,6 +2910,18 @@ func (s *OpenAIGatewayService) handlePassthroughSSEToJSON(resp *http.Response, c
 		// 不会覆盖已存在的 Content-Type，这里需显式设置为聚合后的类型。
 		c.Writer.Header().Set("Content-Type", contentType)
 		c.Data(resp.StatusCode, contentType, body)
+	}
+	reqCtx := context.Background()
+	if c != nil && c.Request != nil {
+		reqCtx = c.Request.Context()
+	}
+	if ok {
+		s.recordOpenAIResponseEncryptedContentOwners(reqCtx, account, body)
+	} else if bytes.Contains(body, openAIEncryptedContentKeyBytes) {
+		encOwnerRecorder := openAIEncryptedContentOwnerRecorder{svc: s, account: account}
+		forEachOpenAISSEFrame(bodyText, func(eventType string, data []byte) {
+			encOwnerRecorder.ObserveEvent(reqCtx, eventType, data)
+		})
 	}
 
 	return &openaiNonStreamingResultPassthrough{

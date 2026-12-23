@@ -12,13 +12,17 @@ import (
 )
 
 const (
-	openAIWSResponseAccountCachePrefix = "openai:response:"
-	openAIHTTPResponseOwnerUserPrefix  = "openai:http-response-owner:user:"
-	openAIHTTPResponseOwnerKeyPrefix   = "openai:http-response-owner:key:"
-	openAIWSStateStoreCleanupInterval  = time.Minute
-	openAIWSStateStoreCleanupMaxPerMap = 512
-	openAIWSStateStoreMaxEntriesPerMap = 65536
-	openAIWSStateStoreRedisTimeout     = 3 * time.Second
+	openAIWSResponseAccountCachePrefix      = "openai:response:"
+	openAIHTTPResponseOwnerUserPrefix       = "openai:http-response-owner:user:"
+	openAIHTTPResponseOwnerKeyPrefix        = "openai:http-response-owner:key:"
+	openAIWSStateStoreCleanupInterval       = time.Minute
+	openAIWSStateStoreCleanupMaxPerMap      = 512
+	openAIWSStateStoreMaxEntriesPerMap      = 65536
+	openAIWSStateStoreRedisTimeout          = 3 * time.Second
+	openAIEncryptedContentOwnerDefaultTTL   = 2 * time.Hour
+	openAIEncryptedContentOwnerBackfillTTL  = 30 * time.Minute
+	openAIEncryptedContentOwnerWriteTimeout = 2 * time.Second
+	openAIEncryptedContentOwnerReadTimeout  = 500 * time.Millisecond
 )
 
 type openAIWSAccountBinding struct {
@@ -52,6 +56,21 @@ type openAIWSSessionConnBinding struct {
 type openAIWSInvalidEncryptedBinding struct {
 	digests   map[string]struct{}
 	expiresAt time.Time
+}
+
+// openAIEncryptedContentOwnerBinding 记录单条 encrypted_content 摘要对应的
+// 规范签发账号 ID 及本地 L1 缓存过期时间。
+type openAIEncryptedContentOwnerBinding struct {
+	ownerAccountID int64
+	expiresAt      time.Time
+}
+
+// OpenAIEncryptedContentOwnerCache 是 GatewayCache 的可选 Redis 子接口，
+// 用于多副本共享 OpenAI encrypted_content 摘要 -> 规范签发账号归属映射。
+// 不修改 GatewayCache 主接口，保持所有既有测试 mock 向后兼容。
+type OpenAIEncryptedContentOwnerCache interface {
+	BindEncryptedContentOwners(ctx context.Context, digests []string, ownerAccountID int64, ttl time.Duration) error
+	GetEncryptedContentOwners(ctx context.Context, digests []string) (map[string]int64, error)
 }
 
 // openAIWSInvalidEncryptedDigestsPerSession 是单会话摘要集合的存储自保护上限。
@@ -92,6 +111,12 @@ type OpenAIWSStateStore interface {
 	// HasAnySessionInvalidEncryptedContent 是热路径快速探测：全局无记录时
 	// 调用方可跳过会话哈希计算与摘要匹配。
 	HasAnySessionInvalidEncryptedContent() bool
+
+	// encrypted_content 事前归属追踪：记录每条密文摘要的规范签发账号 ID，
+	// 供跨账号切换发前主动预剥离使用。先读写进程内有界 L1 缓存，未命中时
+	// 可选回源 OpenAIEncryptedContentOwnerCache（Redis）并回填 L1。
+	BindEncryptedContentOwners(ctx context.Context, digests []string, ownerAccountID int64, ttl time.Duration)
+	GetEncryptedContentOwners(ctx context.Context, digests []string) map[string]int64
 }
 
 type defaultOpenAIWSStateStore struct {
@@ -111,6 +136,9 @@ type defaultOpenAIWSStateStore struct {
 	sessionInvalidEncryptedMu sync.RWMutex
 	sessionInvalidEncrypted   map[string]openAIWSInvalidEncryptedBinding
 
+	encryptedContentOwnersMu sync.RWMutex
+	encryptedContentOwners   map[string]openAIEncryptedContentOwnerBinding
+
 	lastCleanupUnixNano atomic.Int64
 }
 
@@ -124,6 +152,7 @@ func NewOpenAIWSStateStore(cache GatewayCache) OpenAIWSStateStore {
 		sessionToTurnState:      make(map[string]openAIWSTurnStateBinding, 256),
 		sessionToConn:           make(map[string]openAIWSSessionConnBinding, 256),
 		sessionInvalidEncrypted: make(map[string]openAIWSInvalidEncryptedBinding),
+		encryptedContentOwners:  make(map[string]openAIEncryptedContentOwnerBinding),
 	}
 	store.lastCleanupUnixNano.Store(time.Now().UnixNano())
 	return store
@@ -491,6 +520,135 @@ func (s *defaultOpenAIWSStateStore) HasAnySessionInvalidEncryptedContent() bool 
 	return len(s.sessionInvalidEncrypted) > 0
 }
 
+func (s *defaultOpenAIWSStateStore) BindEncryptedContentOwners(ctx context.Context, digests []string, ownerAccountID int64, ttl time.Duration) {
+	if s == nil || ownerAccountID <= 0 || len(digests) == 0 {
+		return
+	}
+	normalized := normalizeOpenAIEncryptedContentDigests(digests)
+	if len(normalized) == 0 {
+		return
+	}
+	if ttl <= 0 {
+		ttl = openAIEncryptedContentOwnerDefaultTTL
+	}
+	s.maybeCleanup()
+
+	expiresAt := time.Now().Add(ttl)
+	s.encryptedContentOwnersMu.Lock()
+	if s.encryptedContentOwners == nil {
+		s.encryptedContentOwners = make(map[string]openAIEncryptedContentOwnerBinding, len(normalized))
+	}
+	for _, digest := range normalized {
+		ensureBindingCapacity(s.encryptedContentOwners, digest, openAIWSStateStoreMaxEntriesPerMap)
+		s.encryptedContentOwners[digest] = openAIEncryptedContentOwnerBinding{
+			ownerAccountID: ownerAccountID,
+			expiresAt:      expiresAt,
+		}
+	}
+	s.encryptedContentOwnersMu.Unlock()
+
+	ownerCache, ok := s.cache.(OpenAIEncryptedContentOwnerCache)
+	if !ok || ownerCache == nil {
+		return
+	}
+	baseCtx := context.Background()
+	if ctx != nil {
+		baseCtx = context.WithoutCancel(ctx)
+	}
+	writeCtx, cancel := context.WithTimeout(baseCtx, openAIEncryptedContentOwnerWriteTimeout)
+	_ = ownerCache.BindEncryptedContentOwners(writeCtx, normalized, ownerAccountID, ttl)
+	cancel()
+}
+
+func (s *defaultOpenAIWSStateStore) GetEncryptedContentOwners(ctx context.Context, digests []string) map[string]int64 {
+	if s == nil || len(digests) == 0 {
+		return nil
+	}
+	normalized := normalizeOpenAIEncryptedContentDigests(digests)
+	if len(normalized) == 0 {
+		return nil
+	}
+	s.maybeCleanup()
+
+	now := time.Now()
+	var result map[string]int64
+	var missing []string
+	s.encryptedContentOwnersMu.RLock()
+	for _, digest := range normalized {
+		if binding, ok := s.encryptedContentOwners[digest]; ok && binding.ownerAccountID > 0 && now.Before(binding.expiresAt) {
+			if result == nil {
+				result = make(map[string]int64, len(normalized))
+			}
+			result[digest] = binding.ownerAccountID
+		} else {
+			missing = append(missing, digest)
+		}
+	}
+	s.encryptedContentOwnersMu.RUnlock()
+
+	if len(missing) == 0 {
+		return result
+	}
+
+	ownerCache, ok := s.cache.(OpenAIEncryptedContentOwnerCache)
+	if !ok || ownerCache == nil {
+		return result
+	}
+	parentCtx := ctx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	readCtx, cancel := context.WithTimeout(parentCtx, openAIEncryptedContentOwnerReadTimeout)
+	remoteOwners, err := ownerCache.GetEncryptedContentOwners(readCtx, missing)
+	cancel()
+	if err != nil || len(remoteOwners) == 0 {
+		return result
+	}
+
+	backfillExpiry := time.Now().Add(openAIEncryptedContentOwnerBackfillTTL)
+	s.encryptedContentOwnersMu.Lock()
+	if s.encryptedContentOwners == nil {
+		s.encryptedContentOwners = make(map[string]openAIEncryptedContentOwnerBinding, len(remoteOwners))
+	}
+	for _, digest := range missing {
+		ownerID := remoteOwners[digest]
+		if ownerID <= 0 {
+			continue
+		}
+		if result == nil {
+			result = make(map[string]int64, len(remoteOwners))
+		}
+		result[digest] = ownerID
+		ensureBindingCapacity(s.encryptedContentOwners, digest, openAIWSStateStoreMaxEntriesPerMap)
+		s.encryptedContentOwners[digest] = openAIEncryptedContentOwnerBinding{
+			ownerAccountID: ownerID,
+			expiresAt:      backfillExpiry,
+		}
+	}
+	s.encryptedContentOwnersMu.Unlock()
+	return result
+}
+
+func normalizeOpenAIEncryptedContentDigests(digests []string) []string {
+	if len(digests) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(digests))
+	out := make([]string, 0, len(digests))
+	for _, raw := range digests {
+		d := strings.TrimSpace(raw)
+		if d == "" {
+			continue
+		}
+		if _, dup := seen[d]; dup {
+			continue
+		}
+		seen[d] = struct{}{}
+		out = append(out, d)
+	}
+	return out
+}
+
 func (s *defaultOpenAIWSStateStore) maybeCleanup() {
 	if s == nil {
 		return
@@ -528,6 +686,26 @@ func (s *defaultOpenAIWSStateStore) maybeCleanup() {
 	s.sessionInvalidEncryptedMu.Lock()
 	cleanupExpiredInvalidEncryptedBindings(s.sessionInvalidEncrypted, now, openAIWSStateStoreCleanupMaxPerMap)
 	s.sessionInvalidEncryptedMu.Unlock()
+
+	s.encryptedContentOwnersMu.Lock()
+	cleanupExpiredEncryptedContentOwnerBindings(s.encryptedContentOwners, now, openAIWSStateStoreCleanupMaxPerMap)
+	s.encryptedContentOwnersMu.Unlock()
+}
+
+func cleanupExpiredEncryptedContentOwnerBindings(bindings map[string]openAIEncryptedContentOwnerBinding, now time.Time, maxScan int) {
+	if len(bindings) == 0 || maxScan <= 0 {
+		return
+	}
+	scanned := 0
+	for key, binding := range bindings {
+		if now.After(binding.expiresAt) {
+			delete(bindings, key)
+		}
+		scanned++
+		if scanned >= maxScan {
+			break
+		}
+	}
 }
 
 func cleanupExpiredInvalidEncryptedBindings(bindings map[string]openAIWSInvalidEncryptedBinding, now time.Time, maxScan int) {

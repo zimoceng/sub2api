@@ -361,6 +361,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 
 	usage := &OpenAIUsage{}
 	imageCounter := newOpenAIImageOutputCounter()
+	encOwnerRecorder := openAIEncryptedContentOwnerRecorder{svc: s, account: account}
 	var firstTokenMs *int
 	responseID := ""
 	var finalResponse []byte
@@ -663,6 +664,7 @@ readLoop:
 			parseOpenAIWSResponseUsageFromCompletedEvent(message, usage)
 		}
 		imageCounter.AddSSEData(message)
+		encOwnerRecorder.ObserveEvent(ctx, eventType, message)
 
 		if eventType == "error" || eventType == "response.failed" {
 			markOpenAICyberPolicyEvent(c, message, http.StatusOK, usage)

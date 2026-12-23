@@ -1,6 +1,6 @@
 # RFC: Session-Continuity-First OpenAI Scheduler (会话连贯优先调度引擎)
 
-- **Status**: Implemented (Milestone 1)
+- **Status**: Implemented (Milestone 1 & Milestone 2)
 - **Target Branch**: `feat/rust-tls-gateway` (based on `Wei-Shaw/sub2api@v0.2.30`, GNU LGPL-3.0)
 - **Author**: `sub2api-rust-gateway` contributors
 - **Created**: 2026-12-23
@@ -33,9 +33,9 @@ Root-cause analysis identifies **four cross-account handover penalties** that tr
 4. **Dual-Path Coverage (Advanced + Legacy Schedulers)**: Shared coordinator works identically whether `openai_advanced_scheduler_enabled` is `true` (`defaultOpenAIAccountScheduler`) or `false` (`selectAccountWithLoadAwareness`).
 5. **Zero External Dependencies & Zero Mock Breakage**: No new third-party dependencies (`prometheus/client_golang` not required) and zero signature changes to `GatewayCache` (preserving all 17 existing test stubs).
 
-### Non-Goals (Milestone 1)
-- Active server-side plaintext handoff summarization before forced switch (deferred to **Milestone 2: Proactive Context Handoff Checkpoint**).
-- Multi-node distributed Redis ZSET sync for active heavy sessions (Milestone 1 provides a bounded in-memory tracker plus an optional sub-interface hook for multi-replica Redis extension in Milestone 2).
+### Non-Goals (Milestone 1–2)
+- Active server-side plaintext handoff summarization before forced switch (deferred to **Milestone 3: Proactive Context Handoff Checkpoint**).
+- Multi-node distributed Redis ZSET sync for active heavy sessions (Milestone 1 provides a bounded in-memory tracker plus an optional `GatewayActiveHeavySessionStore` sub-interface hook; Milestone 2 adds multi-replica Redis sync specifically for `encrypted_content` ownership via the optional `OpenAIEncryptedContentOwnerCache` sub-interface).
 
 ---
 
@@ -159,7 +159,7 @@ Implemented with zero new dependencies using `atomic.Int64` counters on `openAIS
 | --- | --- | --- | --- |
 | `session_midway_switch_rate` (`midway_switch_total`, `existing_sticky_attempts`, `failover_switch_total`) | `sub2api_openai_session_continuity_session_midway_switch_rate` (`_midway_switch_total`, `_existing_sticky_attempts_total`, `_failover_switch_total`) | `midway_switch_total / existing_sticky_attempts` (clamped `<= 1.0`, monotonic atomic read order) | Logical turn completion (`RecordOpenAISessionContinuityCompletion`) & direct `Select` when `prevStickyID > 0 && selectedID != prevStickyID`, plus `RecordOpenAIPlatformAccountSwitch(PlatformOpenAI)` |
 | `cache_cold_start_tokens_on_switch` (`switch_observed_responses`) | `sub2api_openai_session_continuity_cache_cold_start_tokens_on_switch_total` (`_switch_observed_responses_total`) | Cumulative `max(0, usage.InputTokens - usage.CacheReadInputTokens)` ONLY on genuine mid-conversation switches (`initialStickyAccountID > 0 && finalAccountID != initialStickyAccountID`) | Text handlers (`Responses`, `Messages`, `ChatCompletions`, `ResponsesWebSocket` `AfterTurn`) via `RecordOpenAISessionContinuityCompletion` |
-| `encrypted_content_strip_rate` (`encrypted_strip_events_total`, `encrypted_strip_items_total`) | `sub2api_openai_session_continuity_encrypted_content_strip_rate` (`_encrypted_strip_events_total`, `_encrypted_strip_items_total`) | `encrypted_strip_events_total / total_openai_selections` (only incremented when `itemsStripped > 0` on OpenAI accounts) | `stripSessionInvalidEncryptedContentLogged`, `openai_gateway_forward.go` reactive strip, `deriveOpenAIForwardAttemptBody` (`SanitizeOpenAICrossModeFailoverReasoningCount`) |
+| `encrypted_content_strip_rate` (`encrypted_strip_events_total`, `encrypted_strip_items_total`, `proactive_encrypted_strip_events_total`, `proactive_encrypted_strip_items_total`, `reactive_encrypted_strip_events_total`, `reactive_encrypted_strip_items_total`) | `sub2api_openai_session_continuity_encrypted_content_strip_rate` (`_encrypted_strip_{events,items}_total`, `_proactive_encrypted_strip_{events,items}_total`, `_reactive_encrypted_strip_{events,items}_total`) | `encrypted_strip_events_total / total_openai_selections`, where `encrypted_strip_* = proactive_* + reactive_*` (only incremented when `itemsStripped > 0` on OpenAI accounts) | Proactive: `stripForeignOpenAIEncryptedContentRaw` / `FromReplayItems` (HTTP standard & passthrough, WS ingress/bridge/passthrough, Cursor `isResponsesShape`) + `deriveOpenAIForwardAttemptBody` cross-mode pre-strip; Reactive: `stripSessionInvalidEncryptedContentLogged` & `openai_gateway_forward.go` post-400 strip |
 | `drain_select_light_total`, `drain_select_sticky_total`, `drain_select_heavy_fallback_total`, `drain_completed_tokens` | `sub2api_openai_session_continuity_drain_select_total{kind="light\|sticky\|heavy_fallback"}`, `sub2api_openai_session_continuity_drain_completed_tokens_total` | Draining account selection breakdown + cumulative `input + output` tokens completed on draining accounts | Account selection & `RecordOpenAISessionContinuityCompletion` when `SelectedAccountDraining == true` |
 | `total_openai_selections`, `heavy_requests_total`, `light_requests_total`, `tracked_heavy_accounts`, `active_heavy_sessions` | `sub2api_openai_session_continuity_selections_total`, `sub2api_openai_session_continuity_workload_requests_total{class="heavy\|light"}`, `_tracked_heavy_accounts`, `_active_heavy_sessions` | OpenAI text selection volume (`total == heavy + light`) and active heavy slot occupancy | `openAISessionContinuityCoordinator` |
 
@@ -180,11 +180,61 @@ All keys live under `gateway.openai_session_continuity` in `backend/internal/con
 
 ---
 
-## 6. Milestone 2 Preview: Proactive Context Handoff Checkpoint (后续演进预览)
+## 6. Milestone 2: Proactive `encrypted_content` Owner Tracking & Zero-400 Pre-Strip (Implemented)
 
-Once Milestone 1 establishes baseline metrics on `session_midway_switch_rate` and `encrypted_content_strip_rate`, Milestone 2 will tackle the remaining unavoidable switches:
-1. **Proactive Cross-Tier Ciphertext Pre-Strip**: When switching across incompatible auth tiers (OAuth ↔ API Key), pre-strip incompatible `encrypted_content` items before the first upstream attempt to save 1 full RTT and avoid an unnecessary upstream `400`.
-2. **Handoff Checkpoint Summary (Opt-in Experimental)**: When an active heavy session approaches a handoff warning watermark (e.g. `hard_stop - 5%`) and carries server-encrypted `compaction` items, optionally synthesize a concise plaintext developer handoff note using Account A while Account A can still decrypt its own context, then seamlessly attach that summary on Account B.
+While Milestone 1 minimizes mid-session switches, unavoidable failovers (rate limits, hard quota pause, upstream outages) still move an active conversation from Account A to Account B. Milestone 2 eliminates the 1-RTT `400 invalid_encrypted_content` penalty on those switches by tracking ciphertext provenance at issuance time and stripping foreign ciphertexts *before* sending to Account B.
+
+### 6.1 Canonical Owner Boundary & Core Invariants
+
+1. **Canonical Credential Principal (`openAIEncryptedContentOwnerID`)**:
+   - Returns `0` for `nil` or non-OpenAI accounts (opt-out).
+   - For credential shadows (`account.IsShadow()` with valid `ParentAccountID`), maps to `*account.ParentAccountID` so a Spark shadow and its OAuth parent share the exact same owner ID on both issuance and pre-send check.
+   - Otherwise returns `account.ID`.
+2. **Strict Fail-Open Semantics**:
+   - `ownerID == 0` (unknown, expired, pre-existing ciphertext, or Redis timeout/error) → **preserve untouched** (existing reactive 400 recovery remains the fallback).
+   - `ownerID > 0 && ownerID == targetOwnerID` → **preserve untouched** (same credential principal can decrypt).
+   - `ownerID > 0 && ownerID != targetOwnerID` → **proactively strip before upstream send**.
+3. **Attempt Immutability & No False Blacklisting**:
+   - Proactive stripping produces a fresh attempt payload copy; it **never mutates** handler-owned immutable `forwardBody` / `poolPolicyBody` / `firstClientMessage`.
+   - Proactively stripped foreign digests are **never written** to the session-global `MarkSessionInvalidEncryptedContent` blacklist, so if a later turn returns to Account A, Account A's ciphertexts remain intact.
+   - On the standard HTTP/WSv2 path (`openai_gateway_forward.go`), proactive stripping updates `lineageEntryBody`, `requestView`, and clears `reqBody = nil` so a subsequent reactive 400 caused by a different unknown ciphertext never re-collects already-stripped digests.
+4. **Zero Hot-Path Overhead**:
+   - Every response observer and pre-send guard short-circuits with `bytes.Contains(payload, []byte("encrypted_content"))` before any JSON parsing, lock acquisition, or Redis I/O.
+
+### 6.2 Two-Tier Storage: Bounded L1 + Optional Redis Sub-Interface
+
+- **Zero `GatewayCache` Breakage**: Multi-replica Redis sharing is declared via an optional sub-interface in `openai_ws_state_store.go` (`OpenAIEncryptedContentOwnerCache`: `BindEncryptedContentOwners`, `GetEncryptedContentOwners`) implemented by `*repository.gatewayCache` with a compile-time assertion. All 17 existing `GatewayCache` test mocks remain untouched and `depguard` boundaries are preserved.
+- **Redis Layout (`gateway_cache.go`)**:
+  - Key: `openai:enc_owner:<sha256_hex>`, deduplicated and capped at **64 digests per batch** to prevent amplification.
+  - Write: single `rdb.Pipeline()` batch `SET EX` with a 2s timeout (`context.WithoutCancel` on response completion so client disconnect does not drop durable bindings), best-effort ignored on failure.
+  - Read: single `rdb.MGet` with a 500ms timeout; skips `redis.Nil` / non-positive integers and fails open on error.
+- **Bounded L1 (`defaultOpenAIWSStateStore`)**:
+  - `encryptedContentOwners map[string]openAIEncryptedContentOwnerBinding` capped at `openAIWSStateStoreMaxEntriesPerMap` (`65536`) with incremental expiry sweep in `maybeCleanup()`.
+  - Default TTL: `max(s.openAIWSSessionStickyTTL(), 2h)`.
+  - Read path queries L1 first, fetches only L1-missing/expired digests from Redis in one `MGET`, and backfills L1 so subsequent turns incur zero network overhead.
+
+### 6.3 End-to-End Hook Coverage
+
+```text
+Upstream Response (Issuance -> Bind ownerID)
+  ├─ 1. HTTP non-passthrough SSE / JSON / SSE-to-JSON (/responses & /compact)
+  ├─ 2. HTTP passthrough SSE / JSON / SSE-to-JSON (/responses & /compact)
+  ├─ 3. WSv2 upstream forwarder (forwardOpenAIWSV2)
+  ├─ 4. WS ingress native & WSv2 passthrough (sendAndRelay, BeforeWriteClient)
+  └─ 5. WS HTTP bridge (proxyOpenAIWSHTTPBridgeTurn)
+        (single-stream dedup avoids writing twice across output_item.done + response.completed)
+
+Pre-Send Request (Lookup owners -> Strip foreign -> Record proactive metric)
+  ├─ 1. HTTP /v1/responses & /compact: Standard path + Passthrough path
+  ├─ 2. WS ingress: http_bridge (payload + replay + failover replay), Native WS (payload + replay), WSv2 passthrough (first + follow-up frames)
+  ├─ 3. /v1/chat/completions Cursor isResponsesShape -> Responses upstream
+  └─ 4. Cross-mode passthrough -> non-passthrough failover (deriveOpenAIForwardAttemptBody -> proactive metric)
+```
+
+### 6.4 Milestone 3 Preview: Proactive Context Handoff Checkpoint & Distributed Heavy Slots
+
+1. **Handoff Checkpoint Summary (Opt-in Experimental)**: When an active heavy session approaches a handoff warning watermark (e.g. `hard_stop - 5%`) and carries server-encrypted `compaction` items, optionally synthesize a concise plaintext developer handoff note using Account A while Account A can still decrypt its own context, then seamlessly attach that summary on Account B.
+2. **Multi-Replica Heavy Session Sync**: Implement `GatewayActiveHeavySessionStore` over Redis ZSET for cross-pod active heavy session visibility.
 
 ---
 
@@ -202,5 +252,10 @@ Once Milestone 1 establishes baseline metrics on `session_midway_switch_rate` an
    - Active heavy session slot tracker: enforces `max_active_heavy_sessions=1`, excludes self `sessionHash`, respects TTL expiry & hard map caps under concurrent goroutines.
    - Both Advanced (`defaultOpenAIAccountScheduler`) and Legacy (`selectAccountWithLoadAwareness`) paths tested.
    - All 4 metrics + JSON & `?format=prometheus` admin ops endpoint verified.
-2. **A/B Evaluation**:
+2. **Milestone 2 Unit Tests (`gateway_cache_encrypted_owner_test.go`, `openai_ws_state_store_test.go`, `openai_encrypted_content_lineage_test.go`, `openai_session_continuity_test.go`, `openai_gateway_reasoning_failover_test.go`, `ops_openai_continuity_handler_test.go`)**:
+   - L1 + Redis sub-interface (`OpenAIEncryptedContentOwnerCache`) batch dedup, 64-item batch cap, cross-replica L1 backfill, TTL expiry, capacity eviction, and Redis error/timeout fail-open.
+   - Issuance extraction across SSE `response.output_item.done`, `response.completed` / `response.done`, non-streaming JSON, `/responses/compact` (`compaction` items), direct items, ignoring echoed `input`, and single-stream deduplication.
+   - End-to-end cross-account pre-strip: Account A issues `reasoning` + `compaction` -> switching to Account B strips proactively (zero upstream 400) while preserving non-encrypted messages; returning to Account A retains ciphertexts untouched (no mutation, no blacklist); unknown ciphertexts (`ownerID == 0`) pass through fail-open; shadow account and parent account share canonical owner ID; Passthrough, WS `http_bridge`/replay items, and Cursor `isResponsesShape` paths covered.
+   - Continuity metric split: `proactive` vs `reactive` counters sum strictly to `encrypted_strip_events_total` / `encrypted_strip_items_total` across JSON and `?format=prometheus`.
+3. **A/B Evaluation**:
    - Run 24–48h with `enabled=false` (metrics still passively observe `midway_switch_rate` & `encrypted_strip_rate`!) vs 24–48h with `enabled=true`, and compare aggregated anonymized metrics only.

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -312,4 +313,207 @@ func TestWithOpenAIWSStateStoreRedisTimeout_WithParentContext(t *testing.T) {
 	require.NotNil(t, ctx)
 	_, ok := ctx.Deadline()
 	require.True(t, ok, "应附加短超时")
+}
+
+type stubEncryptedContentOwnerGatewayCache struct {
+	stubGatewayCache
+
+	mu             sync.Mutex
+	owners         map[string]int64
+	bindCalls      int
+	getCalls       int
+	lastBindArgs   []string
+	lastGetArgs    []string
+	lastBindCtxErr error
+	lastBindDelta  time.Duration
+	lastGetDelta   time.Duration
+	bindErr        error
+	getErr         error
+	getDelay       time.Duration
+}
+
+func newStubEncryptedContentOwnerGatewayCache() *stubEncryptedContentOwnerGatewayCache {
+	return &stubEncryptedContentOwnerGatewayCache{
+		owners: make(map[string]int64),
+	}
+}
+
+func (c *stubEncryptedContentOwnerGatewayCache) BindEncryptedContentOwners(ctx context.Context, digests []string, ownerAccountID int64, _ time.Duration) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.bindCalls++
+	c.lastBindArgs = append([]string(nil), digests...)
+	c.lastBindCtxErr = ctx.Err()
+	if deadline, ok := ctx.Deadline(); ok {
+		c.lastBindDelta = time.Until(deadline)
+	}
+	if c.bindErr != nil {
+		return c.bindErr
+	}
+	for _, d := range digests {
+		c.owners[d] = ownerAccountID
+	}
+	return nil
+}
+
+func (c *stubEncryptedContentOwnerGatewayCache) GetEncryptedContentOwners(ctx context.Context, digests []string) (map[string]int64, error) {
+	c.mu.Lock()
+	c.getCalls++
+	c.lastGetArgs = append([]string(nil), digests...)
+	if deadline, ok := ctx.Deadline(); ok {
+		c.lastGetDelta = time.Until(deadline)
+	}
+	delay := c.getDelay
+	getErr := c.getErr
+	c.mu.Unlock()
+
+	if delay > 0 {
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
+	if getErr != nil {
+		return nil, getErr
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make(map[string]int64, len(digests))
+	for _, d := range digests {
+		if id, ok := c.owners[d]; ok && id > 0 {
+			out[d] = id
+		}
+	}
+	return out, nil
+}
+
+func TestOpenAIWSStateStore_EncryptedContentOwners_TwoTierBackfillAndTimeouts(t *testing.T) {
+	sharedCache := newStubEncryptedContentOwnerGatewayCache()
+	replicaA := NewOpenAIWSStateStore(sharedCache)
+	replicaB := NewOpenAIWSStateStore(sharedCache)
+
+	// Even when the downstream request ctx is already canceled, Bind must still
+	// persist to L1 and Redis under a short bounded timeout.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	replicaA.BindEncryptedContentOwners(canceledCtx, []string{"d1", "d2", "d1"}, 101, time.Hour)
+
+	sharedCache.mu.Lock()
+	require.Equal(t, 1, sharedCache.bindCalls)
+	require.Equal(t, []string{"d1", "d2"}, sharedCache.lastBindArgs)
+	require.NoError(t, sharedCache.lastBindCtxErr, "write must detach from client cancel")
+	require.Greater(t, sharedCache.lastBindDelta, time.Duration(0))
+	require.LessOrEqual(t, sharedCache.lastBindDelta, openAIEncryptedContentOwnerWriteTimeout)
+	sharedCache.mu.Unlock()
+
+	// Replica A hits L1 directly with zero Redis reads.
+	ownersA := replicaA.GetEncryptedContentOwners(context.Background(), []string{"d1", "d2"})
+	require.Equal(t, map[string]int64{"d1": 101, "d2": 101}, ownersA)
+	sharedCache.mu.Lock()
+	require.Equal(t, 0, sharedCache.getCalls)
+	sharedCache.mu.Unlock()
+
+	// Replica B misses L1 -> single Redis MGET with <=500ms timeout -> backfills L1.
+	ownersB := replicaB.GetEncryptedContentOwners(context.Background(), []string{"d1", "d2", "d_unknown"})
+	require.Equal(t, map[string]int64{"d1": 101, "d2": 101}, ownersB)
+	sharedCache.mu.Lock()
+	require.Equal(t, 1, sharedCache.getCalls)
+	require.Equal(t, []string{"d1", "d2", "d_unknown"}, sharedCache.lastGetArgs)
+	require.Greater(t, sharedCache.lastGetDelta, time.Duration(0))
+	require.LessOrEqual(t, sharedCache.lastGetDelta, openAIEncryptedContentOwnerReadTimeout)
+	sharedCache.mu.Unlock()
+
+	// Subsequent read on Replica B for d1/d2 hits backfilled L1 with zero Redis I/O.
+	ownersB2 := replicaB.GetEncryptedContentOwners(context.Background(), []string{"d1", "d2"})
+	require.Equal(t, map[string]int64{"d1": 101, "d2": 101}, ownersB2)
+	sharedCache.mu.Lock()
+	require.Equal(t, 1, sharedCache.getCalls, "backfilled L1 entries must avoid repeat Redis queries")
+	sharedCache.mu.Unlock()
+
+	// Partial L1 hit + partial miss only queries missing digests in Redis.
+	sharedCache.mu.Lock()
+	sharedCache.owners["d3"] = 202
+	sharedCache.mu.Unlock()
+	ownersB3 := replicaB.GetEncryptedContentOwners(context.Background(), []string{"d1", "d3"})
+	require.Equal(t, map[string]int64{"d1": 101, "d3": 202}, ownersB3)
+	sharedCache.mu.Lock()
+	require.Equal(t, 2, sharedCache.getCalls)
+	require.Equal(t, []string{"d3"}, sharedCache.lastGetArgs)
+	sharedCache.mu.Unlock()
+}
+
+func TestOpenAIWSStateStore_EncryptedContentOwners_TTLExpiryCleanupAndFailOpen(t *testing.T) {
+	t.Run("L1 TTL expiry and incremental cleanup", func(t *testing.T) {
+		raw := NewOpenAIWSStateStore(nil)
+		store, ok := raw.(*defaultOpenAIWSStateStore)
+		require.True(t, ok)
+
+		store.BindEncryptedContentOwners(context.Background(), []string{"d_exp"}, 55, 25*time.Millisecond)
+		require.Equal(t, map[string]int64{"d_exp": 55}, store.GetEncryptedContentOwners(context.Background(), []string{"d_exp"}))
+
+		time.Sleep(45 * time.Millisecond)
+		require.Empty(t, store.GetEncryptedContentOwners(context.Background(), []string{"d_exp"}))
+
+		store.lastCleanupUnixNano.Store(time.Now().Add(-2 * openAIWSStateStoreCleanupInterval).UnixNano())
+		store.maybeCleanup()
+		store.encryptedContentOwnersMu.RLock()
+		require.Empty(t, store.encryptedContentOwners)
+		store.encryptedContentOwnersMu.RUnlock()
+	})
+
+	t.Run("Redis error and timeout fail open while preserving L1 hits", func(t *testing.T) {
+		errCache := newStubEncryptedContentOwnerGatewayCache()
+		errCache.bindErr = errors.New("redis write down")
+		errCache.getErr = errors.New("redis read down")
+		store := NewOpenAIWSStateStore(errCache)
+
+		// Best-effort write still populates L1 even when Redis fails.
+		store.BindEncryptedContentOwners(context.Background(), []string{"d_local"}, 88, time.Minute)
+		got := store.GetEncryptedContentOwners(context.Background(), []string{"d_local", "d_remote_err"})
+		require.Equal(t, map[string]int64{"d_local": 88}, got)
+
+		// Slow Redis read hits read timeout and fails open without blocking long.
+		slowCache := newStubEncryptedContentOwnerGatewayCache()
+		slowCache.owners["d_slow"] = 99
+		slowCache.getDelay = 2 * time.Second
+		slowStore := NewOpenAIWSStateStore(slowCache)
+		shortCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		started := time.Now()
+		slowOwners := slowStore.GetEncryptedContentOwners(shortCtx, []string{"d_slow"})
+		require.Empty(t, slowOwners)
+		require.Less(t, time.Since(started), 400*time.Millisecond)
+	})
+
+	t.Run("L1 capacity stays bounded at max entries", func(t *testing.T) {
+		raw := NewOpenAIWSStateStore(nil)
+		store, ok := raw.(*defaultOpenAIWSStateStore)
+		require.True(t, ok)
+
+		future := time.Now().Add(time.Hour)
+		store.encryptedContentOwnersMu.Lock()
+		for i := 0; i < openAIWSStateStoreMaxEntriesPerMap; i++ {
+			store.encryptedContentOwners[fmt.Sprintf("k_%d", i)] = openAIEncryptedContentOwnerBinding{
+				ownerAccountID: 1,
+				expiresAt:      future,
+			}
+		}
+		store.encryptedContentOwnersMu.Unlock()
+
+		store.BindEncryptedContentOwners(context.Background(), []string{"k_overflow_1", "k_overflow_2"}, 2, time.Hour)
+
+		store.encryptedContentOwnersMu.RLock()
+		size := len(store.encryptedContentOwners)
+		_, hasNew1 := store.encryptedContentOwners["k_overflow_1"]
+		_, hasNew2 := store.encryptedContentOwners["k_overflow_2"]
+		store.encryptedContentOwnersMu.RUnlock()
+
+		require.Equal(t, openAIWSStateStoreMaxEntriesPerMap, size)
+		require.True(t, hasNew1)
+		require.True(t, hasNew2)
+	})
 }

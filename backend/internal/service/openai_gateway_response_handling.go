@@ -359,6 +359,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 	// Dedup search tool calls across SSE events (item.done + response.completed
 	// both list the same call_id — counting both would ~2× the surcharge).
 	streamSearchSeen := make(map[string]struct{})
+	encOwnerRecorder := openAIEncryptedContentOwnerRecorder{svc: s, account: account}
 	resultWithUsage := func() *openaiStreamingResult {
 		return &openaiStreamingResult{
 			usage:            usage,
@@ -797,6 +798,9 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				ms := int(time.Since(startTime).Milliseconds())
 				firstTokenMs = &ms
 				stopFirstOutputTimer()
+			}
+			if !sawFailedEvent {
+				encOwnerRecorder.ObserveEvent(ctx, eventType, dataBytes)
 			}
 			s.parseSSEUsageBytesWithType(dataBytes, eventType, usage)
 			return
@@ -1949,6 +1953,7 @@ func (s *OpenAIGatewayService) handleNonStreamingResponse(ctx context.Context, r
 	if !writeOpenAICompactSSEBridge(c, resp.StatusCode, body) {
 		c.Data(resp.StatusCode, contentType, body)
 	}
+	s.recordOpenAIResponseEncryptedContentOwners(ctx, account, body)
 
 	return &openaiNonStreamingResult{
 		OpenAIUsage:      usage,
@@ -2063,6 +2068,18 @@ func (s *OpenAIGatewayService) handleSSEToJSON(resp *http.Response, c *gin.Conte
 		// 不会覆盖已存在的 Content-Type，这里需显式设置为聚合后的类型。
 		c.Writer.Header().Set("Content-Type", contentType)
 		c.Data(resp.StatusCode, contentType, body)
+	}
+	reqCtx := context.Background()
+	if c != nil && c.Request != nil {
+		reqCtx = c.Request.Context()
+	}
+	if ok {
+		s.recordOpenAIResponseEncryptedContentOwners(reqCtx, account, body)
+	} else if bytes.Contains(body, openAIEncryptedContentKeyBytes) {
+		encOwnerRecorder := openAIEncryptedContentOwnerRecorder{svc: s, account: account}
+		forEachOpenAISSEFrame(bodyText, func(eventType string, data []byte) {
+			encOwnerRecorder.ObserveEvent(reqCtx, eventType, data)
+		})
 	}
 
 	return &openaiNonStreamingResult{

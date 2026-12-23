@@ -52,7 +52,7 @@ func (h *OpenAIGatewayHandler) deriveOpenAIForwardAttemptBody(
 		return canonicalBody
 	}
 	if h != nil && h.gatewayService != nil && account != nil && account.IsOpenAI() {
-		h.gatewayService.RecordOpenAIEncryptedContentStrip(strippedCount)
+		h.gatewayService.RecordOpenAIProactiveEncryptedContentStrip(strippedCount)
 	}
 	if reqLog != nil {
 		reqLog.Info("openai.failover_cross_mode_reasoning_stripped",

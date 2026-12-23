@@ -318,6 +318,14 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Stripped /responses image_generation tool for Codex client by account policy")
 			}
 		}
+		// 事前主动预剥离：剥离已知由其他 OpenAI 账号签发的 encrypted_content，
+		// 仅作用于当前 attempt 副本，绝不修改调用方原始 body。
+		if strippedBody, strippedCount := s.stripForeignOpenAIEncryptedContentLogged(
+			ctx, account, originalBody, "proactive_foreign_encrypted_strip_passthrough", 0,
+		); strippedCount > 0 {
+			body = strippedBody
+			originalBody = strippedBody
+		}
 		// 透传分支只需要轻量提取字段，避免热路径全量 Unmarshal。
 		mappedModel := account.GetMappedModel(reqModel)
 		reasoningEffort := extractOpenAIReasoningEffortFromView(requestView, mappedModel)
@@ -853,13 +861,25 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			reqBody = nil
 		}
 	}
-	// 剥离本会话已被上游判定失效的加密项（invalid_encrypted_content lineage），
-	// 阻断同一失效密文随客户端历史在每一轮重复触发"被拒→剥离→重试/重连"。
+	// 事前主动预剥离 + 会话失效密文 lineage：
+	//  1. 先剥离已知由其他 OpenAI 账号签发的 encrypted_content（零撞 400），
+	//     不写入全局会话黑名单，且同步更新 lineageEntryBody，防止后续因其他未知
+	//     密文触发被动 400 时将已主动剥离的摘要重复收集；
+	//  2. 再剥离本会话已被上游判定失效的加密项（invalid_encrypted_content lineage），
+	//     阻断同一失效密文随客户端历史在每一轮重复触发"被拒→剥离→重试/重连"。
 	// lineage 会话键统一按进场形态的 body 派生：后续重试可能改写 body，
 	// 延迟计算会与下一请求的进场键漂移。
 	lineageGroupID := getOpenAIGroupIDFromContext(c)
 	lineageEntryBody := body
 	lineageSessionHash := ""
+	if strippedBody, strippedCount := s.stripForeignOpenAIEncryptedContentLogged(
+		ctx, account, body, "proactive_foreign_encrypted_strip", 0,
+	); strippedCount > 0 {
+		body = strippedBody
+		lineageEntryBody = strippedBody
+		requestView = newOpenAIRequestView(body)
+		reqBody = nil
+	}
 	if stateStore := s.getOpenAIWSStateStore(); stateStore != nil && stateStore.HasAnySessionInvalidEncryptedContent() {
 		lineageSessionHash = s.GenerateSessionHash(c, body)
 		if invalidDigests := stateStore.GetSessionInvalidEncryptedContentDigests(lineageGroupID, lineageSessionHash); len(invalidDigests) > 0 {

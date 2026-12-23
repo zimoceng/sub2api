@@ -208,6 +208,7 @@ func (c *gatewayCache) CompareAndDeleteOpenAIResponsesSessionWindow(ctx context.
 
 var _ service.OpenAIWSSessionPreemptionCache = (*gatewayCache)(nil)
 var _ service.GatewayStickySessionCompareCache = (*gatewayCache)(nil)
+var _ service.OpenAIEncryptedContentOwnerCache = (*gatewayCache)(nil)
 
 const (
 	grokVideoPendingBillingPrefix = "grok_video_pending:"
@@ -613,4 +614,127 @@ func (c *gatewayCache) ReleaseLiveController(ctx context.Context, callHash, owne
 func (c *gatewayCache) MarkLiveCallClosed(ctx context.Context, callHash string, ttl time.Duration) (bool, error) {
 	result, err := markLiveCallClosedScript.Run(ctx, c.rdb, []string{liveCallKey(callHash)}, int64(ttl.Seconds())).Int()
 	return result == 1, err
+}
+
+const (
+	openAIEncryptedContentOwnerPrefix       = "openai:enc_owner:"
+	openAIEncryptedContentOwnerMaxBatch     = 64
+	openAIEncryptedContentOwnerDefaultTTL   = 2 * time.Hour
+	openAIEncryptedContentOwnerWriteTimeout = 2 * time.Second
+	openAIEncryptedContentOwnerReadTimeout  = 500 * time.Millisecond
+)
+
+func normalizeEncryptedContentOwnerDigests(digests []string) []string {
+	if len(digests) == 0 {
+		return nil
+	}
+	limit := len(digests)
+	if limit > openAIEncryptedContentOwnerMaxBatch {
+		limit = openAIEncryptedContentOwnerMaxBatch
+	}
+	seen := make(map[string]struct{}, limit)
+	out := make([]string, 0, limit)
+	for _, raw := range digests {
+		digest := strings.TrimSpace(raw)
+		if digest == "" {
+			continue
+		}
+		if _, dup := seen[digest]; dup {
+			continue
+		}
+		seen[digest] = struct{}{}
+		out = append(out, digest)
+		if len(out) >= openAIEncryptedContentOwnerMaxBatch {
+			break
+		}
+	}
+	return out
+}
+
+func (c *gatewayCache) BindEncryptedContentOwners(ctx context.Context, digests []string, ownerAccountID int64, ttl time.Duration) error {
+	if c == nil || c.rdb == nil {
+		return errors.New("gateway cache unavailable")
+	}
+	if ownerAccountID <= 0 || len(digests) == 0 {
+		return nil
+	}
+	normalized := normalizeEncryptedContentOwnerDigests(digests)
+	if len(normalized) == 0 {
+		return nil
+	}
+	if ttl <= 0 {
+		ttl = openAIEncryptedContentOwnerDefaultTTL
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var cancel context.CancelFunc
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		ctx, cancel = context.WithTimeout(ctx, openAIEncryptedContentOwnerWriteTimeout)
+		defer cancel()
+	}
+	pipe := c.rdb.Pipeline()
+	for _, digest := range normalized {
+		pipe.Set(ctx, openAIEncryptedContentOwnerPrefix+digest, ownerAccountID, ttl)
+	}
+	_, err := pipe.Exec(ctx)
+	return err
+}
+
+func (c *gatewayCache) GetEncryptedContentOwners(ctx context.Context, digests []string) (map[string]int64, error) {
+	if c == nil || c.rdb == nil {
+		return nil, errors.New("gateway cache unavailable")
+	}
+	if len(digests) == 0 {
+		return nil, nil
+	}
+	normalized := normalizeEncryptedContentOwnerDigests(digests)
+	if len(normalized) == 0 {
+		return nil, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var cancel context.CancelFunc
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		ctx, cancel = context.WithTimeout(ctx, openAIEncryptedContentOwnerReadTimeout)
+		defer cancel()
+	}
+	keys := make([]string, len(normalized))
+	for i, digest := range normalized {
+		keys[i] = openAIEncryptedContentOwnerPrefix + digest
+	}
+	values, err := c.rdb.MGet(ctx, keys...).Result()
+	if err != nil {
+		return nil, err
+	}
+	var result map[string]int64
+	for i, rawVal := range values {
+		if rawVal == nil || i >= len(normalized) {
+			continue
+		}
+		var ownerID int64
+		switch v := rawVal.(type) {
+		case string:
+			parsed, parseErr := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+			if parseErr == nil {
+				ownerID = parsed
+			}
+		case []byte:
+			parsed, parseErr := strconv.ParseInt(strings.TrimSpace(string(v)), 10, 64)
+			if parseErr == nil {
+				ownerID = parsed
+			}
+		case int64:
+			ownerID = v
+		}
+		if ownerID <= 0 {
+			continue
+		}
+		if result == nil {
+			result = make(map[string]int64, len(normalized))
+		}
+		result[normalized[i]] = ownerID
+	}
+	return result, nil
 }

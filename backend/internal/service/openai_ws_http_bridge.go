@@ -688,6 +688,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 	responseID := ""
 	usage := OpenAIUsage{}
 	imageCounter := newOpenAIImageOutputCounter()
+	encOwnerRecorder := openAIEncryptedContentOwnerRecorder{svc: s, account: account}
 	var firstTokenMs *int
 	reqStream := openAIWSPayloadBoolFromRaw(body, "stream", true)
 	eventCount := 0
@@ -866,6 +867,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 			upstreamMessage = stamped
 		}
 		replayCollector.AddEvent(eventType, upstreamMessage)
+		encOwnerRecorder.ObserveEvent(ctx, eventType, upstreamMessage)
 
 		var upstreamEventErr error
 		if officialOpenAIResponses && bareErrorPending && (eventType == "response.completed" || eventType == "response.done") {

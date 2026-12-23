@@ -1025,9 +1025,13 @@ type OpenAISessionContinuityMetricsSnapshot struct {
 	CacheColdStartTokensOnSwitch int64 `json:"cache_cold_start_tokens_on_switch"`
 	SwitchObservedResponses      int64 `json:"switch_observed_responses"`
 
-	EncryptedStripEventsTotal int64   `json:"encrypted_strip_events_total"`
-	EncryptedStripItemsTotal  int64   `json:"encrypted_strip_items_total"`
-	EncryptedContentStripRate float64 `json:"encrypted_content_strip_rate"`
+	EncryptedStripEventsTotal          int64   `json:"encrypted_strip_events_total"`
+	EncryptedStripItemsTotal           int64   `json:"encrypted_strip_items_total"`
+	ProactiveEncryptedStripEventsTotal int64   `json:"proactive_encrypted_strip_events_total"`
+	ProactiveEncryptedStripItemsTotal  int64   `json:"proactive_encrypted_strip_items_total"`
+	ReactiveEncryptedStripEventsTotal  int64   `json:"reactive_encrypted_strip_events_total"`
+	ReactiveEncryptedStripItemsTotal   int64   `json:"reactive_encrypted_strip_items_total"`
+	EncryptedContentStripRate          float64 `json:"encrypted_content_strip_rate"`
 
 	DrainSelectLightTotal         int64 `json:"drain_select_light_total"`
 	DrainSelectStickyTotal        int64 `json:"drain_select_sticky_total"`
@@ -1091,8 +1095,12 @@ func (s OpenAISessionContinuityMetricsSnapshot) RenderPrometheus() string {
 	writeCounterInt("sub2api_openai_session_continuity_cache_cold_start_tokens_on_switch_total", "Cumulative uncached input tokens (input_tokens - cache_read_input_tokens) on switched turns.", s.CacheColdStartTokensOnSwitch)
 	writeCounterInt("sub2api_openai_session_continuity_switch_observed_responses_total", "Total completed responses observed on switched turns.", s.SwitchObservedResponses)
 
-	writeCounterInt("sub2api_openai_session_continuity_encrypted_strip_events_total", "Total encrypted reasoning/compaction strip events.", s.EncryptedStripEventsTotal)
-	writeCounterInt("sub2api_openai_session_continuity_encrypted_strip_items_total", "Total encrypted reasoning/compaction items stripped.", s.EncryptedStripItemsTotal)
+	writeCounterInt("sub2api_openai_session_continuity_encrypted_strip_events_total", "Total encrypted reasoning/compaction strip events (proactive + reactive).", s.EncryptedStripEventsTotal)
+	writeCounterInt("sub2api_openai_session_continuity_encrypted_strip_items_total", "Total encrypted reasoning/compaction items stripped (proactive + reactive).", s.EncryptedStripItemsTotal)
+	writeCounterInt("sub2api_openai_session_continuity_proactive_encrypted_strip_events_total", "Total proactive pre-request encrypted reasoning/compaction strip events.", s.ProactiveEncryptedStripEventsTotal)
+	writeCounterInt("sub2api_openai_session_continuity_proactive_encrypted_strip_items_total", "Total encrypted reasoning/compaction items proactively stripped before upstream send.", s.ProactiveEncryptedStripItemsTotal)
+	writeCounterInt("sub2api_openai_session_continuity_reactive_encrypted_strip_events_total", "Total reactive encrypted reasoning/compaction strip events triggered after upstream rejection.", s.ReactiveEncryptedStripEventsTotal)
+	writeCounterInt("sub2api_openai_session_continuity_reactive_encrypted_strip_items_total", "Total encrypted reasoning/compaction items reactively stripped after upstream rejection.", s.ReactiveEncryptedStripItemsTotal)
 	writeGaugeFloat("sub2api_openai_session_continuity_encrypted_content_strip_rate", "Ratio of encrypted_strip_events_total to total_openai_selections.", s.EncryptedContentStripRate)
 
 	fmt.Fprintf(&b, "# HELP sub2api_openai_session_continuity_drain_select_total Total selections targeting draining OpenAI OAuth accounts by kind.\n")
@@ -1116,20 +1124,24 @@ func (s OpenAISessionContinuityMetricsSnapshot) RenderPrometheus() string {
 type openAISessionContinuityCoordinator struct {
 	tracker *openAIActiveHeavySessionTracker
 
-	totalOpenAISelections        atomic.Int64
-	existingStickyAttempts       atomic.Int64
-	midwaySwitchTotal            atomic.Int64
-	failoverSwitchTotal          atomic.Int64
-	cacheColdStartTokensOnSwitch atomic.Int64
-	switchObservedResponses      atomic.Int64
-	encryptedStripEventsTotal    atomic.Int64
-	encryptedStripItemsTotal     atomic.Int64
-	drainSelectLightTotal        atomic.Int64
-	drainSelectStickyTotal       atomic.Int64
-	drainSelectHeavyFallback     atomic.Int64
-	drainCompletedTokens         atomic.Int64
-	heavyRequestsTotal           atomic.Int64
-	lightRequestsTotal           atomic.Int64
+	totalOpenAISelections              atomic.Int64
+	existingStickyAttempts             atomic.Int64
+	midwaySwitchTotal                  atomic.Int64
+	failoverSwitchTotal                atomic.Int64
+	cacheColdStartTokensOnSwitch       atomic.Int64
+	switchObservedResponses            atomic.Int64
+	encryptedStripEventsTotal          atomic.Int64
+	encryptedStripItemsTotal           atomic.Int64
+	proactiveEncryptedStripEventsTotal atomic.Int64
+	proactiveEncryptedStripItemsTotal  atomic.Int64
+	reactiveEncryptedStripEventsTotal  atomic.Int64
+	reactiveEncryptedStripItemsTotal   atomic.Int64
+	drainSelectLightTotal              atomic.Int64
+	drainSelectStickyTotal             atomic.Int64
+	drainSelectHeavyFallback           atomic.Int64
+	drainCompletedTokens               atomic.Int64
+	heavyRequestsTotal                 atomic.Int64
+	lightRequestsTotal                 atomic.Int64
 }
 
 func newOpenAISessionContinuityCoordinator() *openAISessionContinuityCoordinator {
@@ -1178,10 +1190,22 @@ func (c *openAISessionContinuityCoordinator) recordSwitchColdStartTokens(uncache
 	c.switchObservedResponses.Add(1)
 }
 
+func (c *openAISessionContinuityCoordinator) recordProactiveEncryptedStrip(itemsStripped int) {
+	if c == nil || itemsStripped <= 0 {
+		return
+	}
+	c.proactiveEncryptedStripEventsTotal.Add(1)
+	c.proactiveEncryptedStripItemsTotal.Add(int64(itemsStripped))
+	c.encryptedStripEventsTotal.Add(1)
+	c.encryptedStripItemsTotal.Add(int64(itemsStripped))
+}
+
 func (c *openAISessionContinuityCoordinator) recordEncryptedStrip(itemsStripped int) {
 	if c == nil || itemsStripped <= 0 {
 		return
 	}
+	c.reactiveEncryptedStripEventsTotal.Add(1)
+	c.reactiveEncryptedStripItemsTotal.Add(int64(itemsStripped))
 	c.encryptedStripEventsTotal.Add(1)
 	c.encryptedStripItemsTotal.Add(int64(itemsStripped))
 }
@@ -1297,10 +1321,15 @@ func (c *openAISessionContinuityCoordinator) snapshot(
 	}
 
 	// Read numerators before denominators so concurrent increments never produce
-	// a transient midway switch ratio > 1.0.
+	// a transient midway switch ratio > 1.0 or inconsistent strip breakdown.
 	midwaySwitches := c.midwaySwitchTotal.Load()
 	existingSticky := c.existingStickyAttempts.Load()
-	stripEvents := c.encryptedStripEventsTotal.Load()
+	proactiveStripEvents := c.proactiveEncryptedStripEventsTotal.Load()
+	proactiveStripItems := c.proactiveEncryptedStripItemsTotal.Load()
+	reactiveStripEvents := c.reactiveEncryptedStripEventsTotal.Load()
+	reactiveStripItems := c.reactiveEncryptedStripItemsTotal.Load()
+	stripEvents := proactiveStripEvents + reactiveStripEvents
+	stripItems := proactiveStripItems + reactiveStripItems
 	totalSelections := c.totalOpenAISelections.Load()
 
 	snap.TotalOpenAISelections = totalSelections
@@ -1318,8 +1347,12 @@ func (c *openAISessionContinuityCoordinator) snapshot(
 	snap.CacheColdStartTokensOnSwitch = c.cacheColdStartTokensOnSwitch.Load()
 	snap.SwitchObservedResponses = c.switchObservedResponses.Load()
 
+	snap.ProactiveEncryptedStripEventsTotal = proactiveStripEvents
+	snap.ProactiveEncryptedStripItemsTotal = proactiveStripItems
+	snap.ReactiveEncryptedStripEventsTotal = reactiveStripEvents
+	snap.ReactiveEncryptedStripItemsTotal = reactiveStripItems
 	snap.EncryptedStripEventsTotal = stripEvents
-	snap.EncryptedStripItemsTotal = c.encryptedStripItemsTotal.Load()
+	snap.EncryptedStripItemsTotal = stripItems
 	if totalSelections > 0 {
 		snap.EncryptedContentStripRate = float64(stripEvents) / float64(totalSelections)
 	}
@@ -1388,8 +1421,17 @@ func (s *OpenAIGatewayService) RecordOpenAISwitchColdStartTokens(uncachedInputTo
 	s.continuityCoordinator().recordSwitchColdStartTokens(uncachedInputTokens)
 }
 
-// RecordOpenAIEncryptedContentStrip records an encrypted reasoning/compaction
-// strip event and the number of stripped items.
+// RecordOpenAIProactiveEncryptedContentStrip records a proactive pre-request
+// encrypted reasoning/compaction strip event and the number of stripped items.
+func (s *OpenAIGatewayService) RecordOpenAIProactiveEncryptedContentStrip(itemsStripped int) {
+	if s == nil {
+		return
+	}
+	s.continuityCoordinator().recordProactiveEncryptedStrip(itemsStripped)
+}
+
+// RecordOpenAIEncryptedContentStrip records a reactive encrypted
+// reasoning/compaction strip event and the number of stripped items.
 func (s *OpenAIGatewayService) RecordOpenAIEncryptedContentStrip(itemsStripped int) {
 	if s == nil {
 		return

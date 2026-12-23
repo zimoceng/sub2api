@@ -1,10 +1,13 @@
 package service
 
 import (
+	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -41,10 +44,41 @@ func openAIEncryptedLineageItemType(itemType string) bool {
 	}
 }
 
+var openAIEncryptedContentKeyBytes = []byte("encrypted_content")
+
+// openAIEncryptedContentOwnerID 返回账号在 encrypted_content 事前归属追踪中的规范主体 ID：
+//   - nil 或非 OpenAI 账号返回 0（不参与追踪与预剥离）；
+//   - 影子账号（IsShadow()）与父账号共享同一套上游凭据，统一归属父账号 ID；
+//   - 其余 OpenAI 账号返回自身 account.ID（<=0 返回 0）。
+//
+// 签发登记与发前校验共用此纯函数，确保 100% 同口径。
+func openAIEncryptedContentOwnerID(account *Account) int64 {
+	if account == nil || !account.IsOpenAI() {
+		return 0
+	}
+	if account.IsShadow() && account.ParentAccountID != nil && *account.ParentAccountID > 0 {
+		return *account.ParentAccountID
+	}
+	if account.ID <= 0 {
+		return 0
+	}
+	return account.ID
+}
+
+// openAIEncryptedContentOwnerTTL 返回密文归属记录的默认 TTL：
+// 取 max(s.openAIWSSessionStickyTTL(), 2h)。
+func (s *OpenAIGatewayService) openAIEncryptedContentOwnerTTL() time.Duration {
+	ttl := s.openAIWSSessionStickyTTL()
+	if ttl < openAIEncryptedContentOwnerDefaultTTL {
+		ttl = openAIEncryptedContentOwnerDefaultTTL
+	}
+	return ttl
+}
+
 // collectOpenAIEncryptedContentDigestsRaw 收集 input 中 lineage 覆盖类型所携
 // 密文的摘要。payload 须遵守 replay 所有权不变式（零拷贝视图解析）。
 func collectOpenAIEncryptedContentDigestsRaw(payload []byte) []string {
-	if len(payload) == 0 {
+	if len(payload) == 0 || !bytes.Contains(payload, openAIEncryptedContentKeyBytes) {
 		return nil
 	}
 	input := gjson.Get(openAIWSPayloadStringView(payload), "input")
@@ -351,4 +385,318 @@ func (s *OpenAIGatewayService) stripSessionInvalidEncryptedContentLogged(
 		)
 	}
 	return strippedPayload, strippedCount
+}
+
+// collectOpenAIResponseEncryptedContentDigestsRaw 从上游 Responses 输出载荷中零开销
+// 提取 lineage 覆盖项（reasoning / compaction / compaction_summary）的 encrypted_content
+// 摘要（去重）。
+//
+// 支持以下输出形态：
+//   - 直接 item 对象（{"type":"reasoning"|"compaction"|"compaction_summary","encrypted_content":"..."}）
+//   - SSE 事件 response.output_item.done（item）
+//   - 终态事件 response.completed / response.done / response.incomplete（response.output[] / output[]）
+//   - 非流式 Responses 与 /v1/responses/compact JSON（无顶层 type，查 output[] / response.output[] / item）
+//
+// 严格不扫描 input / response.input，避免误将请求回显的旧密文归属到当前账号。
+func collectOpenAIResponseEncryptedContentDigestsRaw(payload []byte) []string {
+	if len(payload) == 0 || !bytes.Contains(payload, openAIEncryptedContentKeyBytes) {
+		return nil
+	}
+	root := gjson.Parse(openAIWSPayloadStringView(payload))
+	if !root.IsObject() {
+		return nil
+	}
+
+	var digests []string
+	var seen map[string]struct{}
+	appendItem := func(item gjson.Result) {
+		if !item.IsObject() {
+			return
+		}
+		if !openAIEncryptedLineageItemType(item.Get("type").String()) {
+			return
+		}
+		encrypted := item.Get("encrypted_content")
+		if encrypted.Type != gjson.String || encrypted.String() == "" {
+			return
+		}
+		digest := openAIEncryptedContentDigest(encrypted.String())
+		if seen == nil {
+			seen = make(map[string]struct{}, 4)
+		}
+		if _, dup := seen[digest]; dup {
+			return
+		}
+		seen[digest] = struct{}{}
+		digests = append(digests, digest)
+	}
+	appendOutput := func(output gjson.Result) {
+		if !output.IsArray() {
+			return
+		}
+		output.ForEach(func(_, item gjson.Result) bool {
+			appendItem(item)
+			return true
+		})
+	}
+
+	rootType := strings.TrimSpace(root.Get("type").String())
+	if openAIEncryptedLineageItemType(rootType) {
+		appendItem(root)
+		return digests
+	}
+	switch rootType {
+	case "response.output_item.done":
+		appendItem(root.Get("item"))
+	case "response.completed", "response.done", "response.incomplete":
+		appendOutput(root.Get("response.output"))
+		if len(digests) == 0 {
+			appendOutput(root.Get("output"))
+		}
+	case "":
+		// 非流式 Responses / /v1/responses/compact JSON（无顶层 type）或
+		// 仅由 SSE event: 行指定类型的 data 帧。
+		appendOutput(root.Get("output"))
+		appendOutput(root.Get("response.output"))
+		appendItem(root.Get("item"))
+	}
+	return digests
+}
+
+// recordOpenAIResponseEncryptedContentOwners 登记上游响应中新签发的密文摘要归属。
+func (s *OpenAIGatewayService) recordOpenAIResponseEncryptedContentOwners(ctx context.Context, account *Account, payload []byte) {
+	s.recordOpenAIResponseEncryptedContentOwnersDedup(ctx, account, payload, nil)
+}
+
+// recordOpenAIResponseEncryptedContentOwnersDedup 登记上游响应中新签发的密文摘要归属，
+// 可选借助单流 seen 集合去重，避免 output_item.done 与 response.completed 重复写入。
+func (s *OpenAIGatewayService) recordOpenAIResponseEncryptedContentOwnersDedup(
+	ctx context.Context,
+	account *Account,
+	payload []byte,
+	seen map[string]struct{},
+) {
+	if s == nil || len(payload) == 0 || !bytes.Contains(payload, openAIEncryptedContentKeyBytes) {
+		return
+	}
+	ownerID := openAIEncryptedContentOwnerID(account)
+	if ownerID <= 0 {
+		return
+	}
+	digests := collectOpenAIResponseEncryptedContentDigestsRaw(payload)
+	if len(digests) == 0 {
+		return
+	}
+	if seen != nil {
+		fresh := digests[:0]
+		for _, digest := range digests {
+			if _, dup := seen[digest]; dup {
+				continue
+			}
+			seen[digest] = struct{}{}
+			fresh = append(fresh, digest)
+		}
+		digests = fresh
+		if len(digests) == 0 {
+			return
+		}
+	}
+	stateStore := s.getOpenAIWSStateStore()
+	if stateStore == nil {
+		return
+	}
+	stateStore.BindEncryptedContentOwners(ctx, digests, ownerID, s.openAIEncryptedContentOwnerTTL())
+}
+
+// openAIEncryptedContentOwnerRecorder 在单次流/回合生命周期内按需延迟初始化去重表，
+// 零热路径分配地登记响应签发的 encrypted_content 归属。
+type openAIEncryptedContentOwnerRecorder struct {
+	svc     *OpenAIGatewayService
+	account *Account
+	seen    map[string]struct{}
+}
+
+func (r *openAIEncryptedContentOwnerRecorder) Observe(ctx context.Context, payload []byte) {
+	if r == nil || r.svc == nil || len(payload) == 0 || !bytes.Contains(payload, openAIEncryptedContentKeyBytes) {
+		return
+	}
+	if r.seen == nil {
+		r.seen = make(map[string]struct{}, 4)
+	}
+	r.svc.recordOpenAIResponseEncryptedContentOwnersDedup(ctx, r.account, payload, r.seen)
+}
+
+func (r *openAIEncryptedContentOwnerRecorder) ObserveEvent(ctx context.Context, eventType string, payload []byte) {
+	switch strings.TrimSpace(eventType) {
+	case "response.output_item.done", "response.completed", "response.done", "response.incomplete":
+		r.Observe(ctx, payload)
+	}
+}
+
+func openAIForeignEncryptedContentDigests(digests []string, owners map[string]int64, targetOwnerID int64) map[string]struct{} {
+	if len(digests) == 0 || len(owners) == 0 || targetOwnerID <= 0 {
+		return nil
+	}
+	var foreign map[string]struct{}
+	for _, digest := range digests {
+		ownerID := owners[digest]
+		// Fail-Open：ownerID == 0（未知/过期/Redis 故障）或 ownerID == targetOwnerID 均放行保留。
+		if ownerID > 0 && ownerID != targetOwnerID {
+			if foreign == nil {
+				foreign = make(map[string]struct{}, len(owners))
+			}
+			foreign[digest] = struct{}{}
+		}
+	}
+	return foreign
+}
+
+// stripForeignOpenAIEncryptedContentRaw 在请求发往 account 之前主动预剥离已知由其他
+// OpenAI 账号签发的 encrypted_content 项，实现跨号零撞 400。
+//
+// 不变式：
+//   - 不含 encrypted_content 的普通请求零 JSON 解析、零锁、零 Redis 访问；
+//   - Fail-Open：未知/过期/同账号密文一律原样保留；
+//   - 不可变：有改动时返回全新 payload 副本，绝不原地修改调用方 slice；
+//   - 不拉黑：绝不写入会话级 invalid_encrypted_content 黑名单，以便回到原账号时可解密。
+func (s *OpenAIGatewayService) stripForeignOpenAIEncryptedContentRaw(
+	ctx context.Context,
+	account *Account,
+	payload []byte,
+) ([]byte, int, error) {
+	if s == nil || len(payload) == 0 || !bytes.Contains(payload, openAIEncryptedContentKeyBytes) {
+		return payload, 0, nil
+	}
+	targetOwnerID := openAIEncryptedContentOwnerID(account)
+	if targetOwnerID <= 0 {
+		return payload, 0, nil
+	}
+	digests := collectOpenAIEncryptedContentDigestsRaw(payload)
+	if len(digests) == 0 {
+		return payload, 0, nil
+	}
+	stateStore := s.getOpenAIWSStateStore()
+	if stateStore == nil {
+		return payload, 0, nil
+	}
+	owners := stateStore.GetEncryptedContentOwners(ctx, digests)
+	foreign := openAIForeignEncryptedContentDigests(digests, owners, targetOwnerID)
+	if len(foreign) == 0 {
+		return payload, 0, nil
+	}
+	strippedPayload, strippedCount, err := stripOpenAIInvalidEncryptedContentRaw(payload, foreign)
+	if err != nil {
+		return payload, 0, err
+	}
+	if strippedCount > 0 {
+		s.RecordOpenAIProactiveEncryptedContentStrip(strippedCount)
+	}
+	return strippedPayload, strippedCount, nil
+}
+
+// stripForeignOpenAIEncryptedContentLogged 对 payload 执行跨账号密文主动预剥离并记观测日志；
+// 剥离出错时按 fail-open 原样返回。
+func (s *OpenAIGatewayService) stripForeignOpenAIEncryptedContentLogged(
+	ctx context.Context,
+	account *Account,
+	payload []byte,
+	logKey string,
+	turn int,
+) ([]byte, int) {
+	strippedPayload, strippedCount, stripErr := s.stripForeignOpenAIEncryptedContentRaw(ctx, account, payload)
+	if stripErr != nil {
+		accountID := int64(0)
+		if account != nil {
+			accountID = account.ID
+		}
+		logOpenAIWSModeInfo(
+			"%s_skip account_id=%d turn=%d reason=strip_error cause=%s",
+			logKey,
+			accountID,
+			turn,
+			truncateOpenAIWSLogValue(stripErr.Error(), openAIWSLogValueMaxLen),
+		)
+		return payload, 0
+	}
+	if strippedCount > 0 {
+		accountID := int64(0)
+		if account != nil {
+			accountID = account.ID
+		}
+		logOpenAIWSModeInfo(
+			"%s account_id=%d owner_id=%d turn=%d stripped_items=%d",
+			logKey,
+			accountID,
+			openAIEncryptedContentOwnerID(account),
+			turn,
+			strippedCount,
+		)
+	}
+	return strippedPayload, strippedCount
+}
+
+// stripForeignOpenAIEncryptedContentFromReplayItems 对 WS replay 历史序列执行同款
+// 跨账号密文主动预剥离，并计入 proactive strip 指标。
+func (s *OpenAIGatewayService) stripForeignOpenAIEncryptedContentFromReplayItems(
+	ctx context.Context,
+	account *Account,
+	items []json.RawMessage,
+) ([]json.RawMessage, int) {
+	return s.stripForeignOpenAIEncryptedContentFromReplayItemsWithMetrics(ctx, account, items, true)
+}
+
+func (s *OpenAIGatewayService) stripForeignOpenAIEncryptedContentFromReplayItemsWithMetrics(
+	ctx context.Context,
+	account *Account,
+	items []json.RawMessage,
+	recordMetric bool,
+) ([]json.RawMessage, int) {
+	if s == nil || len(items) == 0 {
+		return items, 0
+	}
+	targetOwnerID := openAIEncryptedContentOwnerID(account)
+	if targetOwnerID <= 0 {
+		return items, 0
+	}
+	var digests []string
+	var seen map[string]struct{}
+	for _, item := range items {
+		if len(item) == 0 || !bytes.Contains(item, openAIEncryptedContentKeyBytes) {
+			continue
+		}
+		parsed := gjson.Parse(openAIWSPayloadStringView(item))
+		if !parsed.IsObject() || !openAIEncryptedLineageItemType(parsed.Get("type").String()) {
+			continue
+		}
+		encrypted := parsed.Get("encrypted_content")
+		if encrypted.Type != gjson.String || encrypted.String() == "" {
+			continue
+		}
+		digest := openAIEncryptedContentDigest(encrypted.String())
+		if seen == nil {
+			seen = make(map[string]struct{}, 4)
+		}
+		if _, dup := seen[digest]; dup {
+			continue
+		}
+		seen[digest] = struct{}{}
+		digests = append(digests, digest)
+	}
+	if len(digests) == 0 {
+		return items, 0
+	}
+	stateStore := s.getOpenAIWSStateStore()
+	if stateStore == nil {
+		return items, 0
+	}
+	owners := stateStore.GetEncryptedContentOwners(ctx, digests)
+	foreign := openAIForeignEncryptedContentDigests(digests, owners, targetOwnerID)
+	if len(foreign) == 0 {
+		return items, 0
+	}
+	next, strippedCount := stripOpenAIInvalidEncryptedContentFromReplayItems(items, foreign)
+	if strippedCount > 0 && recordMetric {
+		s.RecordOpenAIProactiveEncryptedContentStrip(strippedCount)
+	}
+	return next, strippedCount
 }

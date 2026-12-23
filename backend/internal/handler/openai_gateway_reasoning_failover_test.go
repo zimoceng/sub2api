@@ -173,11 +173,19 @@ func TestDeriveOpenAIForwardAttemptBody_RecordsExactStripCountOnlyForOpenAI(t *t
 	snap := openAISvc.SnapshotOpenAISessionContinuityMetrics()
 	require.Equal(t, int64(0), snap.EncryptedStripEventsTotal)
 	require.Equal(t, int64(0), snap.EncryptedStripItemsTotal)
+	require.Equal(t, int64(0), snap.ProactiveEncryptedStripEventsTotal)
+	require.Equal(t, int64(0), snap.ProactiveEncryptedStripItemsTotal)
+	require.Equal(t, int64(0), snap.ReactiveEncryptedStripEventsTotal)
+	require.Equal(t, int64(0), snap.ReactiveEncryptedStripItemsTotal)
 
-	// Switching to an OpenAI non-passthrough account must record exact stripped count (2), not hardcoded 1.
+	// Switching to an OpenAI non-passthrough account must record exact proactive stripped count (2), not reactive or hardcoded 1.
 	openAIBody := h.deriveOpenAIForwardAttemptBody(nil, twoReasoningBody, openAINonPassthrough, state)
 	require.Equal(t, 0, reasoningItemCount(t, openAIBody))
 	snap = openAISvc.SnapshotOpenAISessionContinuityMetrics()
 	require.Equal(t, int64(1), snap.EncryptedStripEventsTotal)
 	require.Equal(t, int64(2), snap.EncryptedStripItemsTotal)
+	require.Equal(t, int64(1), snap.ProactiveEncryptedStripEventsTotal)
+	require.Equal(t, int64(2), snap.ProactiveEncryptedStripItemsTotal)
+	require.Equal(t, int64(0), snap.ReactiveEncryptedStripEventsTotal)
+	require.Equal(t, int64(0), snap.ReactiveEncryptedStripItemsTotal)
 }

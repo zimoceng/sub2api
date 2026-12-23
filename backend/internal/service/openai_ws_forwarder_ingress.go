@@ -145,6 +145,12 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				forceHTTPBridge = true
 				break
 			}
+			passthroughFirstMessage := firstClientMessage
+			if strippedFirst, strippedCount := s.stripForeignOpenAIEncryptedContentLogged(
+				ctx, account, firstClientMessage, "ingress_ws_passthrough_proactive_foreign_encrypted_strip", 1,
+			); strippedCount > 0 {
+				passthroughFirstMessage = strippedFirst
+			}
 			// 首轮准入由握手路径完成；后续 response.create 会在写入上游前
 			// 依次回调 BeforeRequest 和 BeforeTurn，并在终止或失败时回调
 			// AfterTurn，从而覆盖 turn 级利润复核、定价冻结和并发槽位释放。
@@ -154,7 +160,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				clientConn,
 				account,
 				token,
-				firstClientMessage,
+				passthroughFirstMessage,
 				hooks,
 				wsDecision,
 			)
@@ -693,6 +699,33 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 					contextWindowBoundary.PreviousResponseIDRemoved,
 				)
 			}
+			// 事前主动预剥离：剥离已知由其他 OpenAI 账号签发的 encrypted_content，
+			// 实现跨号切换零撞 400；同步剥离 replay 序列以保持前缀一致。
+			strippedProactiveCount := 0
+			if strippedPayload, strippedCount := s.stripForeignOpenAIEncryptedContentLogged(
+				ctx, account, currentBridgePayload.payloadRaw, "ingress_ws_http_bridge_proactive_foreign_encrypted_strip", turn,
+			); strippedCount > 0 {
+				currentBridgePayload.payloadRaw = strippedPayload
+				currentBridgePayload.payloadBytes = len(strippedPayload)
+				strippedProactiveCount += strippedCount
+			}
+			if bridgeReplayInputExists {
+				nextReplay, strippedReplay := s.stripForeignOpenAIEncryptedContentFromReplayItemsWithMetrics(
+					ctx, account, bridgeReplayInput, strippedProactiveCount == 0,
+				)
+				if strippedReplay > 0 {
+					bridgeReplayInput = nextReplay
+					strippedProactiveCount += strippedReplay
+				}
+			}
+			if bridgeAccountFailoverInputExists {
+				nextFailover, strippedFailover := s.stripForeignOpenAIEncryptedContentFromReplayItemsWithMetrics(
+					ctx, account, bridgeAccountFailoverInput, strippedProactiveCount == 0,
+				)
+				if strippedFailover > 0 {
+					bridgeAccountFailoverInput = nextFailover
+				}
+			}
 			// 剥离本会话已知失效的加密项，阻断同一失效密文随历史反复触发上游拒绝。
 			// 历史序列须同步剥离，否则与已剥离的当前 input 项错位，prefix 复用失配。
 			if invalidDigests := s.sessionInvalidEncryptedContentDigests(groupID, sessionHash); len(invalidDigests) > 0 {
@@ -1170,6 +1203,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		responseID := ""
 		usage := OpenAIUsage{}
 		imageCounter := newOpenAIImageOutputCounter()
+		encOwnerRecorder := openAIEncryptedContentOwnerRecorder{svc: s, account: account}
 		var firstTokenMs *int
 		reqStream := openAIWSPayloadBoolFromRaw(payload, "stream", true)
 		turnPreviousResponseID := openAIWSPayloadStringFromRaw(payload, "previous_response_id")
@@ -1350,6 +1384,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				firstTokenMs = &ms
 			}
 			imageCounter.AddSSEData(upstreamMessage)
+			encOwnerRecorder.ObserveEvent(ctx, eventType, upstreamMessage)
 
 			if !clientDisconnected {
 				if needModelReplace && len(mappedModelBytes) > 0 && openAIWSEventMayContainModel(eventType) && bytes.Contains(upstreamMessage, mappedModelBytes) {
@@ -1723,6 +1758,24 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				truncateOpenAIWSLogValue(contextWindowBoundary.WindowID, openAIWSIDValueMaxLen),
 				contextWindowBoundary.PreviousResponseIDRemoved,
 			)
+		}
+		// 事前主动预剥离：剥离已知由其他 OpenAI 账号签发的 encrypted_content，
+		// 实现跨号切换零撞 400；同步剥离 replay 序列以保持前缀一致。
+		strippedProactiveCount := 0
+		if strippedPayload, strippedCount := s.stripForeignOpenAIEncryptedContentLogged(
+			ctx, account, currentPayload, "ingress_ws_proactive_foreign_encrypted_strip", turn,
+		); strippedCount > 0 {
+			currentPayload = strippedPayload
+			currentPayloadBytes = len(strippedPayload)
+			strippedProactiveCount += strippedCount
+		}
+		if lastTurnReplayInputExists {
+			nextReplay, strippedReplay := s.stripForeignOpenAIEncryptedContentFromReplayItemsWithMetrics(
+				ctx, account, lastTurnReplayInput, strippedProactiveCount == 0,
+			)
+			if strippedReplay > 0 {
+				lastTurnReplayInput = nextReplay
+			}
 		}
 		// 剥离本会话已知失效的加密项，阻断同一失效密文随历史反复触发上游拒绝。
 		// 历史序列须同步剥离，否则与已剥离的当前 input 项错位，prefix 复用失配。

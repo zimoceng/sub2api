@@ -1199,3 +1199,43 @@ func TestSessionContinuity_L3_L4_L5_AndNits(t *testing.T) {
 		require.Equal(t, int64(35000), snap.CacheColdStartTokensOnSwitch)
 	})
 }
+
+func TestSessionContinuity_Milestone2_ProactiveVsReactiveEncryptedStripSplit(t *testing.T) {
+	svc := &OpenAIGatewayService{}
+
+	// Non-positive item counts must be ignored for both proactive and reactive counters.
+	svc.RecordOpenAIProactiveEncryptedContentStrip(0)
+	svc.RecordOpenAIProactiveEncryptedContentStrip(-3)
+	svc.RecordOpenAIEncryptedContentStrip(0)
+	svc.RecordOpenAIEncryptedContentStrip(-1)
+	zeroSnap := svc.SnapshotOpenAISessionContinuityMetrics()
+	require.Zero(t, zeroSnap.ProactiveEncryptedStripEventsTotal)
+	require.Zero(t, zeroSnap.ProactiveEncryptedStripItemsTotal)
+	require.Zero(t, zeroSnap.ReactiveEncryptedStripEventsTotal)
+	require.Zero(t, zeroSnap.ReactiveEncryptedStripItemsTotal)
+	require.Zero(t, zeroSnap.EncryptedStripEventsTotal)
+	require.Zero(t, zeroSnap.EncryptedStripItemsTotal)
+
+	// Record independent proactive and reactive strip events.
+	svc.RecordOpenAIProactiveEncryptedContentStrip(2)
+	svc.RecordOpenAIProactiveEncryptedContentStrip(3)
+	svc.RecordOpenAIEncryptedContentStrip(4)
+
+	snap := svc.SnapshotOpenAISessionContinuityMetrics()
+	require.Equal(t, int64(2), snap.ProactiveEncryptedStripEventsTotal)
+	require.Equal(t, int64(5), snap.ProactiveEncryptedStripItemsTotal)
+	require.Equal(t, int64(1), snap.ReactiveEncryptedStripEventsTotal)
+	require.Equal(t, int64(4), snap.ReactiveEncryptedStripItemsTotal)
+	require.Equal(t, snap.ProactiveEncryptedStripEventsTotal+snap.ReactiveEncryptedStripEventsTotal, snap.EncryptedStripEventsTotal)
+	require.Equal(t, snap.ProactiveEncryptedStripItemsTotal+snap.ReactiveEncryptedStripItemsTotal, snap.EncryptedStripItemsTotal)
+	require.Equal(t, int64(3), snap.EncryptedStripEventsTotal)
+	require.Equal(t, int64(9), snap.EncryptedStripItemsTotal)
+
+	prom := snap.RenderPrometheus()
+	require.Contains(t, prom, "sub2api_openai_session_continuity_encrypted_strip_events_total 3\n")
+	require.Contains(t, prom, "sub2api_openai_session_continuity_encrypted_strip_items_total 9\n")
+	require.Contains(t, prom, "sub2api_openai_session_continuity_proactive_encrypted_strip_events_total 2\n")
+	require.Contains(t, prom, "sub2api_openai_session_continuity_proactive_encrypted_strip_items_total 5\n")
+	require.Contains(t, prom, "sub2api_openai_session_continuity_reactive_encrypted_strip_events_total 1\n")
+	require.Contains(t, prom, "sub2api_openai_session_continuity_reactive_encrypted_strip_items_total 4\n")
+}
