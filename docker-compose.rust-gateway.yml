@@ -43,7 +43,7 @@ services:
       GATEWAY_OPENAI_WS_INGRESS_MODE_DEFAULT: ${GATEWAY_OPENAI_WS_INGRESS_MODE_DEFAULT:-http_bridge}
       # Optional fallback if specific proxies hit CF 403 on accounts/check or settings only
       GATEWAY_OPENAI_PRIVACY_KEEP_FIREFOX: ${GATEWAY_OPENAI_PRIVACY_KEEP_FIREFOX:-false}
-      # Optional Milestone 1: Session-Continuity-First OpenAI Scheduler (default: false;
+      # Optional Milestone 1–3: Session-Continuity-First OpenAI Scheduler (default: false;
       # metrics at GET /api/v1/admin/ops/openai-scheduler/continuity remain passively observable even when false).
       # GATEWAY_OPENAI_SESSION_CONTINUITY_ENABLED: "false"
       # GATEWAY_OPENAI_SESSION_CONTINUITY_SOFT_DRAIN_5H_THRESHOLD: "0.40"
@@ -51,6 +51,11 @@ services:
       # GATEWAY_OPENAI_SESSION_CONTINUITY_HEAVY_SESSION_TTL_SECONDS: "900"
       # GATEWAY_OPENAI_SESSION_CONTINUITY_HEAVY_INPUT_BYTES_THRESHOLD: "24576"
       # GATEWAY_OPENAI_SESSION_CONTINUITY_HEAVY_TOOLS_THRESHOLD: "4"
+      # Optional Milestone 3B: Opt-In Proactive Handoff Checkpoint (default: false; requires SESSION_CONTINUITY_ENABLED=true).
+      # GATEWAY_OPENAI_SESSION_CONTINUITY_HANDOFF_CHECKPOINT_ENABLED: "false"
+      # GATEWAY_OPENAI_SESSION_CONTINUITY_HANDOFF_WARN_5H_THRESHOLD: "0.55"
+      # GATEWAY_OPENAI_SESSION_CONTINUITY_HANDOFF_SUMMARY_MAX_TOKENS: "800"
+      # GATEWAY_OPENAI_SESSION_CONTINUITY_HANDOFF_CACHE_TTL_SECONDS: "86400"
     depends_on:
       postgres:
         condition: service_healthy

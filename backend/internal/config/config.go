@@ -1546,6 +1546,14 @@ type GatewayOpenAISessionContinuityConfig struct {
 	HeavyInputBytesThreshold int `mapstructure:"heavy_input_bytes_threshold"`
 	// HeavyToolsThreshold: number of tools entries classifying a request as Heavy (0 disables).
 	HeavyToolsThreshold int `mapstructure:"heavy_tools_threshold"`
+	// HandoffCheckpointEnabled: opt-in proactive handoff summary checkpoint generation & injection (default false).
+	HandoffCheckpointEnabled bool `mapstructure:"handoff_checkpoint_enabled"`
+	// HandoffWarn5hThreshold: 5h utilization ratio (0, 1) where an OAuth account enters the handoff warning band (default 0.55).
+	HandoffWarn5hThreshold float64 `mapstructure:"handoff_warn_5h_threshold"`
+	// HandoffSummaryMaxTokens: prompt guidance token budget for generated handoff summaries [128, 4096] (default 800).
+	HandoffSummaryMaxTokens int `mapstructure:"handoff_summary_max_tokens"`
+	// HandoffCacheTTLSeconds: TTL (seconds) for cached handoff checkpoint summaries [60, 604800] (default 86400).
+	HandoffCacheTTLSeconds int `mapstructure:"handoff_cache_ttl_seconds"`
 }
 
 // GatewayUsageRecordConfig 使用量记录异步队列配置
@@ -2839,6 +2847,10 @@ func setEnvReachableDefaults() {
 	viper.SetDefault("gateway.openai_session_continuity.heavy_session_ttl_seconds", 900)
 	viper.SetDefault("gateway.openai_session_continuity.heavy_input_bytes_threshold", 24576)
 	viper.SetDefault("gateway.openai_session_continuity.heavy_tools_threshold", 4)
+	viper.SetDefault("gateway.openai_session_continuity.handoff_checkpoint_enabled", false)
+	viper.SetDefault("gateway.openai_session_continuity.handoff_warn_5h_threshold", 0.55)
+	viper.SetDefault("gateway.openai_session_continuity.handoff_summary_max_tokens", 800)
+	viper.SetDefault("gateway.openai_session_continuity.handoff_cache_ttl_seconds", 86400)
 
 	// server.trusted_proxies and security.forwarded_client_ip_headers are the
 	// other exception: load() distinguishes explicit configuration from absence
@@ -3840,6 +3852,20 @@ func (c *Config) Validate() error {
 	}
 	if c.Gateway.OpenAISessionContinuity.HeavyToolsThreshold < 0 {
 		return fmt.Errorf("gateway.openai_session_continuity.heavy_tools_threshold must be non-negative")
+	}
+	if math.IsNaN(c.Gateway.OpenAISessionContinuity.HandoffWarn5hThreshold) ||
+		math.IsInf(c.Gateway.OpenAISessionContinuity.HandoffWarn5hThreshold, 0) ||
+		c.Gateway.OpenAISessionContinuity.HandoffWarn5hThreshold <= 0 ||
+		c.Gateway.OpenAISessionContinuity.HandoffWarn5hThreshold >= 1 {
+		return fmt.Errorf("gateway.openai_session_continuity.handoff_warn_5h_threshold must be between 0 and 1 (exclusive)")
+	}
+	if c.Gateway.OpenAISessionContinuity.HandoffSummaryMaxTokens < 128 ||
+		c.Gateway.OpenAISessionContinuity.HandoffSummaryMaxTokens > 4096 {
+		return fmt.Errorf("gateway.openai_session_continuity.handoff_summary_max_tokens must be between 128 and 4096")
+	}
+	if c.Gateway.OpenAISessionContinuity.HandoffCacheTTLSeconds < 60 ||
+		c.Gateway.OpenAISessionContinuity.HandoffCacheTTLSeconds > 604800 {
+		return fmt.Errorf("gateway.openai_session_continuity.handoff_cache_ttl_seconds must be between 60 and 604800")
 	}
 	if c.Gateway.MaxLineSize < 0 {
 		return fmt.Errorf("gateway.max_line_size must be non-negative")

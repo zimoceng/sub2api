@@ -137,6 +137,7 @@ func ProvideOpenAIGatewayService(
 	settingService *SettingService,
 	userPlatformQuotaRepo UserPlatformQuotaRepository,
 	proxyLatencyCache ProxyLatencyCache,
+	proxyRepo ProxyRepository,
 ) *OpenAIGatewayService {
 	svc := NewOpenAIGatewayService(
 		accountRepo,
@@ -163,6 +164,7 @@ func ProvideOpenAIGatewayService(
 		userPlatformQuotaRepo,
 	)
 	svc.SetRequestTimezoneResolver(NewOpenAIRequestTimezoneResolver(proxyLatencyCache, DefaultOpenAIRequestTimezone))
+	svc.SetProxyRepository(proxyRepo)
 	return svc
 }
 

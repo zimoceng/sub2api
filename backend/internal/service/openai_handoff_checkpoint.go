@@ -1,0 +1,725 @@
+package service
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/tidwall/gjson"
+)
+
+const (
+	openAIHandoffCheckpointMaxInFlight      = 4
+	openAIHandoffCheckpointRequestTimeout   = 45 * time.Second
+	openAIHandoffCheckpointMaxResponseBytes = int64(2 << 20) // 2 MiB
+	openAIHandoffHardCeiling5h              = 0.95
+	openAIHandoffDefaultModel               = "gpt-5.4"
+	openAIHandoffCheckpointOpenTag          = "<context-handoff-checkpoint>"
+	openAIHandoffCheckpointCloseTag         = "</context-handoff-checkpoint>"
+)
+
+var (
+	openAICompactionKeyBytes           = []byte("compaction")
+	openAIHandoffCheckpointMarkerBytes = []byte("context-handoff-checkpoint")
+)
+
+func isOpenAICompactionItemType(itemType string) bool {
+	switch strings.TrimSpace(itemType) {
+	case "compaction", "compaction_summary":
+		return true
+	default:
+		return false
+	}
+}
+
+// payloadMayContainOpenAICompaction 是热路径零分配前置剪枝：
+// 99.9% 不含 compaction 密文的普通请求/响应零 JSON 解析、零分配、零锁。
+func payloadMayContainOpenAICompaction(payload []byte) bool {
+	return len(payload) > 0 &&
+		bytes.Contains(payload, openAICompactionKeyBytes) &&
+		bytes.Contains(payload, openAIEncryptedContentKeyBytes)
+}
+
+func extractLatestCompactionFromArray(arr gjson.Result, digest *string, raw *string) {
+	if !arr.IsArray() {
+		return
+	}
+	arr.ForEach(func(_, item gjson.Result) bool {
+		extractCompactionFromItem(item, digest, raw)
+		return true
+	})
+}
+
+func extractCompactionFromItem(item gjson.Result, digest *string, raw *string) {
+	if !item.IsObject() {
+		return
+	}
+	if !isOpenAICompactionItemType(item.Get("type").String()) {
+		return
+	}
+	encrypted := item.Get("encrypted_content")
+	if encrypted.Type != gjson.String || encrypted.String() == "" {
+		return
+	}
+	*digest = openAIEncryptedContentDigest(encrypted.String())
+	*raw = item.Raw
+}
+
+func extractLatestCompactionFromInputField(input gjson.Result, digest *string, raw *string) {
+	if !input.Exists() {
+		return
+	}
+	if input.IsArray() {
+		extractLatestCompactionFromArray(input, digest, raw)
+	} else if input.IsObject() {
+		extractCompactionFromItem(input, digest, raw)
+	}
+}
+
+// extractLatestOpenAICompactionItemRawFromResponse 仅从上游响应输出字段
+// （直接 compaction 对象、SSE item、output[]、response.output[]）提取最新一条
+// compaction 密文项并返回独立字节拷贝；严格不扫描 input，防止误把回显的旧他号密文
+// 归属到当前账号。
+func extractLatestOpenAICompactionItemRawFromResponse(payload []byte) (digest string, rawItem []byte, ok bool) {
+	if !payloadMayContainOpenAICompaction(payload) {
+		return "", nil, false
+	}
+	root := gjson.Parse(openAIWSPayloadStringView(payload))
+	if !root.IsObject() {
+		return "", nil, false
+	}
+
+	var latestDigest, latestRaw string
+	rootType := strings.TrimSpace(root.Get("type").String())
+	if isOpenAICompactionItemType(rootType) {
+		extractCompactionFromItem(root, &latestDigest, &latestRaw)
+	} else {
+		switch rootType {
+		case "response.output_item.added", "response.output_item.done":
+			extractCompactionFromItem(root.Get("item"), &latestDigest, &latestRaw)
+		case "response.completed", "response.done", "response.incomplete":
+			extractLatestCompactionFromArray(root.Get("response.output"), &latestDigest, &latestRaw)
+			if latestDigest == "" {
+				extractLatestCompactionFromArray(root.Get("output"), &latestDigest, &latestRaw)
+			}
+		case "":
+			extractLatestCompactionFromArray(root.Get("output"), &latestDigest, &latestRaw)
+			extractLatestCompactionFromArray(root.Get("response.output"), &latestDigest, &latestRaw)
+			extractCompactionFromItem(root.Get("item"), &latestDigest, &latestRaw)
+		}
+	}
+	if latestDigest == "" || latestRaw == "" {
+		return "", nil, false
+	}
+	return latestDigest, append([]byte(nil), latestRaw...), true
+}
+
+// extractLatestOpenAICompactionItemRawFromRequest 仅从请求 input[] / input /
+// response.input 字段提取最新一条 compaction 密文项并返回独立字节拷贝。
+func extractLatestOpenAICompactionItemRawFromRequest(payload []byte) (digest string, rawItem []byte, ok bool) {
+	if !payloadMayContainOpenAICompaction(payload) {
+		return "", nil, false
+	}
+	root := gjson.Parse(openAIWSPayloadStringView(payload))
+	if !root.IsObject() {
+		return "", nil, false
+	}
+
+	var latestDigest, latestRaw string
+	extractLatestCompactionFromInputField(root.Get("input"), &latestDigest, &latestRaw)
+	if latestDigest == "" {
+		extractLatestCompactionFromInputField(root.Get("response.input"), &latestDigest, &latestRaw)
+	}
+	if latestDigest == "" || latestRaw == "" {
+		return "", nil, false
+	}
+	return latestDigest, append([]byte(nil), latestRaw...), true
+}
+
+// extractLatestOpenAICompactionItemRaw 是纯提取器：严格只匹配
+// type == "compaction" || type == "compaction_summary" 且含非空字符串 encrypted_content
+// 的项（绝不把普通 reasoning 误判为 compaction），支持从请求 input[]/input 及响应
+// output[]/response.output[]/item/直接对象中提取最新一条 compaction 项的 SHA-256 摘要
+// 与独立拷贝的原始 JSON。
+func extractLatestOpenAICompactionItemRaw(payload []byte) (digest string, rawItem []byte, ok bool) {
+	if !payloadMayContainOpenAICompaction(payload) {
+		return "", nil, false
+	}
+	if d, raw, found := extractLatestOpenAICompactionItemRawFromResponse(payload); found {
+		return d, raw, true
+	}
+	return extractLatestOpenAICompactionItemRawFromRequest(payload)
+}
+
+// openAIHandoffCompactionObserver 在流式 SSE/WS 回合中零缓冲整流地轻量捕获
+// 本轮最后一条上游产出的 compaction 项原始字节。
+type openAIHandoffCompactionObserver struct {
+	digest  string
+	rawItem []byte
+}
+
+func (o *openAIHandoffCompactionObserver) ObserveEvent(eventType string, payload []byte) {
+	if o == nil || !payloadMayContainOpenAICompaction(payload) {
+		return
+	}
+	switch strings.TrimSpace(eventType) {
+	case "response.output_item.added", "response.output_item.done", "response.completed", "response.done", "response.incomplete":
+		if digest, raw, ok := extractLatestOpenAICompactionItemRawFromResponse(payload); ok {
+			o.digest = digest
+			o.rawItem = raw
+		}
+	}
+}
+
+// openAIQuotaInHandoffWarnBand 判断账号 A 的有效 5h 利用率是否处于交班预警带
+// [warn5h, 0.95)。即使 A 刚在本轮冲过 65% 硬暂停阈值进入 5h 休眠前，只要 < 95%，
+// A 仍保有真实上游余量，可立刻静默完成这 1 笔最后交班。
+func openAIQuotaInHandoffWarnBand(
+	ctx context.Context,
+	account *Account,
+	warn5h float64,
+	now time.Time,
+) (inBand bool, util5h float64, has5h bool) {
+	_ = ctx
+	if account == nil || !account.IsOpenAIOAuthLike() || len(account.Extra) == 0 {
+		return false, 0, false
+	}
+	if math.IsNaN(warn5h) || math.IsInf(warn5h, 0) || warn5h <= 0 || warn5h >= openAIHandoffHardCeiling5h {
+		return false, 0, false
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if openAICodexSnapshotStaleForPause(account.Extra, now) && !openAIQuotaWindowResetPending(account.Extra, "5h", now) {
+		return false, 0, false
+	}
+	window5h, _ := openAICanonicalQuotaWindows(account.Extra, now)
+	if !window5h.hasUsed || window5h.reset {
+		return false, 0, false
+	}
+	util5h = clamp01(window5h.usedPercent / 100.0)
+	return util5h >= warn5h && util5h < openAIHandoffHardCeiling5h, util5h, true
+}
+
+func accountWithLatestCodexHeaders(account *Account, headers http.Header, now time.Time) *Account {
+	if account == nil || headers == nil || account.IsShadow() {
+		return account
+	}
+	snapshot := ParseCodexRateLimitHeaders(headers)
+	if snapshot == nil {
+		return account
+	}
+	updates := buildCodexUsageExtraUpdates(snapshot, now)
+	if len(updates) == 0 {
+		return account
+	}
+	cloned := *account
+	mergedExtra := make(map[string]any, len(account.Extra)+len(updates))
+	for k, v := range account.Extra {
+		mergedExtra[k] = v
+	}
+	for k, v := range updates {
+		mergedExtra[k] = v
+	}
+	cloned.Extra = mergedExtra
+	return &cloned
+}
+
+func (s *OpenAIGatewayService) handoffCheckpointSem() chan struct{} {
+	s.openaiHandoffSemOnce.Do(func() {
+		if s.openaiHandoffSem == nil {
+			s.openaiHandoffSem = make(chan struct{}, openAIHandoffCheckpointMaxInFlight)
+		}
+	})
+	return s.openaiHandoffSem
+}
+
+// waitOpenAIHandoffCheckpointJobsForTest 等待已派发的后台交班摘要任务及 Redis 异步落盘
+// 全部完成，保证单元测试 100% 确定性。
+func (s *OpenAIGatewayService) waitOpenAIHandoffCheckpointJobsForTest() {
+	if s == nil {
+		return
+	}
+	s.openaiHandoffWG.Wait()
+	if store := s.getOpenAIWSStateStore(); store != nil {
+		waitOpenAIWSStateStoreHandoffCheckpointPersistForTest(store)
+	}
+}
+
+func (s *OpenAIGatewayService) maybeTriggerOpenAIHandoffCheckpointWithHeaders(
+	ctx context.Context,
+	account *Account,
+	respHeaders http.Header,
+	requestBody []byte,
+	responsePayload []byte,
+	model string,
+	accessToken string,
+) {
+	if s == nil {
+		return
+	}
+	cfg := s.openAISessionContinuityConfig()
+	if !cfg.Enabled || !cfg.HandoffCheckpointEnabled {
+		return
+	}
+	if !payloadMayContainOpenAICompaction(responsePayload) && !payloadMayContainOpenAICompaction(requestBody) {
+		return
+	}
+	effectiveAccount := accountWithLatestCodexHeaders(account, respHeaders, time.Now())
+	s.maybeTriggerOpenAIHandoffCheckpoint(ctx, effectiveAccount, requestBody, responsePayload, model, accessToken)
+}
+
+// maybeTriggerOpenAIHandoffCheckpoint 按严格 6 重门控决定是否为当前账号 A 派发一笔
+// 静默后台交班摘要生成任务；不阻塞热路径、不修改账号健康分、不解密他号 compaction 密文。
+func (s *OpenAIGatewayService) maybeTriggerOpenAIHandoffCheckpoint(
+	ctx context.Context,
+	account *Account,
+	requestBody []byte,
+	responsePayload []byte,
+	model string,
+	accessToken string,
+) {
+	if s == nil {
+		return
+	}
+	// Gate 1: 主开关与交班摘要 opt-in 开关必须同时打开。
+	cfg := s.openAISessionContinuityConfig()
+	if !cfg.Enabled || !cfg.HandoffCheckpointEnabled {
+		return
+	}
+	// 零热路径开销前置剪枝：不含 compaction 密文直接返回。
+	if !payloadMayContainOpenAICompaction(responsePayload) && !payloadMayContainOpenAICompaction(requestBody) {
+		return
+	}
+	// Gate 2: 必须是有效的 OpenAI OAuth-like 账号、具备非空 accessToken 且上游客户端可用。
+	token := strings.TrimSpace(accessToken)
+	if account == nil || !account.IsOpenAIOAuthLike() || account.ID <= 0 || token == "" || s.httpUpstream == nil {
+		return
+	}
+	// Gate 3: 账号 A 有效 5h 利用率须处于 [handoff_warn_5h_threshold, 0.95) 预警带。
+	warn5h := openAIHandoffWarn5hThreshold(cfg)
+	if inBand, _, _ := openAIQuotaInHandoffWarnBand(ctx, account, warn5h, time.Now()); !inBand {
+		return
+	}
+	// Gate 4: 提取最新 compaction 项；响应刚产出的天然归属 A，否则从请求体提取并校验归属 == A。
+	stateStore := s.getOpenAIWSStateStore()
+	if stateStore == nil {
+		return
+	}
+	digest, rawItem, ok := extractLatestOpenAICompactionItemRawFromResponse(responsePayload)
+	if !ok {
+		digest, rawItem, ok = extractLatestOpenAICompactionItemRawFromRequest(requestBody)
+		if !ok {
+			return
+		}
+		ownerID := openAIEncryptedContentOwnerID(account)
+		if ownerID <= 0 {
+			return
+		}
+		owners := stateStore.GetEncryptedContentOwners(ctx, []string{digest})
+		if owners[digest] != ownerID {
+			return
+		}
+	}
+	// Gate 5: 已缓存则直接跳过，避免重复消费额度。
+	if stateStore.GetHandoffCheckpoint(ctx, digest) != "" {
+		return
+	}
+	// Gate 6: 单飞去重 + 4 槽位有界非阻塞信号量；满载优雅丢弃，绝不阻塞主流程。
+	if _, loaded := s.openaiHandoffInFlight.LoadOrStore(digest, struct{}{}); loaded {
+		return
+	}
+	sem := s.handoffCheckpointSem()
+	select {
+	case sem <- struct{}{}:
+		s.openaiHandoffWG.Add(1)
+		go s.runOpenAIHandoffCheckpointJob(sem, stateStore, account, digest, rawItem, model, token, cfg)
+	default:
+		s.openaiHandoffInFlight.Delete(digest)
+	}
+}
+
+type openAIHandoffCheckpointRequestBody struct {
+	Model        string            `json:"model"`
+	Store        bool              `json:"store"`
+	Stream       bool              `json:"stream"`
+	Instructions string            `json:"instructions"`
+	Input        []json.RawMessage `json:"input"`
+}
+
+func buildOpenAIHandoffCheckpointRequestBody(
+	account *Account,
+	model string,
+	compactionRaw []byte,
+	maxTokens int,
+) ([]byte, error) {
+	handoffModel := strings.TrimSpace(model)
+	if handoffModel != "" {
+		handoffModel = normalizeOpenAIModelForUpstream(account, handoffModel)
+	}
+	if handoffModel == "" {
+		handoffModel = openAIHandoffDefaultModel
+	}
+	if maxTokens < 128 || maxTokens > 4096 {
+		maxTokens = defaultOpenAIHandoffSummaryMaxTokens
+	}
+	prompt := fmt.Sprintf(
+		"Distill the compacted conversation context above into a concise structured plain-text handoff checkpoint (target <= %d tokens). Include only: 1) Primary goal and scope; 2) Modified files, key symbols, and confirmed technical decisions; 3) Active constraints and caveats; 4) Current progress and exact next step. Output plain text only.",
+		maxTokens,
+	)
+	userMsg, err := marshalOpenAIUpstreamJSON(map[string]any{
+		"type": "message",
+		"role": "user",
+		"content": []any{
+			map[string]any{
+				"type": "input_text",
+				"text": prompt,
+			},
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	reqPayload := openAIHandoffCheckpointRequestBody{
+		Model:        handoffModel,
+		Store:        false,
+		Stream:       true,
+		Instructions: "You produce concise plain-text engineering handoff checkpoints from compacted context. Be factual, dense, and avoid boilerplate.",
+		Input: []json.RawMessage{
+			json.RawMessage(compactionRaw),
+			json.RawMessage(userMsg),
+		},
+	}
+	return marshalOpenAIUpstreamJSON(reqPayload)
+}
+
+func (s *OpenAIGatewayService) runOpenAIHandoffCheckpointJob(
+	sem chan struct{},
+	stateStore OpenAIWSStateStore,
+	account *Account,
+	digest string,
+	compactionRaw []byte,
+	model string,
+	accessToken string,
+	cfg config.GatewayOpenAISessionContinuityConfig,
+) {
+	defer func() {
+		<-sem
+		s.openaiHandoffInFlight.Delete(digest)
+		s.openaiHandoffWG.Done()
+	}()
+
+	bgCtx, cancel := context.WithTimeout(context.Background(), openAIHandoffCheckpointRequestTimeout)
+	defer cancel()
+
+	// 代理 100% Fail-Closed：凡绑定代理失效、缺失或解析失败一律中止，严禁直连宿主机 IP。
+	proxyURL, proxyErr := resolveAccountBoundProxyURL(bgCtx, account, s.proxyRepo)
+	if proxyErr != nil || proxyURL == blockedInitialProxyURL {
+		s.RecordOpenAIHandoffCheckpointFailed()
+		return
+	}
+
+	reqPayload, err := buildOpenAIHandoffCheckpointRequestBody(account, model, compactionRaw, openAIHandoffSummaryMaxTokens(cfg))
+	if err != nil {
+		s.RecordOpenAIHandoffCheckpointFailed()
+		return
+	}
+
+	targetURL := strings.TrimSpace(s.openaiHandoffUpstreamURL)
+	if targetURL == "" {
+		targetURL = chatgptCodexURL
+	}
+
+	reqCtx := WithHTTPUpstreamProfile(bgCtx, HTTPUpstreamProfileOpenAI)
+	reqCtx = withOpenAIBridgeAccountID(reqCtx, account)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, targetURL, bytes.NewReader(reqPayload))
+	if err != nil {
+		s.RecordOpenAIHandoffCheckpointFailed()
+		return
+	}
+	if targetURL == chatgptCodexURL {
+		req.Host = "chatgpt.com"
+	}
+
+	credAccount := account
+	if account.IsShadow() && s.accountRepo != nil {
+		resolved, resolveErr := resolveCredentialAccount(bgCtx, s.accountRepo, account)
+		if resolveErr != nil {
+			s.RecordOpenAIHandoffCheckpointFailed()
+			return
+		}
+		credAccount = resolved
+	}
+
+	identity := ResolveAccountCodexIdentity(credAccount)
+	req.Header.Set("User-Agent", identity.userAgent)
+	req.Header.Set("Originator", identity.originator)
+	req.Header.Set("Version", identity.version)
+	req.Header.Set("Authorization", "Bearer "+accessToken)
+	setOpenAIChatGPTAccountHeaders(req.Header, credAccount)
+	req.Header.Set("Accept", "text/event-stream")
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := s.httpUpstream.Do(req, proxyURL, openAICredentialBridgeAccountID(account), account.Concurrency)
+	if err != nil {
+		// 后台交班失败严禁扣分或暂停账号 A，仅记失败计数。
+		s.RecordOpenAIHandoffCheckpointFailed()
+		return
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		s.RecordOpenAIHandoffCheckpointFailed()
+		return
+	}
+
+	summary := extractOpenAIHandoffSummaryFromHTTPResponse(resp)
+	summary = strings.TrimSpace(truncateOpenAIUTF8Bytes(summary, openAIHandoffCheckpointMaxBytes))
+	if summary == "" {
+		s.RecordOpenAIHandoffCheckpointFailed()
+		return
+	}
+
+	stateStore.BindHandoffCheckpoint(bgCtx, digest, summary, openAIHandoffCacheTTL(cfg))
+	s.RecordOpenAIHandoffCheckpointGenerated()
+}
+
+func extractOpenAIHandoffSummaryFromHTTPResponse(resp *http.Response) string {
+	if resp == nil || resp.Body == nil {
+		return ""
+	}
+	limited := io.LimitReader(resp.Body, openAIHandoffCheckpointMaxResponseBytes)
+	if isEventStreamResponse(resp.Header) {
+		return extractOpenAIHandoffSummaryFromSSE(limited)
+	}
+	raw, err := io.ReadAll(limited)
+	if err != nil || len(raw) == 0 {
+		return ""
+	}
+	if bodyHasSSEFraming(raw) {
+		return extractOpenAIHandoffSummaryFromSSE(bytes.NewReader(raw))
+	}
+	return extractOpenAIResponseOutputText(raw)
+}
+
+func extractOpenAIHandoffSummaryFromSSE(r io.Reader) string {
+	scanner := bufio.NewScanner(r)
+	buf := make([]byte, 0, 16*1024)
+	scanner.Buffer(buf, 1<<20)
+
+	var deltaBuilder strings.Builder
+	var doneFallback string
+	var completedFallback string
+	pendingEventType := ""
+	const maxCollectBytes = openAIHandoffCheckpointMaxBytes + 256
+
+	for scanner.Scan() {
+		line := scanner.Text()
+		if ev, ok := extractOpenAISSEEventLine(line); ok {
+			pendingEventType = ev
+			continue
+		}
+		if strings.TrimSpace(line) == "" {
+			pendingEventType = ""
+			continue
+		}
+		data, ok := extractOpenAISSEDataLine(line)
+		if !ok {
+			continue
+		}
+		trimmed := strings.TrimSpace(data)
+		if trimmed == "" || trimmed == "[DONE]" {
+			continue
+		}
+		dataBytes := []byte(trimmed)
+		eventType := effectiveOpenAISSEEventType(dataBytes, pendingEventType)
+		switch eventType {
+		case "response.output_text.delta":
+			if deltaBuilder.Len() < maxCollectBytes {
+				if delta := gjson.GetBytes(dataBytes, "delta").String(); delta != "" {
+					deltaBuilder.WriteString(delta)
+				}
+			}
+		case "response.output_text.done":
+			if deltaBuilder.Len() == 0 && doneFallback == "" {
+				if text := strings.TrimSpace(gjson.GetBytes(dataBytes, "text").String()); text != "" {
+					doneFallback = text
+				}
+			}
+		case "response.completed", "response.done":
+			if deltaBuilder.Len() == 0 && completedFallback == "" {
+				if text := strings.TrimSpace(extractOpenAIResponseOutputText(dataBytes)); text != "" {
+					completedFallback = text
+				}
+			}
+		}
+	}
+	if s := strings.TrimSpace(deltaBuilder.String()); s != "" {
+		return s
+	}
+	if doneFallback != "" {
+		return doneFallback
+	}
+	return completedFallback
+}
+
+func extractOpenAIResponseOutputText(payload []byte) string {
+	if len(payload) == 0 {
+		return ""
+	}
+	root := gjson.Parse(openAIWSPayloadStringView(payload))
+	if !root.IsObject() {
+		return ""
+	}
+	output := root.Get("response.output")
+	if !output.IsArray() {
+		output = root.Get("output")
+	}
+	var b strings.Builder
+	const maxCollectBytes = openAIHandoffCheckpointMaxBytes + 256
+	if output.IsArray() {
+		output.ForEach(func(_, item gjson.Result) bool {
+			if b.Len() >= maxCollectBytes {
+				return false
+			}
+			content := item.Get("content")
+			if content.IsArray() {
+				content.ForEach(func(_, block gjson.Result) bool {
+					if b.Len() >= maxCollectBytes {
+						return false
+					}
+					blockType := strings.TrimSpace(block.Get("type").String())
+					if blockType != "" && blockType != "output_text" && blockType != "text" {
+						return true
+					}
+					if text := block.Get("text").String(); text != "" {
+						if b.Len() > 0 {
+							b.WriteByte('\n')
+						}
+						b.WriteString(text)
+					}
+					return true
+				})
+			} else if content.Type == gjson.String && content.String() != "" {
+				if b.Len() > 0 {
+					b.WriteByte('\n')
+				}
+				b.WriteString(content.String())
+			}
+			return true
+		})
+	}
+	if s := strings.TrimSpace(b.String()); s != "" {
+		return s
+	}
+	if outText := strings.TrimSpace(root.Get("output_text").String()); outText != "" {
+		return outText
+	}
+	return strings.TrimSpace(root.Get("response.output_text").String())
+}
+
+func formatOpenAIHandoffCheckpointText(summary string) string {
+	cleaned := strings.TrimSpace(truncateOpenAIUTF8Bytes(strings.TrimSpace(summary), openAIHandoffCheckpointMaxBytes))
+	if cleaned == "" {
+		return ""
+	}
+	return openAIHandoffCheckpointOpenTag + "\n" + cleaned + "\n" + openAIHandoffCheckpointCloseTag
+}
+
+func buildOpenAIHandoffCheckpointDeveloperMessage(checkpointText string) map[string]any {
+	return map[string]any{
+		"type": "message",
+		"role": "developer",
+		"content": []any{
+			map[string]any{
+				"type": "input_text",
+				"text": checkpointText,
+			},
+		},
+	}
+}
+
+func inputItemContainsHandoffCheckpoint(item any, checkpointText string) bool {
+	if checkpointText == "" {
+		return false
+	}
+	m, ok := item.(map[string]any)
+	if !ok {
+		return false
+	}
+	switch content := m["content"].(type) {
+	case string:
+		return strings.Contains(content, checkpointText)
+	case []any:
+		for _, block := range content {
+			bm, ok := block.(map[string]any)
+			if !ok {
+				continue
+			}
+			if text, ok := bm["text"].(string); ok && strings.Contains(text, checkpointText) {
+				return true
+			}
+		}
+	}
+	if text, ok := m["text"].(string); ok && strings.Contains(text, checkpointText) {
+		return true
+	}
+	return false
+}
+
+func inputItemsContainHandoffCheckpoint(items []any, checkpointText string) bool {
+	if checkpointText == "" || len(items) == 0 {
+		return false
+	}
+	for _, item := range items {
+		if inputItemContainsHandoffCheckpoint(item, checkpointText) {
+			return true
+		}
+	}
+	return false
+}
+
+func replayItemsContainHandoffCheckpoint(items []json.RawMessage, checkpointText string) bool {
+	if checkpointText == "" || len(items) == 0 {
+		return false
+	}
+	for _, item := range items {
+		if len(item) == 0 || !bytes.Contains(item, openAIHandoffCheckpointMarkerBytes) {
+			continue
+		}
+		parsed := gjson.Parse(openAIWSPayloadStringView(item))
+		if !parsed.IsObject() {
+			continue
+		}
+		content := parsed.Get("content")
+		if content.Type == gjson.String && strings.Contains(content.String(), checkpointText) {
+			return true
+		}
+		if content.IsArray() {
+			matched := false
+			content.ForEach(func(_, block gjson.Result) bool {
+				if strings.Contains(block.Get("text").String(), checkpointText) {
+					matched = true
+					return false
+				}
+				return true
+			})
+			if matched {
+				return true
+			}
+		}
+		if text := parsed.Get("text"); text.Type == gjson.String && strings.Contains(text.String(), checkpointText) {
+			return true
+		}
+	}
+	return false
+}

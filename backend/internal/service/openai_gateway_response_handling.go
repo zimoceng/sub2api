@@ -33,21 +33,23 @@ var errOpenAISSEPanic = errors.New("openai SSE reader panicked")
 
 // openaiStreamingResult streaming response result
 type openaiStreamingResult struct {
-	usage            *OpenAIUsage
-	firstTokenMs     *int
-	responseID       string
-	imageCount       int
-	imageOutputSizes []string
-	searchCount      int
+	usage                *OpenAIUsage
+	firstTokenMs         *int
+	responseID           string
+	imageCount           int
+	imageOutputSizes     []string
+	searchCount          int
+	handoffCompactionRaw []byte
 }
 
 type openaiNonStreamingResult struct {
 	*OpenAIUsage
-	usage            *OpenAIUsage
-	responseID       string
-	imageCount       int
-	imageOutputSizes []string
-	searchCount      int
+	usage                *OpenAIUsage
+	responseID           string
+	imageCount           int
+	imageOutputSizes     []string
+	searchCount          int
+	handoffCompactionRaw []byte
 }
 
 func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp *http.Response, c *gin.Context, account *Account, startTime time.Time, originalModel, mappedModel string) (*openaiStreamingResult, error) {
@@ -360,14 +362,16 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 	// both list the same call_id — counting both would ~2× the surcharge).
 	streamSearchSeen := make(map[string]struct{})
 	encOwnerRecorder := openAIEncryptedContentOwnerRecorder{svc: s, account: account}
+	var handoffCompactionObserver openAIHandoffCompactionObserver
 	resultWithUsage := func() *openaiStreamingResult {
 		return &openaiStreamingResult{
-			usage:            usage,
-			firstTokenMs:     firstTokenMs,
-			responseID:       responseID,
-			imageCount:       imageCounter.Count(),
-			imageOutputSizes: imageCounter.Sizes(),
-			searchCount:      searchCounter,
+			usage:                usage,
+			firstTokenMs:         firstTokenMs,
+			responseID:           responseID,
+			imageCount:           imageCounter.Count(),
+			imageOutputSizes:     imageCounter.Sizes(),
+			searchCount:          searchCounter,
+			handoffCompactionRaw: handoffCompactionObserver.rawItem,
 		}
 	}
 	flushPending := func(disconnectMessage string) {
@@ -801,6 +805,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			}
 			if !sawFailedEvent {
 				encOwnerRecorder.ObserveEvent(ctx, eventType, dataBytes)
+				handoffCompactionObserver.ObserveEvent(eventType, dataBytes)
 			}
 			s.parseSSEUsageBytesWithType(dataBytes, eventType, usage)
 			return
@@ -1954,14 +1959,19 @@ func (s *OpenAIGatewayService) handleNonStreamingResponse(ctx context.Context, r
 		c.Data(resp.StatusCode, contentType, body)
 	}
 	s.recordOpenAIResponseEncryptedContentOwners(ctx, account, body)
+	var handoffCompactionRaw []byte
+	if payloadMayContainOpenAICompaction(body) {
+		_, handoffCompactionRaw, _ = extractLatestOpenAICompactionItemRawFromResponse(body)
+	}
 
 	return &openaiNonStreamingResult{
-		OpenAIUsage:      usage,
-		usage:            usage,
-		responseID:       extractOpenAIResponseIDFromJSONBytes(body),
-		imageCount:       countOpenAIResponseImageOutputsFromJSONBytes(body),
-		imageOutputSizes: collectOpenAIResponseImageOutputSizesFromJSONBytes(body),
-		searchCount:      countGrokNativeSearchCallsFromJSONBytes(body),
+		OpenAIUsage:          usage,
+		usage:                usage,
+		responseID:           extractOpenAIResponseIDFromJSONBytes(body),
+		imageCount:           countOpenAIResponseImageOutputsFromJSONBytes(body),
+		imageOutputSizes:     collectOpenAIResponseImageOutputSizesFromJSONBytes(body),
+		searchCount:          countGrokNativeSearchCallsFromJSONBytes(body),
+		handoffCompactionRaw: handoffCompactionRaw,
 	}, nil
 }
 
@@ -2073,22 +2083,30 @@ func (s *OpenAIGatewayService) handleSSEToJSON(resp *http.Response, c *gin.Conte
 	if c != nil && c.Request != nil {
 		reqCtx = c.Request.Context()
 	}
+	var handoffCompactionRaw []byte
 	if ok {
 		s.recordOpenAIResponseEncryptedContentOwners(reqCtx, account, body)
+		if payloadMayContainOpenAICompaction(body) {
+			_, handoffCompactionRaw, _ = extractLatestOpenAICompactionItemRawFromResponse(body)
+		}
 	} else if bytes.Contains(body, openAIEncryptedContentKeyBytes) {
 		encOwnerRecorder := openAIEncryptedContentOwnerRecorder{svc: s, account: account}
+		var handoffCompactionObserver openAIHandoffCompactionObserver
 		forEachOpenAISSEFrame(bodyText, func(eventType string, data []byte) {
 			encOwnerRecorder.ObserveEvent(reqCtx, eventType, data)
+			handoffCompactionObserver.ObserveEvent(eventType, data)
 		})
+		handoffCompactionRaw = handoffCompactionObserver.rawItem
 	}
 
 	return &openaiNonStreamingResult{
-		OpenAIUsage:      usage,
-		usage:            usage,
-		responseID:       extractOpenAIResponseIDFromJSONBytes(body),
-		imageCount:       countOpenAIImageOutputsFromSSEBody(bodyText),
-		imageOutputSizes: collectOpenAIImageOutputSizesFromSSEBody(bodyText),
-		searchCount:      countGrokNativeSearchCallsFromSSEBody(bodyText),
+		OpenAIUsage:          usage,
+		usage:                usage,
+		responseID:           extractOpenAIResponseIDFromJSONBytes(body),
+		imageCount:           countOpenAIImageOutputsFromSSEBody(bodyText),
+		imageOutputSizes:     collectOpenAIImageOutputSizesFromSSEBody(bodyText),
+		searchCount:          countGrokNativeSearchCallsFromSSEBody(bodyText),
+		handoffCompactionRaw: handoffCompactionRaw,
 	}, nil
 }
 

@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -25,6 +26,13 @@ const (
 	openAIEncryptedContentOwnerReadTimeout     = 500 * time.Millisecond
 	openAIEncryptedContentOwnerMaxDigests      = 512
 	openAIEncryptedContentOwnerMaxAsyncPersist = 32
+	openAIHandoffCheckpointMaxEntries          = 4096
+	openAIHandoffCheckpointMaxBytes            = 8192
+	openAIHandoffCheckpointDefaultTTL          = 24 * time.Hour
+	openAIHandoffCheckpointL1BackfillTTL       = 2 * time.Hour
+	openAIHandoffCheckpointWriteTimeout        = 2 * time.Second
+	openAIHandoffCheckpointReadTimeout         = 500 * time.Millisecond
+	openAIHandoffCheckpointMaxAsyncPersist     = 16
 )
 
 type openAIWSAccountBinding struct {
@@ -67,12 +75,26 @@ type openAIEncryptedContentOwnerBinding struct {
 	expiresAt      time.Time
 }
 
+// openAIHandoffCheckpointBinding 记录单条 compaction 密文摘要对应的明文交班摘要及 L1 过期时间。
+type openAIHandoffCheckpointBinding struct {
+	summary   string
+	expiresAt time.Time
+}
+
 // OpenAIEncryptedContentOwnerCache 是 GatewayCache 的可选 Redis 子接口，
 // 用于多副本共享 OpenAI encrypted_content 摘要 -> 规范签发账号归属映射。
 // 不修改 GatewayCache 主接口，保持所有既有测试 mock 向后兼容。
 type OpenAIEncryptedContentOwnerCache interface {
 	BindEncryptedContentOwners(ctx context.Context, digests []string, ownerAccountID int64, ttl time.Duration) error
 	GetEncryptedContentOwners(ctx context.Context, digests []string) (map[string]int64, error)
+}
+
+// OpenAIHandoffCheckpointCache 是 GatewayCache 的可选 Redis 子接口，
+// 用于多副本共享 OpenAI compaction 密文摘要 -> 明文交班摘要映射。
+// 不修改 GatewayCache 主接口，保持所有既有测试 mock 向后兼容。
+type OpenAIHandoffCheckpointCache interface {
+	BindHandoffCheckpoint(ctx context.Context, compactionDigest, summary string, ttl time.Duration) error
+	GetHandoffCheckpoint(ctx context.Context, compactionDigest string) (string, error)
 }
 
 // openAIWSInvalidEncryptedDigestsPerSession 是单会话摘要集合的存储自保护上限。
@@ -119,6 +141,12 @@ type OpenAIWSStateStore interface {
 	// 可选回源 OpenAIEncryptedContentOwnerCache（Redis）并回填 L1。
 	BindEncryptedContentOwners(ctx context.Context, digests []string, ownerAccountID int64, ttl time.Duration)
 	GetEncryptedContentOwners(ctx context.Context, digests []string) map[string]int64
+
+	// compaction 交班摘要缓存：记录 compaction 密文摘要对应的明文交班摘要，
+	// 供跨账号切换剥离他号 compaction 时原地无缝注入。先读写有界 L1（4096），
+	// 未命中时回源 OpenAIHandoffCheckpointCache（Redis）并回填 L1（2h）。
+	BindHandoffCheckpoint(ctx context.Context, compactionDigest, summary string, ttl time.Duration)
+	GetHandoffCheckpoint(ctx context.Context, compactionDigest string) string
 }
 
 type defaultOpenAIWSStateStore struct {
@@ -145,6 +173,13 @@ type defaultOpenAIWSStateStore struct {
 	encOwnerPersistSem     chan struct{}
 	encOwnerPersistWG      sync.WaitGroup
 
+	handoffCheckpointsMu sync.RWMutex
+	handoffCheckpoints   map[string]openAIHandoffCheckpointBinding
+
+	handoffPersistSemOnce sync.Once
+	handoffPersistSem     chan struct{}
+	handoffPersistWG      sync.WaitGroup
+
 	lastCleanupUnixNano atomic.Int64
 }
 
@@ -160,9 +195,34 @@ func NewOpenAIWSStateStore(cache GatewayCache) OpenAIWSStateStore {
 		sessionInvalidEncrypted: make(map[string]openAIWSInvalidEncryptedBinding),
 		encryptedContentOwners:  make(map[string]openAIEncryptedContentOwnerBinding),
 		encOwnerPersistSem:      make(chan struct{}, openAIEncryptedContentOwnerMaxAsyncPersist),
+		handoffCheckpoints:      make(map[string]openAIHandoffCheckpointBinding),
+		handoffPersistSem:       make(chan struct{}, openAIHandoffCheckpointMaxAsyncPersist),
 	}
 	store.lastCleanupUnixNano.Store(time.Now().UnixNano())
 	return store
+}
+
+func (s *defaultOpenAIWSStateStore) handoffCheckpointPersistSem() chan struct{} {
+	s.handoffPersistSemOnce.Do(func() {
+		if s.handoffPersistSem == nil {
+			s.handoffPersistSem = make(chan struct{}, openAIHandoffCheckpointMaxAsyncPersist)
+		}
+	})
+	return s.handoffPersistSem
+}
+
+// waitHandoffCheckpointPersistForTest 等待已派发的异步 Redis 交班摘要持久化全部完成，仅用于单测确定性校验。
+func (s *defaultOpenAIWSStateStore) waitHandoffCheckpointPersistForTest() {
+	if s == nil {
+		return
+	}
+	s.handoffPersistWG.Wait()
+}
+
+func waitOpenAIWSStateStoreHandoffCheckpointPersistForTest(store OpenAIWSStateStore) {
+	if ds, ok := store.(*defaultOpenAIWSStateStore); ok {
+		ds.waitHandoffCheckpointPersistForTest()
+	}
 }
 
 func (s *defaultOpenAIWSStateStore) encryptedContentOwnerPersistSem() chan struct{} {
@@ -671,6 +731,129 @@ func (s *defaultOpenAIWSStateStore) GetEncryptedContentOwners(ctx context.Contex
 	return result
 }
 
+func truncateOpenAIUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := 0
+	for i := range s {
+		if i > maxBytes {
+			break
+		}
+		cut = i
+	}
+	if cut < len(s) {
+		_, size := utf8.DecodeRuneInString(s[cut:])
+		if cut+size <= maxBytes {
+			cut += size
+		}
+	}
+	return s[:cut]
+}
+
+func (s *defaultOpenAIWSStateStore) BindHandoffCheckpoint(ctx context.Context, compactionDigest, summary string, ttl time.Duration) {
+	if s == nil {
+		return
+	}
+	digest := strings.TrimSpace(compactionDigest)
+	trimmedSummary := strings.TrimSpace(truncateOpenAIUTF8Bytes(strings.TrimSpace(summary), openAIHandoffCheckpointMaxBytes))
+	if digest == "" || trimmedSummary == "" {
+		return
+	}
+	if ttl <= 0 {
+		ttl = openAIHandoffCheckpointDefaultTTL
+	}
+	s.maybeCleanup()
+
+	expiresAt := time.Now().Add(ttl)
+	s.handoffCheckpointsMu.Lock()
+	if s.handoffCheckpoints == nil {
+		s.handoffCheckpoints = make(map[string]openAIHandoffCheckpointBinding, 16)
+	}
+	ensureBindingCapacity(s.handoffCheckpoints, digest, openAIHandoffCheckpointMaxEntries)
+	s.handoffCheckpoints[digest] = openAIHandoffCheckpointBinding{
+		summary:   trimmedSummary,
+		expiresAt: expiresAt,
+	}
+	s.handoffCheckpointsMu.Unlock()
+
+	ckptCache, ok := s.cache.(OpenAIHandoffCheckpointCache)
+	if !ok || ckptCache == nil {
+		return
+	}
+	sem := s.handoffCheckpointPersistSem()
+	select {
+	case sem <- struct{}{}:
+		s.handoffPersistWG.Add(1)
+		go func(d, sum string, writeTTL time.Duration) {
+			defer func() {
+				<-sem
+				s.handoffPersistWG.Done()
+			}()
+			writeCtx, cancel := context.WithTimeout(context.Background(), openAIHandoffCheckpointWriteTimeout)
+			defer cancel()
+			_ = ckptCache.BindHandoffCheckpoint(writeCtx, d, sum, writeTTL)
+		}(digest, trimmedSummary, ttl)
+	default:
+		// 异步写槽位满载时优雅降级为仅 L1，不阻塞调用方、不泄漏 goroutine。
+	}
+}
+
+func (s *defaultOpenAIWSStateStore) GetHandoffCheckpoint(ctx context.Context, compactionDigest string) string {
+	if s == nil {
+		return ""
+	}
+	digest := strings.TrimSpace(compactionDigest)
+	if digest == "" {
+		return ""
+	}
+	s.maybeCleanup()
+
+	now := time.Now()
+	s.handoffCheckpointsMu.RLock()
+	if binding, ok := s.handoffCheckpoints[digest]; ok && binding.summary != "" && now.Before(binding.expiresAt) {
+		summary := binding.summary
+		s.handoffCheckpointsMu.RUnlock()
+		return summary
+	}
+	s.handoffCheckpointsMu.RUnlock()
+
+	ckptCache, ok := s.cache.(OpenAIHandoffCheckpointCache)
+	if !ok || ckptCache == nil {
+		return ""
+	}
+	parentCtx := ctx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	readCtx, cancel := context.WithTimeout(parentCtx, openAIHandoffCheckpointReadTimeout)
+	remoteSummary, err := ckptCache.GetHandoffCheckpoint(readCtx, digest)
+	cancel()
+	if err != nil {
+		return ""
+	}
+	trimmedSummary := strings.TrimSpace(truncateOpenAIUTF8Bytes(strings.TrimSpace(remoteSummary), openAIHandoffCheckpointMaxBytes))
+	if trimmedSummary == "" {
+		return ""
+	}
+
+	backfillExpiry := time.Now().Add(openAIHandoffCheckpointL1BackfillTTL)
+	s.handoffCheckpointsMu.Lock()
+	if s.handoffCheckpoints == nil {
+		s.handoffCheckpoints = make(map[string]openAIHandoffCheckpointBinding, 16)
+	}
+	ensureBindingCapacity(s.handoffCheckpoints, digest, openAIHandoffCheckpointMaxEntries)
+	s.handoffCheckpoints[digest] = openAIHandoffCheckpointBinding{
+		summary:   trimmedSummary,
+		expiresAt: backfillExpiry,
+	}
+	s.handoffCheckpointsMu.Unlock()
+	return trimmedSummary
+}
+
 func normalizeOpenAIEncryptedContentDigests(digests []string) []string {
 	if len(digests) == 0 {
 		return nil
@@ -754,6 +937,26 @@ func (s *defaultOpenAIWSStateStore) maybeCleanup() {
 	s.encryptedContentOwnersMu.Lock()
 	cleanupExpiredEncryptedContentOwnerBindings(s.encryptedContentOwners, now, openAIWSStateStoreCleanupMaxPerMap)
 	s.encryptedContentOwnersMu.Unlock()
+
+	s.handoffCheckpointsMu.Lock()
+	cleanupExpiredHandoffCheckpointBindings(s.handoffCheckpoints, now, openAIWSStateStoreCleanupMaxPerMap)
+	s.handoffCheckpointsMu.Unlock()
+}
+
+func cleanupExpiredHandoffCheckpointBindings(bindings map[string]openAIHandoffCheckpointBinding, now time.Time, maxScan int) {
+	if len(bindings) == 0 || maxScan <= 0 {
+		return
+	}
+	scanned := 0
+	for key, binding := range bindings {
+		if now.After(binding.expiresAt) {
+			delete(bindings, key)
+		}
+		scanned++
+		if scanned >= maxScan {
+			break
+		}
+	}
 }
 
 func cleanupExpiredEncryptedContentOwnerBindings(bindings map[string]openAIEncryptedContentOwnerBinding, now time.Time, maxScan int) {

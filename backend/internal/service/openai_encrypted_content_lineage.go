@@ -108,40 +108,79 @@ func collectOpenAIEncryptedContentDigestsRaw(payload []byte) []string {
 	return digests
 }
 
+// openAIHandoffCheckpointLookup 按被剥离的他号 compaction 密文摘要查询缓存的明文交班摘要。
+type openAIHandoffCheckpointLookup func(digest string) string
+
 // stripOpenAIInvalidEncryptedContentItems 剥离 input 中摘要命中 invalid 的密文
 // 项，剥离语义与 trimOpenAIEncryptedReasoningItems 对齐：reasoning 仅剥
 // encrypted_content（连带 content:null 清理与空骨架删除），compaction/
 // compaction_summary 整项删除。返回被改写的项数。
 func stripOpenAIInvalidEncryptedContentItems(reqBody map[string]any, invalid map[string]struct{}) int {
+	stripped, _ := stripOpenAIInvalidEncryptedContentItemsWithHandoff(reqBody, invalid, nil)
+	return stripped
+}
+
+// stripOpenAIInvalidEncryptedContentItemsWithHandoff 在剥离他号 compaction /
+// compaction_summary 项时可选按 handoffLookup 原位替换为标准中性 developer 交班消息；
+// handoffLookup == nil 时与原剥离语义 100% 一致。
+func stripOpenAIInvalidEncryptedContentItemsWithHandoff(
+	reqBody map[string]any,
+	invalid map[string]struct{},
+	handoffLookup openAIHandoffCheckpointLookup,
+) (int, int) {
 	if len(reqBody) == 0 || len(invalid) == 0 {
-		return 0
+		return 0, 0
 	}
 	inputValue, has := reqBody["input"]
 	if !has {
-		return 0
+		return 0, 0
 	}
 	stripped := 0
-	stripItem := func(item any) (next any, changed bool, keep bool) {
+	injected := 0
+	var injectedTexts map[string]struct{}
+
+	stripItem := func(item any, existingSlice []any) (next any, changed bool, keep bool, wasInjected bool) {
 		inputItem, ok := item.(map[string]any)
 		if !ok {
-			return item, false, true
+			return item, false, true, false
 		}
 		encrypted, ok := inputItem["encrypted_content"].(string)
 		if !ok || encrypted == "" {
-			return item, false, true
+			return item, false, true, false
 		}
-		if _, hit := invalid[openAIEncryptedContentDigest(encrypted)]; !hit {
-			return item, false, true
+		digest := openAIEncryptedContentDigest(encrypted)
+		if _, hit := invalid[digest]; !hit {
+			return item, false, true, false
 		}
-		return sanitizeEncryptedReasoningInputItem(item)
+		if handoffLookup != nil {
+			itemType, _ := inputItem["type"].(string)
+			if isOpenAICompactionItemType(itemType) {
+				if checkpointText := formatOpenAIHandoffCheckpointText(handoffLookup(digest)); checkpointText != "" {
+					_, alreadyInjected := injectedTexts[checkpointText]
+					if !alreadyInjected && !inputItemsContainHandoffCheckpoint(existingSlice, checkpointText) {
+						if injectedTexts == nil {
+							injectedTexts = make(map[string]struct{}, 2)
+						}
+						injectedTexts[checkpointText] = struct{}{}
+						return buildOpenAIHandoffCheckpointDeveloperMessage(checkpointText), true, true, true
+					}
+					return nil, true, false, false
+				}
+			}
+		}
+		nextItem, itemChanged, itemKeep := sanitizeEncryptedReasoningInputItem(item)
+		return nextItem, itemChanged, itemKeep, false
 	}
 	switch input := inputValue.(type) {
 	case []any:
-		filtered := input[:0]
+		filtered := make([]any, 0, len(input))
 		for _, item := range input {
-			nextItem, changed, keep := stripItem(item)
+			nextItem, changed, keep, wasInjected := stripItem(item, input)
 			if changed {
 				stripped++
+			}
+			if wasInjected {
+				injected++
 			}
 			if !keep {
 				continue
@@ -149,31 +188,34 @@ func stripOpenAIInvalidEncryptedContentItems(reqBody map[string]any, invalid map
 			filtered = append(filtered, nextItem)
 		}
 		if stripped == 0 {
-			return 0
+			return 0, 0
 		}
 		if len(filtered) == 0 {
 			delete(reqBody, "input")
-			return stripped
+			return stripped, injected
 		}
 		reqBody["input"] = filtered
-		return stripped
+		return stripped, injected
 	case map[string]any:
-		nextItem, changed, keep := stripItem(input)
+		nextItem, changed, keep, wasInjected := stripItem(input, nil)
 		if !changed {
-			return 0
+			return 0, 0
+		}
+		if wasInjected {
+			injected = 1
 		}
 		if !keep {
 			delete(reqBody, "input")
-			return 1
+			return 1, injected
 		}
 		nextMap, ok := nextItem.(map[string]any)
 		if !ok {
-			return 0
+			return 0, 0
 		}
 		reqBody["input"] = nextMap
-		return 1
+		return 1, injected
 	default:
-		return 0
+		return 0, 0
 	}
 }
 
@@ -217,8 +259,17 @@ func openAIRawPayloadHasInvalidEncryptedContent(payload []byte, invalid map[stri
 // 剥离。有改动时返回新头数组，命中项以重写后的新正文整体替换（遵守 replay
 // 所有权不变式，原正文不被修改）；未命中时原样返回。
 func stripOpenAIInvalidEncryptedContentFromReplayItems(items []json.RawMessage, invalid map[string]struct{}) ([]json.RawMessage, int) {
+	next, stripped, _ := stripOpenAIInvalidEncryptedContentFromReplayItemsWithHandoff(items, invalid, nil)
+	return next, stripped
+}
+
+func stripOpenAIInvalidEncryptedContentFromReplayItemsWithHandoff(
+	items []json.RawMessage,
+	invalid map[string]struct{},
+	handoffLookup openAIHandoffCheckpointLookup,
+) ([]json.RawMessage, int, int) {
 	if len(items) == 0 || len(invalid) == 0 {
-		return items, 0
+		return items, 0, 0
 	}
 	hit := false
 	for _, item := range items {
@@ -232,9 +283,11 @@ func stripOpenAIInvalidEncryptedContentFromReplayItems(items []json.RawMessage, 
 		}
 	}
 	if !hit {
-		return items, 0
+		return items, 0, 0
 	}
 	stripped := 0
+	injected := 0
+	var injectedTexts map[string]struct{}
 	next := make([]json.RawMessage, 0, len(items))
 	for _, item := range items {
 		var decoded map[string]any
@@ -247,9 +300,34 @@ func stripOpenAIInvalidEncryptedContentFromReplayItems(items []json.RawMessage, 
 			next = append(next, item)
 			continue
 		}
-		if _, matched := invalid[openAIEncryptedContentDigest(encrypted)]; !matched {
+		digest := openAIEncryptedContentDigest(encrypted)
+		if _, matched := invalid[digest]; !matched {
 			next = append(next, item)
 			continue
+		}
+		if handoffLookup != nil {
+			itemType, _ := decoded["type"].(string)
+			if isOpenAICompactionItemType(itemType) {
+				if checkpointText := formatOpenAIHandoffCheckpointText(handoffLookup(digest)); checkpointText != "" {
+					_, alreadyInjected := injectedTexts[checkpointText]
+					if !alreadyInjected && !replayItemsContainHandoffCheckpoint(items, checkpointText) {
+						rebuilt, err := marshalOpenAIUpstreamJSON(buildOpenAIHandoffCheckpointDeveloperMessage(checkpointText))
+						if err == nil {
+							if injectedTexts == nil {
+								injectedTexts = make(map[string]struct{}, 2)
+							}
+							injectedTexts[checkpointText] = struct{}{}
+							stripped++
+							injected++
+							next = append(next, json.RawMessage(rebuilt))
+							continue
+						}
+					} else {
+						stripped++
+						continue
+					}
+				}
+			}
 		}
 		nextItem, changed, keep := sanitizeEncryptedReasoningInputItem(decoded)
 		if !changed {
@@ -269,30 +347,39 @@ func stripOpenAIInvalidEncryptedContentFromReplayItems(items []json.RawMessage, 
 		next = append(next, json.RawMessage(rebuilt))
 	}
 	if stripped == 0 {
-		return items, 0
+		return items, 0, 0
 	}
-	return next, stripped
+	return next, stripped, injected
 }
 
 // stripOpenAIInvalidEncryptedContentRaw 是 raw JSON 版剥离：先零成本探测，命中
 // 才解码改写重编码。返回改写后的 payload 与剥离项数；未命中时原样返回。
 func stripOpenAIInvalidEncryptedContentRaw(payload []byte, invalid map[string]struct{}) ([]byte, int, error) {
+	rebuilt, stripped, _, err := stripOpenAIInvalidEncryptedContentRawWithHandoff(payload, invalid, nil)
+	return rebuilt, stripped, err
+}
+
+func stripOpenAIInvalidEncryptedContentRawWithHandoff(
+	payload []byte,
+	invalid map[string]struct{},
+	handoffLookup openAIHandoffCheckpointLookup,
+) ([]byte, int, int, error) {
 	if !openAIRawPayloadHasInvalidEncryptedContent(payload, invalid) {
-		return payload, 0, nil
+		return payload, 0, 0, nil
 	}
 	var decoded map[string]any
 	if err := decodeOpenAIJSONUseNumber(payload, &decoded); err != nil {
-		return payload, 0, err
+		return payload, 0, 0, err
 	}
-	stripped := stripOpenAIInvalidEncryptedContentItems(decoded, invalid)
+	stripped, injected := stripOpenAIInvalidEncryptedContentItemsWithHandoff(decoded, invalid, handoffLookup)
 	if stripped == 0 {
-		return payload, 0, nil
+		return payload, 0, 0, nil
 	}
 	rebuilt, err := marshalOpenAIUpstreamJSON(decoded)
 	if err != nil {
-		return payload, 0, err
+		return payload, 0, 0, err
 	}
-	return rebuilt, stripped, nil
+	return rebuilt, stripped, injected, nil
 }
 
 // markOpenAIWSInvalidEncryptedContentLineage 把本次被上游拒绝的密文摘要写入
@@ -576,40 +663,72 @@ func (s *OpenAIGatewayService) stripForeignOpenAIEncryptedContentRaw(
 	return s.stripForeignOpenAIEncryptedContentRawWithMetrics(ctx, account, payload, true)
 }
 
+func (s *OpenAIGatewayService) openAIHandoffCheckpointLookup(ctx context.Context, stateStore OpenAIWSStateStore) openAIHandoffCheckpointLookup {
+	if s == nil || stateStore == nil {
+		return nil
+	}
+	cfg := s.openAISessionContinuityConfig()
+	if !cfg.Enabled || !cfg.HandoffCheckpointEnabled {
+		return nil
+	}
+	return func(digest string) string {
+		return stateStore.GetHandoffCheckpoint(ctx, digest)
+	}
+}
+
 func (s *OpenAIGatewayService) stripForeignOpenAIEncryptedContentRawWithMetrics(
 	ctx context.Context,
 	account *Account,
 	payload []byte,
 	recordMetric bool,
 ) ([]byte, int, error) {
+	strippedPayload, strippedCount, _, err := s.stripForeignOpenAIEncryptedContentRawDetailed(ctx, account, payload, recordMetric)
+	return strippedPayload, strippedCount, err
+}
+
+func (s *OpenAIGatewayService) stripForeignOpenAIEncryptedContentRawDetailed(
+	ctx context.Context,
+	account *Account,
+	payload []byte,
+	recordMetric bool,
+) ([]byte, int, int, error) {
 	if s == nil || len(payload) == 0 || !bytes.Contains(payload, openAIEncryptedContentKeyBytes) {
-		return payload, 0, nil
+		return payload, 0, 0, nil
 	}
 	targetOwnerID := openAIEncryptedContentOwnerID(account)
 	if targetOwnerID <= 0 {
-		return payload, 0, nil
+		return payload, 0, 0, nil
 	}
 	digests := collectOpenAIEncryptedContentDigestsRaw(payload)
 	if len(digests) == 0 {
-		return payload, 0, nil
+		return payload, 0, 0, nil
 	}
 	stateStore := s.getOpenAIWSStateStore()
 	if stateStore == nil {
-		return payload, 0, nil
+		return payload, 0, 0, nil
 	}
 	owners := stateStore.GetEncryptedContentOwners(ctx, digests)
 	foreign := openAIForeignEncryptedContentDigests(digests, owners, targetOwnerID)
 	if len(foreign) == 0 {
-		return payload, 0, nil
+		return payload, 0, 0, nil
 	}
-	strippedPayload, strippedCount, err := stripOpenAIInvalidEncryptedContentRaw(payload, foreign)
+	strippedPayload, strippedCount, injectedCount, err := stripOpenAIInvalidEncryptedContentRawWithHandoff(
+		payload,
+		foreign,
+		s.openAIHandoffCheckpointLookup(ctx, stateStore),
+	)
 	if err != nil {
-		return payload, 0, err
+		return payload, 0, 0, err
 	}
-	if strippedCount > 0 && recordMetric {
-		s.RecordOpenAIProactiveEncryptedContentStrip(strippedCount)
+	if recordMetric {
+		if strippedCount > 0 {
+			s.RecordOpenAIProactiveEncryptedContentStrip(strippedCount)
+		}
+		if injectedCount > 0 {
+			s.RecordOpenAIHandoffCheckpointInjected()
+		}
 	}
-	return strippedPayload, strippedCount, nil
+	return strippedPayload, strippedCount, injectedCount, nil
 }
 
 // stripForeignOpenAIEncryptedContentLogged 对 payload 执行跨账号密文主动预剥离并记观测日志；
@@ -632,7 +751,19 @@ func (s *OpenAIGatewayService) stripForeignOpenAIEncryptedContentLoggedWithMetri
 	turn int,
 	recordMetric bool,
 ) ([]byte, int) {
-	strippedPayload, strippedCount, stripErr := s.stripForeignOpenAIEncryptedContentRawWithMetrics(ctx, account, payload, recordMetric)
+	strippedPayload, strippedCount, _ := s.stripForeignOpenAIEncryptedContentLoggedDetailed(ctx, account, payload, logKey, turn, recordMetric)
+	return strippedPayload, strippedCount
+}
+
+func (s *OpenAIGatewayService) stripForeignOpenAIEncryptedContentLoggedDetailed(
+	ctx context.Context,
+	account *Account,
+	payload []byte,
+	logKey string,
+	turn int,
+	recordMetric bool,
+) ([]byte, int, int) {
+	strippedPayload, strippedCount, injectedCount, stripErr := s.stripForeignOpenAIEncryptedContentRawDetailed(ctx, account, payload, recordMetric)
 	if stripErr != nil {
 		accountID := int64(0)
 		if account != nil {
@@ -645,7 +776,7 @@ func (s *OpenAIGatewayService) stripForeignOpenAIEncryptedContentLoggedWithMetri
 			turn,
 			truncateOpenAIWSLogValue(stripErr.Error(), openAIWSLogValueMaxLen),
 		)
-		return payload, 0
+		return payload, 0, 0
 	}
 	if strippedCount > 0 {
 		accountID := int64(0)
@@ -653,15 +784,16 @@ func (s *OpenAIGatewayService) stripForeignOpenAIEncryptedContentLoggedWithMetri
 			accountID = account.ID
 		}
 		logOpenAIWSModeInfo(
-			"%s account_id=%d owner_id=%d turn=%d stripped_items=%d",
+			"%s account_id=%d owner_id=%d turn=%d stripped_items=%d handoff_injected=%d",
 			logKey,
 			accountID,
 			openAIEncryptedContentOwnerID(account),
 			turn,
 			strippedCount,
+			injectedCount,
 		)
 	}
-	return strippedPayload, strippedCount
+	return strippedPayload, strippedCount, injectedCount
 }
 
 // stripForeignOpenAIEncryptedContentFromReplayItems 对 WS replay 历史序列执行同款
@@ -680,12 +812,22 @@ func (s *OpenAIGatewayService) stripForeignOpenAIEncryptedContentFromReplayItems
 	items []json.RawMessage,
 	recordMetric bool,
 ) ([]json.RawMessage, int) {
+	next, strippedCount, _ := s.stripForeignOpenAIEncryptedContentFromReplayItemsDetailed(ctx, account, items, recordMetric)
+	return next, strippedCount
+}
+
+func (s *OpenAIGatewayService) stripForeignOpenAIEncryptedContentFromReplayItemsDetailed(
+	ctx context.Context,
+	account *Account,
+	items []json.RawMessage,
+	recordMetric bool,
+) ([]json.RawMessage, int, int) {
 	if s == nil || len(items) == 0 {
-		return items, 0
+		return items, 0, 0
 	}
 	targetOwnerID := openAIEncryptedContentOwnerID(account)
 	if targetOwnerID <= 0 {
-		return items, 0
+		return items, 0, 0
 	}
 	var digests []string
 	var seen map[string]struct{}
@@ -712,22 +854,31 @@ func (s *OpenAIGatewayService) stripForeignOpenAIEncryptedContentFromReplayItems
 		digests = append(digests, digest)
 	}
 	if len(digests) == 0 {
-		return items, 0
+		return items, 0, 0
 	}
 	stateStore := s.getOpenAIWSStateStore()
 	if stateStore == nil {
-		return items, 0
+		return items, 0, 0
 	}
 	owners := stateStore.GetEncryptedContentOwners(ctx, digests)
 	foreign := openAIForeignEncryptedContentDigests(digests, owners, targetOwnerID)
 	if len(foreign) == 0 {
-		return items, 0
+		return items, 0, 0
 	}
-	next, strippedCount := stripOpenAIInvalidEncryptedContentFromReplayItems(items, foreign)
-	if strippedCount > 0 && recordMetric {
-		s.RecordOpenAIProactiveEncryptedContentStrip(strippedCount)
+	next, strippedCount, injectedCount := stripOpenAIInvalidEncryptedContentFromReplayItemsWithHandoff(
+		items,
+		foreign,
+		s.openAIHandoffCheckpointLookup(ctx, stateStore),
+	)
+	if recordMetric {
+		if strippedCount > 0 {
+			s.RecordOpenAIProactiveEncryptedContentStrip(strippedCount)
+		}
+		if injectedCount > 0 {
+			s.RecordOpenAIHandoffCheckpointInjected()
+		}
 	}
-	return next, strippedCount
+	return next, strippedCount, injectedCount
 }
 
 // stripForeignOpenAIEncryptedContentForWSTurn 在 WS 单回合内同时对当前帧 payload 与主 replay
@@ -749,26 +900,30 @@ func (s *OpenAIGatewayService) stripForeignOpenAIEncryptedContentForWSTurn(
 	nextReplay := replayItems
 	nextFailoverMirror := failoverMirrorItems
 
-	strippedPayload, strippedCurrent := s.stripForeignOpenAIEncryptedContentLoggedWithMetrics(
+	strippedPayload, strippedCurrent, injectedCurrent := s.stripForeignOpenAIEncryptedContentLoggedDetailed(
 		ctx, account, payload, logKey, turn, false,
 	)
 	if strippedCurrent > 0 {
 		nextPayload = strippedPayload
 	}
 	strippedReplay := 0
+	injectedReplay := 0
 	if replayExists {
-		nextReplay, strippedReplay = s.stripForeignOpenAIEncryptedContentFromReplayItemsWithMetrics(
+		nextReplay, strippedReplay, injectedReplay = s.stripForeignOpenAIEncryptedContentFromReplayItemsDetailed(
 			ctx, account, replayItems, false,
 		)
 	}
 	if failoverMirrorExists {
-		nextFailoverMirror, _ = s.stripForeignOpenAIEncryptedContentFromReplayItemsWithMetrics(
+		nextFailoverMirror, _, _ = s.stripForeignOpenAIEncryptedContentFromReplayItemsDetailed(
 			ctx, account, failoverMirrorItems, false,
 		)
 	}
 	totalStripped := strippedCurrent + strippedReplay
 	if totalStripped > 0 {
 		s.RecordOpenAIProactiveEncryptedContentStrip(totalStripped)
+	}
+	if injectedCurrent+injectedReplay > 0 {
+		s.RecordOpenAIHandoffCheckpointInjected()
 	}
 	return nextPayload, nextReplay, nextFailoverMirror, totalStripped
 }

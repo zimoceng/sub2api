@@ -658,3 +658,132 @@ func TestOpenAIWSStateStore_EncryptedContentOwners_DefaultTTL24hAndL1Backfill2h(
 	require.Greater(t, backfillRemaining, 115*time.Minute)
 	require.LessOrEqual(t, backfillRemaining, 2*time.Hour+5*time.Second)
 }
+
+type stubHandoffCheckpointGatewayCache struct {
+	stubGatewayCache
+	mu             sync.Mutex
+	checkpoints    map[string]string
+	bindDelay      time.Duration
+	bindCalls      int
+	getCalls       int
+	lastBindTTL    time.Duration
+	lastBindCtxErr error
+	getErr         error
+}
+
+func newStubHandoffCheckpointGatewayCache() *stubHandoffCheckpointGatewayCache {
+	return &stubHandoffCheckpointGatewayCache{
+		checkpoints: make(map[string]string),
+	}
+}
+
+func (c *stubHandoffCheckpointGatewayCache) BindHandoffCheckpoint(ctx context.Context, compactionDigest, summary string, ttl time.Duration) error {
+	if c.bindDelay > 0 {
+		time.Sleep(c.bindDelay)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.bindCalls++
+	c.lastBindTTL = ttl
+	c.lastBindCtxErr = ctx.Err()
+	c.checkpoints[compactionDigest] = summary
+	return nil
+}
+
+func (c *stubHandoffCheckpointGatewayCache) GetHandoffCheckpoint(_ context.Context, compactionDigest string) (string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.getCalls++
+	if c.getErr != nil {
+		return "", c.getErr
+	}
+	return c.checkpoints[compactionDigest], nil
+}
+
+func TestOpenAIWSStateStore_HandoffCheckpoint_AsyncPersistBackfillAndFailOpen(t *testing.T) {
+	sharedCache := newStubHandoffCheckpointGatewayCache()
+	sharedCache.bindDelay = 120 * time.Millisecond
+
+	writerRaw := NewOpenAIWSStateStore(sharedCache)
+	writer, ok := writerRaw.(*defaultOpenAIWSStateStore)
+	require.True(t, ok)
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	start := time.Now()
+	writer.BindHandoffCheckpoint(canceledCtx, "comp_digest_1", "checkpoint summary v1", 0)
+	elapsed := time.Since(start)
+	require.Less(t, elapsed, 40*time.Millisecond, "BindHandoffCheckpoint must write L1 synchronously without blocking on slow Redis")
+	require.Equal(t, "checkpoint summary v1", writer.GetHandoffCheckpoint(context.Background(), "comp_digest_1"))
+
+	waitOpenAIWSStateStoreHandoffCheckpointPersistForTest(writerRaw)
+	sharedCache.mu.Lock()
+	require.Equal(t, 1, sharedCache.bindCalls)
+	require.NoError(t, sharedCache.lastBindCtxErr)
+	require.Equal(t, 24*time.Hour, sharedCache.lastBindTTL)
+	require.Equal(t, "checkpoint summary v1", sharedCache.checkpoints["comp_digest_1"])
+	sharedCache.mu.Unlock()
+
+	// Cold replica misses L1, hits Redis, and backfills L1 with 2h TTL.
+	readerRaw := NewOpenAIWSStateStore(sharedCache)
+	reader, ok := readerRaw.(*defaultOpenAIWSStateStore)
+	require.True(t, ok)
+
+	beforeRead := time.Now()
+	got := reader.GetHandoffCheckpoint(context.Background(), "comp_digest_1")
+	require.Equal(t, "checkpoint summary v1", got)
+	require.Equal(t, "checkpoint summary v1", reader.GetHandoffCheckpoint(context.Background(), "comp_digest_1"))
+
+	sharedCache.mu.Lock()
+	require.Equal(t, 1, sharedCache.getCalls, "second read must hit backfilled L1 without touching Redis")
+	sharedCache.mu.Unlock()
+
+	reader.handoffCheckpointsMu.RLock()
+	bf, exists := reader.handoffCheckpoints["comp_digest_1"]
+	reader.handoffCheckpointsMu.RUnlock()
+	require.True(t, exists)
+	bfRem := bf.expiresAt.Sub(beforeRead)
+	require.Greater(t, bfRem, 115*time.Minute)
+	require.LessOrEqual(t, bfRem, 2*time.Hour+5*time.Second)
+
+	// Redis read error fails open cleanly to "".
+	sharedCache.mu.Lock()
+	sharedCache.getErr = errors.New("redis unavailable")
+	sharedCache.mu.Unlock()
+	require.Empty(t, reader.GetHandoffCheckpoint(context.Background(), "comp_digest_missing"))
+}
+
+func TestOpenAIWSStateStore_HandoffCheckpoint_BoundedCapacityAndIncrementalCleanup(t *testing.T) {
+	raw := NewOpenAIWSStateStore(nil)
+	store, ok := raw.(*defaultOpenAIWSStateStore)
+	require.True(t, ok)
+
+	expiredAt := time.Now().Add(-time.Minute)
+	store.handoffCheckpointsMu.Lock()
+	for i := 0; i < openAIHandoffCheckpointMaxEntries; i++ {
+		store.handoffCheckpoints[fmt.Sprintf("ckpt_%04d", i)] = openAIHandoffCheckpointBinding{
+			summary:   "old",
+			expiresAt: expiredAt,
+		}
+	}
+	store.handoffCheckpointsMu.Unlock()
+
+	// Adding beyond 4096 must keep map strictly bounded at 4096.
+	store.BindHandoffCheckpoint(context.Background(), "ckpt_new", "fresh", time.Hour)
+	store.handoffCheckpointsMu.RLock()
+	require.Equal(t, openAIHandoffCheckpointMaxEntries, len(store.handoffCheckpoints))
+	store.handoffCheckpointsMu.RUnlock()
+
+	// Incremental maybeCleanup must sweep expired handoff checkpoints.
+	for i := 0; i < 16; i++ {
+		store.lastCleanupUnixNano.Store(time.Now().Add(-2 * openAIWSStateStoreCleanupInterval).UnixNano())
+		store.maybeCleanup()
+	}
+	store.handoffCheckpointsMu.RLock()
+	remaining := len(store.handoffCheckpoints)
+	_, hasFresh := store.handoffCheckpoints["ckpt_new"]
+	store.handoffCheckpointsMu.RUnlock()
+	require.Equal(t, 1, remaining)
+	require.True(t, hasFresh)
+}

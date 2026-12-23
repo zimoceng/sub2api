@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/redis/go-redis/v9"
@@ -209,6 +210,7 @@ func (c *gatewayCache) CompareAndDeleteOpenAIResponsesSessionWindow(ctx context.
 var _ service.OpenAIWSSessionPreemptionCache = (*gatewayCache)(nil)
 var _ service.GatewayStickySessionCompareCache = (*gatewayCache)(nil)
 var _ service.OpenAIEncryptedContentOwnerCache = (*gatewayCache)(nil)
+var _ service.OpenAIHandoffCheckpointCache = (*gatewayCache)(nil)
 var _ service.GatewayActiveHeavySessionStore = (*gatewayCache)(nil)
 
 const (
@@ -1015,4 +1017,82 @@ func (c *gatewayCache) BatchCountActiveHeavySessionsExcluding(
 		}
 	}
 	return result, nil
+}
+
+const (
+	openAIHandoffCheckpointPrefix       = "openai:handoff_ckpt:"
+	openAIHandoffCheckpointMaxBytes     = 8192
+	openAIHandoffCheckpointDefaultTTL   = 24 * time.Hour
+	openAIHandoffCheckpointWriteTimeout = 2 * time.Second
+	openAIHandoffCheckpointReadTimeout  = 500 * time.Millisecond
+)
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := 0
+	for i := range s {
+		if i > maxBytes {
+			break
+		}
+		cut = i
+	}
+	if cut < len(s) {
+		_, size := utf8.DecodeRuneInString(s[cut:])
+		if cut+size <= maxBytes {
+			cut += size
+		}
+	}
+	return s[:cut]
+}
+
+func (c *gatewayCache) BindHandoffCheckpoint(ctx context.Context, compactionDigest, summary string, ttl time.Duration) error {
+	if c == nil || c.rdb == nil {
+		return errors.New("gateway cache unavailable")
+	}
+	digest := strings.TrimSpace(compactionDigest)
+	trimmedSummary := strings.TrimSpace(truncateUTF8Bytes(strings.TrimSpace(summary), openAIHandoffCheckpointMaxBytes))
+	if digest == "" || trimmedSummary == "" {
+		return nil
+	}
+	if ttl <= 0 {
+		ttl = openAIHandoffCheckpointDefaultTTL
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	// 无条件封顶写超时（2s），防止调用方携带长请求 deadline 绕过保护。
+	ctx, cancel := context.WithTimeout(ctx, openAIHandoffCheckpointWriteTimeout)
+	defer cancel()
+
+	return c.rdb.Set(ctx, openAIHandoffCheckpointPrefix+digest, trimmedSummary, ttl).Err()
+}
+
+func (c *gatewayCache) GetHandoffCheckpoint(ctx context.Context, compactionDigest string) (string, error) {
+	if c == nil || c.rdb == nil {
+		return "", errors.New("gateway cache unavailable")
+	}
+	digest := strings.TrimSpace(compactionDigest)
+	if digest == "" {
+		return "", nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	// 无条件封顶读超时（500ms），防止调用方携带长请求 deadline 绕过读保护。
+	ctx, cancel := context.WithTimeout(ctx, openAIHandoffCheckpointReadTimeout)
+	defer cancel()
+
+	val, err := c.rdb.Get(ctx, openAIHandoffCheckpointPrefix+digest).Result()
+	if err != nil {
+		if errors.Is(err, redis.Nil) {
+			return "", nil
+		}
+		return "", err
+	}
+	return strings.TrimSpace(truncateUTF8Bytes(strings.TrimSpace(val), openAIHandoffCheckpointMaxBytes)), nil
 }

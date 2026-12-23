@@ -383,6 +383,8 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 	responseID := ""
 	imageCount := 0
 	var imageOutputSizes []string
+	var handoffCompactionRaw []byte
+	handoffModel := reqModel
 	for {
 		actualModel := strings.TrimSpace(gjson.GetBytes(body, "model").String())
 		if actualModel == "" {
@@ -495,6 +497,8 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			responseID = strings.TrimSpace(result.responseID)
 			imageCount = result.imageCount
 			imageOutputSizes = result.imageOutputSizes
+			handoffCompactionRaw = result.handoffCompactionRaw
+			handoffModel = actualModel
 		} else {
 			result, handleErr := s.handleNonStreamingResponsePassthrough(ctx, resp, c, account, reqModel, actualModel)
 			if handleErr != nil {
@@ -521,6 +525,8 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			responseID = strings.TrimSpace(result.responseID)
 			imageCount = result.imageCount
 			imageOutputSizes = result.imageOutputSizes
+			handoffCompactionRaw = result.handoffCompactionRaw
+			handoffModel = actualModel
 		}
 		break
 	}
@@ -536,6 +542,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 	} else if account.ParentAccountID != nil {
 		notifyOpenAIAutoReset(*account.ParentAccountID)
 	}
+	s.maybeTriggerOpenAIHandoffCheckpointWithHeaders(ctx, account, resp.Header, body, handoffCompactionRaw, handoffModel, token)
 
 	if usage == nil {
 		usage = &OpenAIUsage{}
@@ -1272,19 +1279,21 @@ func collectOpenAIPassthroughTimeoutHeaders(h http.Header) []string {
 }
 
 type openaiStreamingResultPassthrough struct {
-	usage            *OpenAIUsage
-	firstTokenMs     *int
-	responseID       string
-	imageCount       int
-	imageOutputSizes []string
+	usage                *OpenAIUsage
+	firstTokenMs         *int
+	responseID           string
+	imageCount           int
+	imageOutputSizes     []string
+	handoffCompactionRaw []byte
 }
 
 type openaiNonStreamingResultPassthrough struct {
 	*OpenAIUsage
-	usage            *OpenAIUsage
-	responseID       string
-	imageCount       int
-	imageOutputSizes []string
+	usage                *OpenAIUsage
+	responseID           string
+	imageCount           int
+	imageOutputSizes     []string
+	handoffCompactionRaw []byte
 }
 
 const openAIStreamKeepaliveBytesKey = "openai_stream_keepalive_bytes"
@@ -2307,6 +2316,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 	usage := &OpenAIUsage{}
 	imageCounter := newOpenAIImageOutputCounter()
 	encOwnerRecorder := openAIEncryptedContentOwnerRecorder{svc: s, account: account}
+	var handoffCompactionObserver openAIHandoffCompactionObserver
 	var firstTokenMs *int
 	responseID := ""
 	ttftMode := s.openAITTFTMode(ctx)
@@ -2436,11 +2446,12 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 	needModelReplace := strings.TrimSpace(originalModel) != "" && strings.TrimSpace(mappedModel) != "" && strings.TrimSpace(originalModel) != strings.TrimSpace(mappedModel)
 	resultWithUsage := func() *openaiStreamingResultPassthrough {
 		return &openaiStreamingResultPassthrough{
-			usage:            usage,
-			firstTokenMs:     firstTokenMs,
-			responseID:       responseID,
-			imageCount:       imageCounter.Count(),
-			imageOutputSizes: imageCounter.Sizes(),
+			usage:                usage,
+			firstTokenMs:         firstTokenMs,
+			responseID:           responseID,
+			imageCount:           imageCounter.Count(),
+			imageOutputSizes:     imageCounter.Sizes(),
+			handoffCompactionRaw: handoffCompactionObserver.rawItem,
 		}
 	}
 
@@ -2626,6 +2637,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 			}
 			if !sawFailedEvent {
 				encOwnerRecorder.ObserveEvent(ctx, eventType, dataBytes)
+				handoffCompactionObserver.ObserveEvent(eventType, dataBytes)
 			}
 			s.parseSSEUsageBytesWithType(dataBytes, eventType, usage)
 		}
@@ -2826,12 +2838,17 @@ func (s *OpenAIGatewayService) handleNonStreamingResponsePassthrough(
 		c.Data(resp.StatusCode, contentType, body)
 	}
 	s.recordOpenAIResponseEncryptedContentOwners(ctx, account, body)
+	var handoffCompactionRaw []byte
+	if payloadMayContainOpenAICompaction(body) {
+		_, handoffCompactionRaw, _ = extractLatestOpenAICompactionItemRawFromResponse(body)
+	}
 	return &openaiNonStreamingResultPassthrough{
-		OpenAIUsage:      usage,
-		usage:            usage,
-		responseID:       extractOpenAIResponseIDFromJSONBytes(body),
-		imageCount:       countOpenAIResponseImageOutputsFromJSONBytes(body),
-		imageOutputSizes: collectOpenAIResponseImageOutputSizesFromJSONBytes(body),
+		OpenAIUsage:          usage,
+		usage:                usage,
+		responseID:           extractOpenAIResponseIDFromJSONBytes(body),
+		imageCount:           countOpenAIResponseImageOutputsFromJSONBytes(body),
+		imageOutputSizes:     collectOpenAIResponseImageOutputSizesFromJSONBytes(body),
+		handoffCompactionRaw: handoffCompactionRaw,
 	}, nil
 }
 
@@ -2915,21 +2932,29 @@ func (s *OpenAIGatewayService) handlePassthroughSSEToJSON(resp *http.Response, c
 	if c != nil && c.Request != nil {
 		reqCtx = c.Request.Context()
 	}
+	var handoffCompactionRaw []byte
 	if ok {
 		s.recordOpenAIResponseEncryptedContentOwners(reqCtx, account, body)
+		if payloadMayContainOpenAICompaction(body) {
+			_, handoffCompactionRaw, _ = extractLatestOpenAICompactionItemRawFromResponse(body)
+		}
 	} else if bytes.Contains(body, openAIEncryptedContentKeyBytes) {
 		encOwnerRecorder := openAIEncryptedContentOwnerRecorder{svc: s, account: account}
+		var handoffCompactionObserver openAIHandoffCompactionObserver
 		forEachOpenAISSEFrame(bodyText, func(eventType string, data []byte) {
 			encOwnerRecorder.ObserveEvent(reqCtx, eventType, data)
+			handoffCompactionObserver.ObserveEvent(eventType, data)
 		})
+		handoffCompactionRaw = handoffCompactionObserver.rawItem
 	}
 
 	return &openaiNonStreamingResultPassthrough{
-		OpenAIUsage:      usage,
-		usage:            usage,
-		responseID:       extractOpenAIResponseIDFromJSONBytes(body),
-		imageCount:       countOpenAIImageOutputsFromSSEBody(bodyText),
-		imageOutputSizes: collectOpenAIImageOutputSizesFromSSEBody(bodyText),
+		OpenAIUsage:          usage,
+		usage:                usage,
+		responseID:           extractOpenAIResponseIDFromJSONBytes(body),
+		imageCount:           countOpenAIImageOutputsFromSSEBody(bodyText),
+		imageOutputSizes:     collectOpenAIImageOutputSizesFromSSEBody(bodyText),
+		handoffCompactionRaw: handoffCompactionRaw,
 	}, nil
 }
 

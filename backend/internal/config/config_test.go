@@ -2636,6 +2636,51 @@ func TestValidateConfig_OpenAIWSRules(t *testing.T) {
 			mutate:  func(c *Config) { c.Gateway.OpenAISessionContinuity.HeavyToolsThreshold = -1 },
 			wantErr: "gateway.openai_session_continuity.heavy_tools_threshold",
 		},
+		{
+			name:    "openai_session_continuity handoff_warn_5h_threshold 不能为 0",
+			mutate:  func(c *Config) { c.Gateway.OpenAISessionContinuity.HandoffWarn5hThreshold = 0 },
+			wantErr: "gateway.openai_session_continuity.handoff_warn_5h_threshold",
+		},
+		{
+			name:    "openai_session_continuity handoff_warn_5h_threshold 不能为负数",
+			mutate:  func(c *Config) { c.Gateway.OpenAISessionContinuity.HandoffWarn5hThreshold = -0.1 },
+			wantErr: "gateway.openai_session_continuity.handoff_warn_5h_threshold",
+		},
+		{
+			name:    "openai_session_continuity handoff_warn_5h_threshold 不能大于等于 1",
+			mutate:  func(c *Config) { c.Gateway.OpenAISessionContinuity.HandoffWarn5hThreshold = 1.0 },
+			wantErr: "gateway.openai_session_continuity.handoff_warn_5h_threshold",
+		},
+		{
+			name:    "openai_session_continuity handoff_warn_5h_threshold 不能为 NaN",
+			mutate:  func(c *Config) { c.Gateway.OpenAISessionContinuity.HandoffWarn5hThreshold = math.NaN() },
+			wantErr: "gateway.openai_session_continuity.handoff_warn_5h_threshold",
+		},
+		{
+			name:    "openai_session_continuity handoff_warn_5h_threshold 不能为 Inf",
+			mutate:  func(c *Config) { c.Gateway.OpenAISessionContinuity.HandoffWarn5hThreshold = math.Inf(1) },
+			wantErr: "gateway.openai_session_continuity.handoff_warn_5h_threshold",
+		},
+		{
+			name:    "openai_session_continuity handoff_summary_max_tokens 不能小于 128",
+			mutate:  func(c *Config) { c.Gateway.OpenAISessionContinuity.HandoffSummaryMaxTokens = 127 },
+			wantErr: "gateway.openai_session_continuity.handoff_summary_max_tokens",
+		},
+		{
+			name:    "openai_session_continuity handoff_summary_max_tokens 不能大于 4096",
+			mutate:  func(c *Config) { c.Gateway.OpenAISessionContinuity.HandoffSummaryMaxTokens = 4097 },
+			wantErr: "gateway.openai_session_continuity.handoff_summary_max_tokens",
+		},
+		{
+			name:    "openai_session_continuity handoff_cache_ttl_seconds 不能小于 60",
+			mutate:  func(c *Config) { c.Gateway.OpenAISessionContinuity.HandoffCacheTTLSeconds = 59 },
+			wantErr: "gateway.openai_session_continuity.handoff_cache_ttl_seconds",
+		},
+		{
+			name:    "openai_session_continuity handoff_cache_ttl_seconds 不能大于 604800",
+			mutate:  func(c *Config) { c.Gateway.OpenAISessionContinuity.HandoffCacheTTLSeconds = 604801 },
+			wantErr: "gateway.openai_session_continuity.handoff_cache_ttl_seconds",
+		},
 	}
 
 	for _, tc := range cases {
@@ -2923,9 +2968,13 @@ func TestGatewayOpenAISessionContinuityConfigDefaultsAndEnv(t *testing.T) {
 		require.Equal(t, 900, got.HeavySessionTTLSeconds)
 		require.Equal(t, 24576, got.HeavyInputBytesThreshold)
 		require.Equal(t, 4, got.HeavyToolsThreshold)
+		require.False(t, got.HandoffCheckpointEnabled)
+		require.InDelta(t, 0.55, got.HandoffWarn5hThreshold, 1e-9)
+		require.Equal(t, 800, got.HandoffSummaryMaxTokens)
+		require.Equal(t, 86400, got.HandoffCacheTTLSeconds)
 	})
 
-	t.Run("env vars override all six keys", func(t *testing.T) {
+	t.Run("env vars override all ten keys including handoff boundaries", func(t *testing.T) {
 		resetViperWithJWTSecret(t)
 		t.Setenv("GATEWAY_OPENAI_SESSION_CONTINUITY_ENABLED", "true")
 		t.Setenv("GATEWAY_OPENAI_SESSION_CONTINUITY_SOFT_DRAIN_5H_THRESHOLD", "0.35")
@@ -2933,6 +2982,10 @@ func TestGatewayOpenAISessionContinuityConfigDefaultsAndEnv(t *testing.T) {
 		t.Setenv("GATEWAY_OPENAI_SESSION_CONTINUITY_HEAVY_SESSION_TTL_SECONDS", "1200")
 		t.Setenv("GATEWAY_OPENAI_SESSION_CONTINUITY_HEAVY_INPUT_BYTES_THRESHOLD", "32768")
 		t.Setenv("GATEWAY_OPENAI_SESSION_CONTINUITY_HEAVY_TOOLS_THRESHOLD", "6")
+		t.Setenv("GATEWAY_OPENAI_SESSION_CONTINUITY_HANDOFF_CHECKPOINT_ENABLED", "true")
+		t.Setenv("GATEWAY_OPENAI_SESSION_CONTINUITY_HANDOFF_WARN_5H_THRESHOLD", "0.60")
+		t.Setenv("GATEWAY_OPENAI_SESSION_CONTINUITY_HANDOFF_SUMMARY_MAX_TOKENS", "1024")
+		t.Setenv("GATEWAY_OPENAI_SESSION_CONTINUITY_HANDOFF_CACHE_TTL_SECONDS", "43200")
 
 		cfg, err := Load()
 		require.NoError(t, err)
@@ -2944,5 +2997,25 @@ func TestGatewayOpenAISessionContinuityConfigDefaultsAndEnv(t *testing.T) {
 		require.Equal(t, 1200, got.HeavySessionTTLSeconds)
 		require.Equal(t, 32768, got.HeavyInputBytesThreshold)
 		require.Equal(t, 6, got.HeavyToolsThreshold)
+		require.True(t, got.HandoffCheckpointEnabled)
+		require.InDelta(t, 0.60, got.HandoffWarn5hThreshold, 1e-9)
+		require.Equal(t, 1024, got.HandoffSummaryMaxTokens)
+		require.Equal(t, 43200, got.HandoffCacheTTLSeconds)
+	})
+
+	t.Run("handoff boundary values pass validation", func(t *testing.T) {
+		resetViperWithJWTSecret(t)
+		cfg, err := Load()
+		require.NoError(t, err)
+
+		cfg.Gateway.OpenAISessionContinuity.HandoffWarn5hThreshold = 0.01
+		cfg.Gateway.OpenAISessionContinuity.HandoffSummaryMaxTokens = 128
+		cfg.Gateway.OpenAISessionContinuity.HandoffCacheTTLSeconds = 60
+		require.NoError(t, cfg.Validate())
+
+		cfg.Gateway.OpenAISessionContinuity.HandoffWarn5hThreshold = 0.99
+		cfg.Gateway.OpenAISessionContinuity.HandoffSummaryMaxTokens = 4096
+		cfg.Gateway.OpenAISessionContinuity.HandoffCacheTTLSeconds = 604800
+		require.NoError(t, cfg.Validate())
 	})
 }

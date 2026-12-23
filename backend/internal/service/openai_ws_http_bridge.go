@@ -769,6 +769,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurnWithTurnState(
 	usage := OpenAIUsage{}
 	imageCounter := newOpenAIImageOutputCounter()
 	encOwnerRecorder := openAIEncryptedContentOwnerRecorder{svc: s, account: account}
+	var handoffCompactionObserver openAIHandoffCompactionObserver
 	var firstTokenMs *int
 	reqStream := openAIWSPayloadBoolFromRaw(body, "stream", true)
 	eventCount := 0
@@ -948,6 +949,9 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurnWithTurnState(
 		}
 		replayCollector.AddEvent(eventType, upstreamMessage)
 		encOwnerRecorder.ObserveEvent(ctx, eventType, upstreamMessage)
+		if eventType != "error" && eventType != "response.failed" {
+			handoffCompactionObserver.ObserveEvent(eventType, upstreamMessage)
+		}
 
 		var upstreamEventErr error
 		if officialOpenAIResponses && bareErrorPending && (eventType == "response.completed" || eventType == "response.done") {
@@ -1122,6 +1126,9 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurnWithTurnState(
 				firstTokenMsValue,
 				clientDisconnected,
 			)
+			if eventType != "response.failed" && upstreamTerminalEvent != "response.failed" {
+				s.maybeTriggerOpenAIHandoffCheckpointWithHeaders(ctx, account, resp.Header, body, handoffCompactionObserver.rawItem, mappedModel, token)
+			}
 			return resultWithUsage(), nil
 		}
 	}

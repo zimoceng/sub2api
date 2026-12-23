@@ -38,6 +38,10 @@ func TestOpsHandler_GetOpenAISessionContinuityMetrics_JSONAndPrometheus(t *testi
 	openAISvc.RecordOpenAIEncryptedContentStrip(3)
 	openAISvc.RecordOpenAIDrainTokens(999)
 	openAISvc.RecordOpenAIAccountSwitch()
+	openAISvc.RecordOpenAIHandoffCheckpointGenerated()
+	openAISvc.RecordOpenAIHandoffCheckpointGenerated()
+	openAISvc.RecordOpenAIHandoffCheckpointInjected()
+	openAISvc.RecordOpenAIHandoffCheckpointFailed()
 
 	opsSvc := service.NewOpsService(nil, nil, nil, nil, nil, nil, nil, openAISvc, nil, nil, nil)
 	h := NewOpsHandler(opsSvc)
@@ -69,6 +73,11 @@ func TestOpsHandler_GetOpenAISessionContinuityMetrics_JSONAndPrometheus(t *testi
 		require.Equal(t, int64(999), envelope.Data.DrainCompletedTokens)
 		require.Equal(t, int64(1), envelope.Data.FailoverSwitchTotal)
 		require.Equal(t, "memory", envelope.Data.HeavySessionStoreBackend)
+		require.False(t, envelope.Data.HandoffCheckpointEnabled)
+		require.InDelta(t, 0.55, envelope.Data.HandoffWarn5hThreshold, 1e-9)
+		require.Equal(t, int64(2), envelope.Data.HandoffCheckpointGeneratedTotal)
+		require.Equal(t, int64(1), envelope.Data.HandoffCheckpointInjectedTotal)
+		require.Equal(t, int64(1), envelope.Data.HandoffCheckpointFailedTotal)
 	})
 
 	t.Run("prometheus exposition format", func(t *testing.T) {
@@ -92,6 +101,11 @@ func TestOpsHandler_GetOpenAISessionContinuityMetrics_JSONAndPrometheus(t *testi
 		require.Contains(t, body, "sub2api_openai_session_continuity_drain_completed_tokens_total 999")
 		require.Contains(t, body, "sub2api_openai_session_continuity_failover_switch_total 1")
 		require.Contains(t, body, "sub2api_openai_session_continuity_heavy_session_store_redis 0")
+		require.Contains(t, body, "sub2api_openai_session_continuity_handoff_checkpoint_enabled 0")
+		require.Contains(t, body, "sub2api_openai_session_continuity_handoff_warn_5h_threshold 0.55")
+		require.Contains(t, body, "sub2api_openai_session_continuity_handoff_checkpoint_generated_total 2")
+		require.Contains(t, body, "sub2api_openai_session_continuity_handoff_checkpoint_injected_total 1")
+		require.Contains(t, body, "sub2api_openai_session_continuity_handoff_checkpoint_failed_total 1")
 	})
 
 	t.Run("distributed redis heavy session store reports redis backend and gauge 1", func(t *testing.T) {

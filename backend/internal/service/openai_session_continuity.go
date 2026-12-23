@@ -22,6 +22,9 @@ const (
 	defaultOpenAIHeavyInputBytesThreshold = 24576
 	defaultOpenAIHeavyToolsThreshold      = 4
 	defaultOpenAIHighReasoningMinBytes    = 4096
+	defaultOpenAIHandoffWarn5hThreshold   = 0.55
+	defaultOpenAIHandoffSummaryMaxTokens  = 800
+	defaultOpenAIHandoffCacheTTLSeconds   = 86400
 
 	defaultOpenAIHeavyTrackerMaxAccounts           = 4096
 	defaultOpenAIHeavyTrackerMaxSessionsPerAccount = 64
@@ -54,7 +57,33 @@ func DefaultOpenAISessionContinuityConfig() config.GatewayOpenAISessionContinuit
 		HeavySessionTTLSeconds:   defaultOpenAIHeavySessionTTLSeconds,
 		HeavyInputBytesThreshold: defaultOpenAIHeavyInputBytesThreshold,
 		HeavyToolsThreshold:      defaultOpenAIHeavyToolsThreshold,
+		HandoffCheckpointEnabled: false,
+		HandoffWarn5hThreshold:   defaultOpenAIHandoffWarn5hThreshold,
+		HandoffSummaryMaxTokens:  defaultOpenAIHandoffSummaryMaxTokens,
+		HandoffCacheTTLSeconds:   defaultOpenAIHandoffCacheTTLSeconds,
 	}
+}
+
+func openAIHandoffWarn5hThreshold(cfg config.GatewayOpenAISessionContinuityConfig) float64 {
+	if math.IsNaN(cfg.HandoffWarn5hThreshold) || math.IsInf(cfg.HandoffWarn5hThreshold, 0) ||
+		cfg.HandoffWarn5hThreshold <= 0 || cfg.HandoffWarn5hThreshold >= 1 {
+		return defaultOpenAIHandoffWarn5hThreshold
+	}
+	return cfg.HandoffWarn5hThreshold
+}
+
+func openAIHandoffSummaryMaxTokens(cfg config.GatewayOpenAISessionContinuityConfig) int {
+	if cfg.HandoffSummaryMaxTokens < 128 || cfg.HandoffSummaryMaxTokens > 4096 {
+		return defaultOpenAIHandoffSummaryMaxTokens
+	}
+	return cfg.HandoffSummaryMaxTokens
+}
+
+func openAIHandoffCacheTTL(cfg config.GatewayOpenAISessionContinuityConfig) time.Duration {
+	if cfg.HandoffCacheTTLSeconds < 60 || cfg.HandoffCacheTTLSeconds > 604800 {
+		return time.Duration(defaultOpenAIHandoffCacheTTLSeconds) * time.Second
+	}
+	return time.Duration(cfg.HandoffCacheTTLSeconds) * time.Second
 }
 
 // OpenAIWorkloadClass classifies an incoming OpenAI request for continuity scheduling.
@@ -1527,6 +1556,12 @@ type OpenAISessionContinuityMetricsSnapshot struct {
 	TrackedHeavyAccounts     int    `json:"tracked_heavy_accounts"`
 	ActiveHeavySessions      int    `json:"active_heavy_sessions"`
 	HeavySessionStoreBackend string `json:"heavy_session_store_backend"`
+
+	HandoffCheckpointEnabled        bool    `json:"handoff_checkpoint_enabled"`
+	HandoffWarn5hThreshold          float64 `json:"handoff_warn_5h_threshold"`
+	HandoffCheckpointGeneratedTotal int64   `json:"handoff_checkpoint_generated_total"`
+	HandoffCheckpointInjectedTotal  int64   `json:"handoff_checkpoint_injected_total"`
+	HandoffCheckpointFailedTotal    int64   `json:"handoff_checkpoint_failed_total"`
 }
 
 // DefaultOpenAISessionContinuityMetricsSnapshot returns a zero-traffic snapshot
@@ -1541,6 +1576,8 @@ func DefaultOpenAISessionContinuityMetricsSnapshot() OpenAISessionContinuityMetr
 		HeavyInputBytesThreshold: cfg.HeavyInputBytesThreshold,
 		HeavyToolsThreshold:      cfg.HeavyToolsThreshold,
 		HeavySessionStoreBackend: openAIHeavySessionStoreBackendMemory,
+		HandoffCheckpointEnabled: cfg.HandoffCheckpointEnabled,
+		HandoffWarn5hThreshold:   cfg.HandoffWarn5hThreshold,
 	}
 }
 
@@ -1609,6 +1646,16 @@ func (s OpenAISessionContinuityMetricsSnapshot) RenderPrometheus() string {
 	}
 	writeGaugeInt("sub2api_openai_session_continuity_heavy_session_store_redis", "Whether active heavy session tracking uses distributed Redis ZSET backing (1=redis, 0=memory).", heavyStoreRedisVal)
 
+	handoffEnabledVal := int64(0)
+	if s.HandoffCheckpointEnabled {
+		handoffEnabledVal = 1
+	}
+	writeGaugeInt("sub2api_openai_session_continuity_handoff_checkpoint_enabled", "Whether opt-in proactive handoff checkpoint generation and injection is enabled (1=enabled, 0=disabled).", handoffEnabledVal)
+	writeGaugeFloat("sub2api_openai_session_continuity_handoff_warn_5h_threshold", "Configured 5h utilization warning ratio (0, 1) that triggers proactive handoff checkpoint generation.", s.HandoffWarn5hThreshold)
+	writeCounterInt("sub2api_openai_session_continuity_handoff_checkpoint_generated_total", "Total proactive handoff checkpoint summaries generated and cached.", s.HandoffCheckpointGeneratedTotal)
+	writeCounterInt("sub2api_openai_session_continuity_handoff_checkpoint_injected_total", "Total turns where a cached handoff checkpoint summary was injected in place of a stripped foreign compaction item.", s.HandoffCheckpointInjectedTotal)
+	writeCounterInt("sub2api_openai_session_continuity_handoff_checkpoint_failed_total", "Total proactive handoff checkpoint background generation attempts that failed or aborted fail-closed.", s.HandoffCheckpointFailedTotal)
+
 	return b.String()
 }
 
@@ -1631,6 +1678,9 @@ type openAISessionContinuityCoordinator struct {
 	drainCompletedTokens               atomic.Int64
 	heavyRequestsTotal                 atomic.Int64
 	lightRequestsTotal                 atomic.Int64
+	handoffCheckpointGeneratedTotal    atomic.Int64
+	handoffCheckpointInjectedTotal     atomic.Int64
+	handoffCheckpointFailedTotal       atomic.Int64
 }
 
 func newOpenAISessionContinuityCoordinator() *openAISessionContinuityCoordinator {
@@ -1700,6 +1750,27 @@ func (c *openAISessionContinuityCoordinator) recordDrainTokens(totalTokens int64
 		return
 	}
 	c.drainCompletedTokens.Add(totalTokens)
+}
+
+func (c *openAISessionContinuityCoordinator) recordHandoffCheckpointGenerated() {
+	if c == nil {
+		return
+	}
+	c.handoffCheckpointGeneratedTotal.Add(1)
+}
+
+func (c *openAISessionContinuityCoordinator) recordHandoffCheckpointInjected() {
+	if c == nil {
+		return
+	}
+	c.handoffCheckpointInjectedTotal.Add(1)
+}
+
+func (c *openAISessionContinuityCoordinator) recordHandoffCheckpointFailed() {
+	if c == nil {
+		return
+	}
+	c.handoffCheckpointFailedTotal.Add(1)
 }
 
 func (c *openAISessionContinuityCoordinator) updateTrackerForSelection(
@@ -1801,6 +1872,8 @@ func (c *openAISessionContinuityCoordinator) snapshot(
 		HeavyInputBytesThreshold: cfg.HeavyInputBytesThreshold,
 		HeavyToolsThreshold:      cfg.HeavyToolsThreshold,
 		HeavySessionStoreBackend: openAIHeavySessionStoreBackendMemory,
+		HandoffCheckpointEnabled: cfg.HandoffCheckpointEnabled,
+		HandoffWarn5hThreshold:   openAIHandoffWarn5hThreshold(cfg),
 	}
 	if c == nil {
 		return snap
@@ -1854,6 +1927,9 @@ func (c *openAISessionContinuityCoordinator) snapshot(
 	if c.tracker != nil && c.tracker.hasDistributedStore() {
 		snap.HeavySessionStoreBackend = openAIHeavySessionStoreBackendRedis
 	}
+	snap.HandoffCheckpointGeneratedTotal = c.handoffCheckpointGeneratedTotal.Load()
+	snap.HandoffCheckpointInjectedTotal = c.handoffCheckpointInjectedTotal.Load()
+	snap.HandoffCheckpointFailedTotal = c.handoffCheckpointFailedTotal.Load()
 
 	return snap
 }
@@ -1891,6 +1967,15 @@ func (s *OpenAIGatewayService) openAISessionContinuityConfig() config.GatewayOpe
 	cfg := s.cfg.Gateway.OpenAISessionContinuity
 	if cfg == (config.GatewayOpenAISessionContinuityConfig{}) {
 		return DefaultOpenAISessionContinuityConfig()
+	}
+	if cfg.HandoffWarn5hThreshold == 0 {
+		cfg.HandoffWarn5hThreshold = defaultOpenAIHandoffWarn5hThreshold
+	}
+	if cfg.HandoffSummaryMaxTokens == 0 {
+		cfg.HandoffSummaryMaxTokens = defaultOpenAIHandoffSummaryMaxTokens
+	}
+	if cfg.HandoffCacheTTLSeconds == 0 {
+		cfg.HandoffCacheTTLSeconds = defaultOpenAIHandoffCacheTTLSeconds
 	}
 	return cfg
 }
@@ -1949,6 +2034,33 @@ func (s *OpenAIGatewayService) RecordOpenAIDrainTokens(totalTokens int64) {
 		return
 	}
 	s.continuityCoordinator().recordDrainTokens(totalTokens)
+}
+
+// RecordOpenAIHandoffCheckpointGenerated records one generated and cached
+// proactive handoff checkpoint summary.
+func (s *OpenAIGatewayService) RecordOpenAIHandoffCheckpointGenerated() {
+	if s == nil {
+		return
+	}
+	s.continuityCoordinator().recordHandoffCheckpointGenerated()
+}
+
+// RecordOpenAIHandoffCheckpointInjected records one turn where a cached
+// handoff checkpoint summary was injected during cross-account pre-strip.
+func (s *OpenAIGatewayService) RecordOpenAIHandoffCheckpointInjected() {
+	if s == nil {
+		return
+	}
+	s.continuityCoordinator().recordHandoffCheckpointInjected()
+}
+
+// RecordOpenAIHandoffCheckpointFailed records one failed or fail-closed
+// proactive handoff checkpoint generation attempt.
+func (s *OpenAIGatewayService) RecordOpenAIHandoffCheckpointFailed() {
+	if s == nil {
+		return
+	}
+	s.continuityCoordinator().recordHandoffCheckpointFailed()
 }
 
 // TouchOpenAIActiveHeavySession records or refreshes an active heavy session
