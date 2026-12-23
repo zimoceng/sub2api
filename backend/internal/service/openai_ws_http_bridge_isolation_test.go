@@ -159,7 +159,7 @@ func TestOpenAIWSHTTPBridgeSessionIsolationAcrossSameSessionHash(t *testing.T) {
 		return c
 	}
 	seedHash := svc.GenerateSessionHash(newContext(httptest.NewRequest(http.MethodGet, "/v1/responses", nil)), nil)
-	stateStore.BindSessionTurnState(groupID, seedHash, "sentinel-turn-state", time.Hour)
+	stateStore.BindSessionTurnState(groupID, account.ID, seedHash, "sentinel-turn-state", time.Hour)
 	stateStore.BindSessionConn(groupID, seedHash, "sentinel-native-conn", time.Hour)
 
 	serverResults := make(chan error, 2)
@@ -240,10 +240,201 @@ func TestOpenAIWSHTTPBridgeSessionIsolationAcrossSameSessionHash(t *testing.T) {
 		{input: []string{"alpha", "call_alpha", "alpha-result"}, state: "turn-alpha"},
 		{input: []string{"beta", "call_beta", "beta-result"}, state: "turn-beta"},
 	}, requests)
-	gotState, ok := stateStore.GetSessionTurnState(groupID, seedHash)
+	gotState, ok := stateStore.GetSessionTurnState(groupID, account.ID, seedHash)
 	require.True(t, ok)
 	require.Equal(t, "sentinel-turn-state", gotState)
 	gotConn, ok := stateStore.GetSessionConn(groupID, seedHash)
 	require.True(t, ok)
 	require.Equal(t, "sentinel-native-conn", gotConn)
+}
+
+func TestOpenAIWSIngressGlobalForceHTTPDegradesAccountModesToHTTPBridge(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	modes := []struct {
+		name           string
+		accountMode    string
+		wantCompatible bool
+		wantSuccess    bool
+	}{
+		{name: "default_http_bridge", accountMode: "", wantCompatible: true, wantSuccess: true},
+		{name: "account_ctx_pool_degrades", accountMode: OpenAIWSIngressModeCtxPool, wantCompatible: true, wantSuccess: true},
+		{name: "account_passthrough_degrades", accountMode: OpenAIWSIngressModePassthrough, wantCompatible: true, wantSuccess: true},
+		{name: "account_shared_degrades", accountMode: OpenAIWSIngressModeShared, wantCompatible: true, wantSuccess: true},
+		{name: "account_dedicated_degrades", accountMode: OpenAIWSIngressModeDedicated, wantCompatible: true, wantSuccess: true},
+		{name: "account_off_stays_rejected", accountMode: OpenAIWSIngressModeOff, wantCompatible: false, wantSuccess: false},
+	}
+
+	for _, tc := range modes {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+
+			cfg := &config.Config{}
+			cfg.Gateway.OpenAIWS.Enabled = true
+			cfg.Gateway.OpenAIWS.OAuthEnabled = true
+			cfg.Gateway.OpenAIWS.ResponsesWebsocketsV2 = true
+			cfg.Gateway.OpenAIWS.ForceHTTP = true
+			cfg.Gateway.OpenAIWS.ModeRouterV2Enabled = true
+			cfg.Gateway.OpenAIWS.IngressModeDefault = OpenAIWSIngressModeHTTPBridge
+			cfg.Gateway.OpenAIWS.ReadTimeoutSeconds = 5
+			cfg.Gateway.OpenAIWS.WriteTimeoutSeconds = 5
+
+			firstRelease := make(chan struct{})
+			close(firstRelease)
+			upstream := &httpBridgeIsolationUpstream{ctx: ctx, firstRelease: firstRelease}
+			svc := &OpenAIGatewayService{
+				cfg:                cfg,
+				httpUpstream:       upstream,
+				openaiWSResolver:   NewOpenAIWSProtocolResolver(cfg),
+				openaiWSStateStore: NewOpenAIWSStateStore(nil),
+			}
+			extra := map[string]any{}
+			if tc.accountMode != "" {
+				extra["openai_oauth_responses_websockets_v2_mode"] = tc.accountMode
+			}
+			account := &Account{
+				ID:          101,
+				Platform:    PlatformOpenAI,
+				Type:        AccountTypeOAuth,
+				Credentials: map[string]any{"access_token": "test-token"},
+				Extra:       extra,
+				Concurrency: 2,
+				Status:      StatusActive,
+				Schedulable: true,
+			}
+
+			require.Equal(t, tc.wantCompatible, svc.isOpenAIAccountTransportCompatible(account, OpenAIUpstreamTransportResponsesWebsocketV2Ingress))
+			decision := svc.getOpenAIWSProtocolResolver().Resolve(account)
+			require.Equal(t, OpenAIUpstreamTransportHTTPSSE, decision.Transport)
+			require.Equal(t, "global_force_http", decision.Reason)
+
+			groupID := int64(7)
+			serverResults := make(chan error, 1)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				conn, err := coderws.Accept(w, r, nil)
+				if err != nil {
+					serverResults <- err
+					return
+				}
+				defer func() { _ = conn.CloseNow() }()
+				_, firstMessage, err := conn.Read(ctx)
+				if err != nil {
+					serverResults <- err
+					return
+				}
+				c, _ := gin.CreateTestContext(httptest.NewRecorder())
+				c.Request = r.Clone(ctx)
+				c.Request.Header.Set("session-id", "force-http-session")
+				c.Set("api_key", &APIKey{ID: 11, GroupID: &groupID})
+				hooks := &OpenAIWSIngressHooks{ClientLifecycleContext: ctx}
+				serverResults <- svc.ProxyResponsesWebSocketFromClient(ctx, c, conn, account, "test-token", firstMessage, hooks)
+			}))
+			defer server.Close()
+
+			clientConn, _, err := coderws.Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http"), nil)
+			require.NoError(t, err)
+			defer func() { _ = clientConn.CloseNow() }()
+
+			payload := `{"type":"response.create","model":"gpt-5","prompt_cache_key":"force-http-cache","input":"hello"}`
+			require.NoError(t, clientConn.Write(ctx, coderws.MessageText, []byte(payload)))
+
+			if tc.wantSuccess {
+				for {
+					_, event, readErr := clientConn.Read(ctx)
+					require.NoError(t, readErr)
+					if gjson.GetBytes(event, "type").String() == "response.completed" {
+						require.Equal(t, "resp_hello_1", gjson.GetBytes(event, "response.id").String())
+						break
+					}
+				}
+				require.NoError(t, clientConn.Close(coderws.StatusNormalClosure, "done"))
+				require.NoError(t, <-serverResults)
+				upstream.mu.Lock()
+				require.Len(t, upstream.requests, 1)
+				upstream.mu.Unlock()
+			} else {
+				serverErr := <-serverResults
+				var closeErr *OpenAIWSClientCloseError
+				require.ErrorAs(t, serverErr, &closeErr)
+				require.Equal(t, coderws.StatusPolicyViolation, closeErr.StatusCode())
+			}
+		})
+	}
+
+	// Also verify env-var GATEWAY_OPENAI_WS_FORCE_HTTP=true (with cfg.ForceHTTP=false)
+	// degrades account ctx_pool cleanly to http_bridge instead of returning ws_v2 error.
+	t.Run("env_force_http_degrades_ctx_pool", func(t *testing.T) {
+		t.Setenv(EnvOpenAIWSForceHTTP, "true")
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		cfg := &config.Config{}
+		cfg.Gateway.OpenAIWS.Enabled = true
+		cfg.Gateway.OpenAIWS.OAuthEnabled = true
+		cfg.Gateway.OpenAIWS.ResponsesWebsocketsV2 = true
+		cfg.Gateway.OpenAIWS.ForceHTTP = false
+		cfg.Gateway.OpenAIWS.ModeRouterV2Enabled = true
+		cfg.Gateway.OpenAIWS.IngressModeDefault = OpenAIWSIngressModeHTTPBridge
+		cfg.Gateway.OpenAIWS.ReadTimeoutSeconds = 5
+		cfg.Gateway.OpenAIWS.WriteTimeoutSeconds = 5
+
+		firstRelease := make(chan struct{})
+		close(firstRelease)
+		upstream := &httpBridgeIsolationUpstream{ctx: ctx, firstRelease: firstRelease}
+		svc := &OpenAIGatewayService{
+			cfg:                cfg,
+			httpUpstream:       upstream,
+			openaiWSResolver:   NewOpenAIWSProtocolResolver(cfg),
+			openaiWSStateStore: NewOpenAIWSStateStore(nil),
+		}
+		account := &Account{
+			ID:          102,
+			Platform:    PlatformOpenAI,
+			Type:        AccountTypeOAuth,
+			Credentials: map[string]any{"access_token": "test-token"},
+			Extra:       map[string]any{"openai_oauth_responses_websockets_v2_mode": OpenAIWSIngressModeCtxPool},
+			Concurrency: 2,
+			Status:      StatusActive,
+			Schedulable: true,
+		}
+		require.True(t, svc.isOpenAIAccountTransportCompatible(account, OpenAIUpstreamTransportResponsesWebsocketV2Ingress))
+		groupID := int64(7)
+		serverResults := make(chan error, 1)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conn, err := coderws.Accept(w, r, nil)
+			if err != nil {
+				serverResults <- err
+				return
+			}
+			defer func() { _ = conn.CloseNow() }()
+			_, firstMessage, err := conn.Read(ctx)
+			if err != nil {
+				serverResults <- err
+				return
+			}
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = r.Clone(ctx)
+			c.Request.Header.Set("session-id", "env-force-http-session")
+			c.Set("api_key", &APIKey{ID: 11, GroupID: &groupID})
+			hooks := &OpenAIWSIngressHooks{ClientLifecycleContext: ctx}
+			serverResults <- svc.ProxyResponsesWebSocketFromClient(ctx, c, conn, account, "test-token", firstMessage, hooks)
+		}))
+		defer server.Close()
+
+		clientConn, _, err := coderws.Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http"), nil)
+		require.NoError(t, err)
+		defer func() { _ = clientConn.CloseNow() }()
+		require.NoError(t, clientConn.Write(ctx, coderws.MessageText, []byte(`{"type":"response.create","model":"gpt-5","prompt_cache_key":"env-force-http-cache","input":"envhello"}`)))
+		for {
+			_, event, readErr := clientConn.Read(ctx)
+			require.NoError(t, readErr)
+			if gjson.GetBytes(event, "type").String() == "response.completed" {
+				require.Equal(t, "resp_envhello_1", gjson.GetBytes(event, "response.id").String())
+				break
+			}
+		}
+		require.NoError(t, clientConn.Close(coderws.StatusNormalClosure, "done"))
+		require.NoError(t, <-serverResults)
+	})
 }

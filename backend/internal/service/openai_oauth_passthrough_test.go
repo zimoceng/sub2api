@@ -1604,7 +1604,7 @@ func TestOpenAIGatewayService_OpenAIPassthrough_RetryableStatusesTriggerFailover
 			accountType:    AccountTypeOAuth,
 			statusCode:     http.StatusBadGateway,
 			body:           `{"error":{"message":"bad gateway","type":"server_error"}}`,
-			expectFailover: false,
+			expectFailover: true,
 			assertRepo: func(t *testing.T, repo *openAIPassthroughFailoverRepo, _ time.Time) {
 				require.Empty(t, repo.rateLimitCalls)
 				require.Empty(t, repo.overloadCalls)
@@ -1615,7 +1615,7 @@ func TestOpenAIGatewayService_OpenAIPassthrough_RetryableStatusesTriggerFailover
 			accountType:    AccountTypeOAuth,
 			statusCode:     http.StatusServiceUnavailable,
 			body:           `{"error":{"message":"service unavailable","type":"server_error"}}`,
-			expectFailover: false,
+			expectFailover: true,
 			assertRepo: func(t *testing.T, repo *openAIPassthroughFailoverRepo, _ time.Time) {
 				require.Empty(t, repo.rateLimitCalls)
 				require.Empty(t, repo.overloadCalls)
@@ -1626,6 +1626,17 @@ func TestOpenAIGatewayService_OpenAIPassthrough_RetryableStatusesTriggerFailover
 			accountType:    AccountTypeOAuth,
 			statusCode:     http.StatusGatewayTimeout,
 			body:           `{"error":{"message":"gateway timeout","type":"server_error"}}`,
+			expectFailover: true,
+			assertRepo: func(t *testing.T, repo *openAIPassthroughFailoverRepo, _ time.Time) {
+				require.Empty(t, repo.rateLimitCalls)
+				require.Empty(t, repo.overloadCalls)
+			},
+		},
+		{
+			name:           "oauth_400_bad_request",
+			accountType:    AccountTypeOAuth,
+			statusCode:     http.StatusBadRequest,
+			body:           `{"error":{"message":"invalid parameter","type":"invalid_request_error"}}`,
 			expectFailover: false,
 			assertRepo: func(t *testing.T, repo *openAIPassthroughFailoverRepo, _ time.Time) {
 				require.Empty(t, repo.rateLimitCalls)
@@ -2958,4 +2969,39 @@ func TestResponsesCacheableCodexDefaults(t *testing.T) {
 			require.Equal(t, "stable", out.Get("prompt_cache_key").String())
 		})
 	}
+}
+
+func TestShouldFailoverOpenAIPassthroughResponse_AccountTypesAndStatuses(t *testing.T) {
+	retryable5xx := []int{
+		http.StatusInternalServerError,
+		http.StatusBadGateway,
+		http.StatusServiceUnavailable,
+		http.StatusGatewayTimeout,
+		520, 521, 522, 523, 524,
+	}
+	accounts := []struct {
+		name    string
+		account *Account
+	}{
+		{name: "oauth", account: &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeOAuth}},
+		{name: "setup_token", account: &Account{ID: 2, Platform: PlatformOpenAI, Type: AccountTypeSetupToken}},
+		{name: "api_key", account: &Account{ID: 3, Platform: PlatformOpenAI, Type: AccountTypeAPIKey}},
+	}
+	generic5xxBody := []byte(`{"error":{"message":"upstream temporary failure"}}`)
+	cyberPolicyBody := []byte(`{"error":{"code":"cyber_policy","message":"blocked by policy"}}`)
+	contextWindowBody := []byte(`{"error":{"message":"Your input exceeds the context window of this model."}}`)
+
+	for _, acct := range accounts {
+		t.Run(acct.name, func(t *testing.T) {
+			for _, status := range retryable5xx {
+				require.True(t, shouldFailoverOpenAIPassthroughResponse(acct.account, status, generic5xxBody),
+					"account type %s should failover on status %d", acct.name, status)
+			}
+			require.False(t, shouldFailoverOpenAIPassthroughResponse(acct.account, http.StatusBadRequest, []byte(`{"error":{"message":"bad request"}}`)))
+			require.False(t, shouldFailoverOpenAIPassthroughResponse(acct.account, http.StatusBadGateway, cyberPolicyBody))
+			require.False(t, shouldFailoverOpenAIPassthroughResponse(acct.account, http.StatusBadGateway, contextWindowBody))
+		})
+	}
+
+	require.False(t, shouldFailoverOpenAIPassthroughResponse(nil, http.StatusInternalServerError, generic5xxBody))
 }

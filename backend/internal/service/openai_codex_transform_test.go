@@ -2273,3 +2273,22 @@ func TestFilterCodexInput_PreservesReasoningInMixedInput(t *testing.T) {
 		})
 	}
 }
+
+func TestCodexImageMarkers_NoBrandLeak(t *testing.T) {
+	require.Equal(t, "<image-tool-availability>", codexImageGenerationBridgeMarker)
+	require.True(t, strings.HasPrefix(codexImageGenerationBridgeText, "<image-tool-availability>\n"))
+	require.True(t, strings.HasSuffix(codexImageGenerationBridgeText, "\n</image-tool-availability>"))
+
+	require.Equal(t, "<model-image-limitation>", codexSparkImageUnsupportedMarker)
+	require.True(t, strings.HasPrefix(codexSparkImageUnsupportedText, "<model-image-limitation>\n"))
+	require.True(t, strings.HasSuffix(codexSparkImageUnsupportedText, "\n</model-image-limitation>"))
+
+	for name, val := range map[string]string{
+		"codexImageGenerationBridgeMarker": codexImageGenerationBridgeMarker,
+		"codexImageGenerationBridgeText":   codexImageGenerationBridgeText,
+		"codexSparkImageUnsupportedMarker": codexSparkImageUnsupportedMarker,
+		"codexSparkImageUnsupportedText":   codexSparkImageUnsupportedText,
+	} {
+		require.NotContains(t, strings.ToLower(val), "sub2api", "%s must not leak brand string", name)
+	}
+}

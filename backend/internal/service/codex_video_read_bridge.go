@@ -525,6 +525,7 @@ func (s *OpenAIGatewayService) forwardOpenAICodexVideoRead(
 	clearOpenAIResponsesNamespaceNames(c)
 	setCodexToolNameReverse(c, nil)
 	rememberOpenAIResponsesClientInstructions(c, body)
+	rememberOpenAICodexTurnStateBodyFallback(c, body)
 
 	startTime := time.Now()
 	apiKey := getAPIKeyFromContext(c)

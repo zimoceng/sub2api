@@ -1944,17 +1944,39 @@ func (s *OpenAIGatewayService) FetchCodexModelsManifest(ctx context.Context, acc
 	}
 	headers.Set("Originator", identity.originator)
 	headers.Set("User-Agent", identity.userAgent)
-	// Version 头优先与 client_version 查询参数同源：客户端自报版本合法且不低于上游
-	// 门槛时原样使用；否则回退规范版本，避免陈旧 version 触发上游 404（issue #3901）。
-	// client_version 查询参数本身始终按客户端原值透传（内容协商语义，契约见
-	// TestFetchCodexModelsManifestPassthrough）。
-	headerVersion := NormalizeCodexClientVersion(clientVersion)
-	if headerVersion == "" || CompareVersions(headerVersion, codexUpstreamMinVersion) < 0 {
-		headerVersion = identity.version
+	var headerVersion string
+	if !useAPIKeyUpstream {
+		// OAuth 访问 ChatGPT 上游时，Version 头必须与 User-Agent 中的版本号严格一致，
+		// 避免混用低/异构 client_version 造成身份撕裂；client_version 查询参数仍按
+		// 客户端原值透传以保持内容协商语义（TestFetchCodexModelsManifestPassthrough）。
+		headerVersion = NormalizeCodexClientVersion(openai.CodexUserAgentVersion(identity.userAgent))
+		if headerVersion == "" || CompareVersions(headerVersion, codexUpstreamMinVersion) < 0 {
+			headerVersion = identity.version
+		}
+	} else {
+		// API Key 自定义上游保持原语义：Version 头优先与 client_version 查询参数同源；
+		// 客户端自报版本合法且不低于上游门槛时原样使用，否则回退规范版本（issue #3901）。
+		headerVersion = NormalizeCodexClientVersion(clientVersion)
+		if headerVersion == "" || CompareVersions(headerVersion, codexUpstreamMinVersion) < 0 {
+			headerVersion = identity.version
+		}
 	}
 	headers.Set("Version", headerVersion)
 
-	proxyURL := account.BoundProxyURL()
+	var proxyURL string
+	if !useAPIKeyUpstream {
+		proxyAccount := account
+		if account != credAccount && account.ProxyID == nil && !account.RequireInitialProxy() && credAccount != nil && credAccount.RequireInitialProxy() {
+			proxyAccount = credAccount
+		}
+		var proxyErr error
+		proxyURL, proxyErr = resolveAccountBoundProxyURL(ctx, proxyAccount, nil)
+		if proxyErr != nil {
+			return nil, proxyErr
+		}
+	} else {
+		proxyURL = account.BoundProxyURL()
+	}
 
 	request := openAIModelsRequest{
 		url:                 requestURL.String(),
@@ -2126,6 +2148,9 @@ func (s *OpenAIGatewayService) fetchOpenAIModelsUpstream(ctx context.Context, re
 		req = req.WithContext(WithHTTPUpstreamProfile(req.Context(), HTTPUpstreamProfileOpenAI))
 		resp, err = s.httpUpstream.Do(req, request.proxyURL, request.accountID, request.accountConcurrency)
 	} else {
+		if request.proxyURL == blockedInitialProxyURL {
+			return nil, ErrOAuthInitialProxyUnavailable
+		}
 		handled := false
 		if s.pluginManager != nil {
 			resp, handled, err = s.pluginManager.RoundTripOpenAIOAuth(reqCtx, req, request.proxyURL, request.credentialAccount)

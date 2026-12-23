@@ -4169,3 +4169,114 @@ func TestBuildCodexModelsManifestKimiK31Reasoning(t *testing.T) {
 		require.Equal(t, []string{"text"}, model.InputModalities)
 	}
 }
+
+func TestFetchCodexModelsManifestOAuthVersionMatchesUserAgent(t *testing.T) {
+	manifestBody := `{"models":[{"slug":"gpt-5.5","display_name":"GPT-5.5"}]}`
+
+	var gotUserAgent, gotVersion, gotClientVersion string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotUserAgent = r.Header.Get("User-Agent")
+		gotVersion = r.Header.Get("Version")
+		gotClientVersion = r.URL.Query().Get("client_version")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(manifestBody))
+	}))
+	defer server.Close()
+
+	original := chatgptCodexModelsURL
+	chatgptCodexModelsURL = server.URL
+	defer func() { chatgptCodexModelsURL = original }()
+
+	s := &OpenAIGatewayService{}
+	account := newCodexModelsTestAccount()
+	// Downstream sends a valid-but-different client_version >= codexUpstreamMinVersion (0.144.0).
+	manifest, err := s.FetchCodexModelsManifest(context.Background(), account, "0.146.0", "")
+	require.NoError(t, err)
+	require.Equal(t, manifestBody, string(manifest.Body))
+
+	// Query parameter preserves downstream client_version for content negotiation.
+	require.Equal(t, "0.146.0", gotClientVersion)
+
+	// Version header MUST match the version embedded in User-Agent (no version tearing).
+	uaVersion := NormalizeCodexClientVersion(openai.CodexUserAgentVersion(gotUserAgent))
+	require.NotEmpty(t, uaVersion)
+	require.Equal(t, uaVersion, gotVersion, "OAuth Version header must match User-Agent version (UA=%q)", gotUserAgent)
+	require.Equal(t, ResolveAccountCodexUserAgent(account), gotUserAgent)
+}
+
+func TestFetchCodexModelsManifestOAuthProxyFailClosed(t *testing.T) {
+	var upstreamCalls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		upstreamCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"models":[{"slug":"gpt-5.5"}]}`))
+	}))
+	defer server.Close()
+
+	original := chatgptCodexModelsURL
+	chatgptCodexModelsURL = server.URL
+	defer func() { chatgptCodexModelsURL = original }()
+
+	proxyID := int64(42)
+	expiredAt := time.Now().Add(-time.Hour)
+
+	cases := []struct {
+		name    string
+		account *Account
+	}{
+		{
+			name: "bound_proxy_missing_object",
+			account: func() *Account {
+				a := newCodexModelsTestAccount()
+				a.ProxyID = &proxyID
+				a.Proxy = nil
+				return a
+			}(),
+		},
+		{
+			name: "bound_proxy_disabled",
+			account: func() *Account {
+				a := newCodexModelsTestAccount()
+				a.ProxyID = &proxyID
+				a.Proxy = &Proxy{ID: proxyID, Protocol: "socks5", Host: "198.51.100.1", Port: 1080, Status: StatusDisabled}
+				return a
+			}(),
+		},
+		{
+			name: "bound_proxy_expired",
+			account: func() *Account {
+				a := newCodexModelsTestAccount()
+				a.ProxyID = &proxyID
+				a.Proxy = &Proxy{ID: proxyID, Protocol: "socks5", Host: "198.51.100.1", Port: 1080, Status: StatusActive, ExpiresAt: &expiredAt}
+				return a
+			}(),
+		},
+		{
+			name: "bound_proxy_direct_fallback",
+			account: func() *Account {
+				a := newCodexModelsTestAccount()
+				a.ProxyID = &proxyID
+				a.Proxy = &Proxy{ID: proxyID, Protocol: "socks5", Host: "198.51.100.1", Port: 1080, Status: StatusActive, FallbackMode: FallbackModeDirect}
+				return a
+			}(),
+		},
+		{
+			name: "required_initial_proxy_without_proxy_id",
+			account: func() *Account {
+				a := newCodexModelsTestAccount()
+				a.Extra = map[string]any{OAuthInitialProxyRequiredExtraKey: true}
+				return a
+			}(),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &OpenAIGatewayService{}
+			manifest, err := s.FetchCodexModelsManifest(context.Background(), tc.account, "0.179.0", "")
+			require.Nil(t, manifest)
+			require.ErrorIs(t, err, ErrOAuthInitialProxyUnavailable)
+		})
+	}
+	require.Zero(t, upstreamCalls.Load(), "fail-closed proxy rejection must never fall back to direct egress")
+}

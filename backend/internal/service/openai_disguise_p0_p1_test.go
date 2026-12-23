@@ -1064,9 +1064,12 @@ func (c *tier1CaptureOAuthClient) RefreshTokenWithClientID(ctx context.Context, 
 func TestTier1_3_AccountPersonaPoolAll10ValidAndConsistentAcrossAll5Surfaces(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
-	// 1. Verify ALL 10 persona suffixes pass PairCodexClientIdentity and NormalizeCodexClientIdentityToCLI cleanly.
+	// 1. Verify ALL 10 persona suffixes pass PairCodexClientIdentity and NormalizeCodexClientIdentityToCLI cleanly,
+	//    and Ubuntu entries match Rust os_info crate format (no leading-zero patch like 24.04.2 / 22.04.5).
 	require.Len(t, codexAccountPersonaSuffixes, 10)
 	for i, suffix := range codexAccountPersonaSuffixes {
+		require.NotContains(t, suffix, "Ubuntu 24.04.", "persona[%d] must use Rust os_info Ubuntu 24.4.0 format", i)
+		require.NotContains(t, suffix, "Ubuntu 22.04.", "persona[%d] must use Rust os_info Ubuntu 22.4.0 format", i)
 		candidate := "codex_cli_rs/0.179.0" + suffix
 		orig, paired, ok := openai.PairCodexClientIdentity(candidate)
 		require.True(t, ok, "persona[%d] must pass PairCodexClientIdentity: %q", i, candidate)

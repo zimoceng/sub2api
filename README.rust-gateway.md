@@ -26,7 +26,7 @@ Downstream Client / CLI
 │  · True RFC 9562 UUIDv7 in session / full fingerprint modes │
 │  · 10-Persona deterministic OS / arch / terminal pool       │
 │  · /compact outbound header projection & serde turn_metadata│
-│  · GATEWAY_OPENAI_WS_FORCE_HTTP=true fail-closed WS guard   │
+│  · GATEWAY_OPENAI_WS_FORCE_HTTP=true + WS http_bridge guard │
 │  · Proxy IANA timezone auto-alignment & local time rewrite  │
 │  · Bound-proxy full-path Fail-Closed guard (never direct)   │
 └──────────────────────────┬──────────────────────────────────┘
@@ -67,8 +67,9 @@ Downstream Client / CLI
    - Preserves 48-bit Unix millisecond timestamps and RFC 9562 v7 version/variant bits when deriving scoped `session-id`, `thread-id`, `prompt_cache_key`, `window_id`, and `x-client-request-id`.
 6. **`/compact` Outbound Header Projection & Rust `serde` `turn_metadata`**
    - Projects `/backend-api/codex/responses/compact` headers to official CLI parity and serializes `turn_metadata` / `workspaces` in strict Rust struct field order without HTML escaping.
-7. **Fail-Closed `GATEWAY_OPENAI_WS_FORCE_HTTP=true` Dial Guard**
+7. **Fail-Closed `GATEWAY_OPENAI_WS_FORCE_HTTP=true` Dial Guard + WS `http_bridge`**
    - Hard-blocks outbound Go `coder/websocket` dials at the dialer layer so no misconfigured account or fallback path can leak a raw Go TLS handshake to `chatgpt.com`.
+   - Paired by default in `docker-compose.rust-gateway.yml` with `GATEWAY_OPENAI_WS_MODE_ROUTER_V2_ENABLED=true` and `GATEWAY_OPENAI_WS_INGRESS_MODE_DEFAULT=http_bridge` so inbound Codex CLI WebSocket `/v1/responses` clients bridge cleanly onto HTTP/2 via `codex-tls-bridge` (avoiding WS `1013` close traps), including graceful fallback to `http_bridge` for accounts configured with `ctx_pool`/`passthrough`.
 8. **10-Persona Deterministic OS / Arch / Terminal Pool**
    - Deterministically binds each account (via SHA-256) to one of 10 realistic Linux/macOS terminal personas and reuses it consistently across both inference (`chatgpt.com`) and auth (`auth.openai.com`) surfaces.
 9. **Production Hardening & P0/P1 Guards**
@@ -96,7 +97,7 @@ echo "BRIDGE_AUTH_TOKEN=$(openssl rand -hex 32)" >> deploy/.env
 chmod 600 deploy/.env
 ```
 
-> Tip: `docker-compose.rust-gateway.yml` automatically wires `BRIDGE_AUTH_TOKEN` into both `codex-tls-bridge` and `sub2api` (`GATEWAY_OPENAI_RUST_TLS_BRIDGE_AUTH`), so both services always stay in sync. It also sets `GATEWAY_OPENAI_WS_FORCE_HTTP: ${RUST_GATEWAY_WS_FORCE_HTTP:-true}` (instead of inheriting upstream `deploy/.env.example`'s `GATEWAY_OPENAI_WS_FORCE_HTTP=false`) so the fail-closed WebSocket guard stays active by default; only set `RUST_GATEWAY_WS_FORCE_HTTP=false` if you explicitly intend to disable it.
+> Tip: `docker-compose.rust-gateway.yml` automatically wires `BRIDGE_AUTH_TOKEN` into both `codex-tls-bridge` and `sub2api` (`GATEWAY_OPENAI_RUST_TLS_BRIDGE_AUTH`), so both services always stay in sync. It sets `GATEWAY_OPENAI_WS_FORCE_HTTP: ${RUST_GATEWAY_WS_FORCE_HTTP:-true}` (instead of inheriting upstream `deploy/.env.example`'s `GATEWAY_OPENAI_WS_FORCE_HTTP=false`) together with `GATEWAY_OPENAI_WS_MODE_ROUTER_V2_ENABLED=true` and `GATEWAY_OPENAI_WS_INGRESS_MODE_DEFAULT=http_bridge` so outbound Go WebSocket dials remain hard-blocked while inbound WebSocket clients seamlessly bridge onto HTTP/2 via `codex-tls-bridge` (`BRIDGE_MAX_CACHED_CLIENTS=1024` default pool cap). Only set `RUST_GATEWAY_WS_FORCE_HTTP=false` if you explicitly intend to disable the fail-closed WS guard.
 
 ### 2. Build & Launch in One Command / 一键构建并启动
 
@@ -117,7 +118,7 @@ DOCKER_BUILDKIT=1 docker compose \
 # 1. Verify v3 bridge health & capabilities
 curl -fsS http://127.0.0.1:65218/health && echo
 # Expected:
-# {"status":"ok","engine":"reqwest-rustls-aws-lc-rs","accept_encoding":"gzip, zstd","cookie_jar":"per-account","isolated_pools":0,"max_pools":256}
+# {"status":"ok","engine":"reqwest-rustls-aws-lc-rs","accept_encoding":"gzip, zstd","cookie_jar":"per-account","isolated_pools":0,"max_pools":1024}
 
 # 2. Verify unauthenticated requests are rejected (expected: 401)
 curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:65218/
@@ -144,13 +145,13 @@ cp .env.example .env
 DOCKER_BUILDKIT=1 docker compose up -d --build
 ```
 
-Then set the matching `GATEWAY_OPENAI_RUST_TLS_BRIDGE_*` (including `/backend-api/codex,/backend-api/wham,/backend-api/accounts,/backend-api/subscriptions,/backend-api/settings,/backend-api/referrals,/oauth/token,/api/accounts/v1/user-auth-credential/whoami,/api/accounts/v1/agent`) and `GATEWAY_OPENAI_WS_FORCE_HTTP=true` variables on your `sub2api` container.
+Then set the matching `GATEWAY_OPENAI_RUST_TLS_BRIDGE_*` (including `/backend-api/codex,/backend-api/wham,/backend-api/accounts,/backend-api/subscriptions,/backend-api/settings,/backend-api/referrals,/oauth/token,/api/accounts/v1/user-auth-credential/whoami,/api/accounts/v1/agent`) plus `GATEWAY_OPENAI_WS_FORCE_HTTP=true`, `GATEWAY_OPENAI_WS_MODE_ROUTER_V2_ENABLED=true`, and `GATEWAY_OPENAI_WS_INGRESS_MODE_DEFAULT=http_bridge` variables on your `sub2api` container.
 
 ---
 
 ## Security & Anti-Ban Operations / 安全与防封运营规范
 
-1. **Keep WSv2 Disabled (`ws_mode=off`)** on all OpenAI OAuth accounts alongside `GATEWAY_OPENAI_WS_FORCE_HTTP=true` so every request uses HTTP/2 via `codex-tls-bridge`.
+1. **Keep Outbound WS Hard-Blocked with Inbound `http_bridge`** (`GATEWAY_OPENAI_WS_FORCE_HTTP=true`, `GATEWAY_OPENAI_WS_MODE_ROUTER_V2_ENABLED=true`, `GATEWAY_OPENAI_WS_INGRESS_MODE_DEFAULT=http_bridge`): every upstream request uses HTTP/2 via `codex-tls-bridge`, while Codex CLI WebSocket clients are bridged cleanly without triggering `1013` close loops (avoid setting all accounts to `ws_mode=off` if downstream WS clients are expected).
 2. **Enable Session Fingerprint Convergence (`codex_fingerprint_mode=session`)** per OpenAI OAuth account for stable RFC 9562 UUIDv7 session/thread/prompt-cache alignment.
 3. **Probe Every Proxy Once in Admin UI** so its exit IANA timezone is cached in Redis and automatically applied to `<environment_context>` and `user_location` (fallback: `America/New_York`).
 4. **Enforce Conservative Pool Hygiene**:

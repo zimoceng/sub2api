@@ -138,6 +138,11 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 	startTime time.Time,
 ) (*OpenAIForwardResult, error) {
 	requestedModel := reqModel
+	if len(canonicalImageIntentBody) > 0 {
+		rememberOpenAICodexTurnStateBodyFallbackIfUnset(c, canonicalImageIntentBody)
+	} else {
+		rememberOpenAICodexTurnStateBodyFallbackIfUnset(c, body)
+	}
 	upstreamPassthroughModel := ""
 	if isOpenAIResponsesCompactPath(c) {
 		compactMappedModel := s.resolveOpenAICompactFallbackModel(account, reqModel)
@@ -439,7 +444,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 				continue
 			}
 
-			// 透传模式默认保持原样代理；容量错误以及 API-key 上游的瞬时
+			// 透传模式默认保持原样代理；容量错误以及上游的瞬时
 			// 5xx 应先触发多账号 failover，且此时尚未写入下游响应。
 			// probeBody 已在上方任务探测时读取过一次，直接复用避免重复读取。
 			if shouldFailoverOpenAIPassthroughResponse(account, resp.StatusCode, probeBody) {
@@ -630,7 +635,7 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthrough(
 
 	// 客户端回带的 x-codex-turn-state 若已知由其他账号铸造（failover 换号），
 	// 剥离后再出站（openai_codex_turn_state.go）。
-	s.guardOpenAICodexTurnStateEcho(c, account, req.Header)
+	s.guardOpenAICodexTurnStateEchoWithBody(c, account, req.Header, body)
 
 	// 覆盖入站鉴权残留，并注入上游认证
 	req.Header.Del("authorization")
@@ -800,7 +805,7 @@ func shouldFailoverOpenAIPassthroughResponse(account *Account, statusCode int, r
 	case http.StatusTooManyRequests, 529:
 		return true
 	}
-	if account == nil || account.Type != AccountTypeAPIKey {
+	if account == nil {
 		return false
 	}
 	switch statusCode {

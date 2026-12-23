@@ -108,15 +108,15 @@ func ResolveCodexAuthIdentity(candidateUA string) (userAgent, originator string)
 // codexAccountPersonaSuffixes 是跨服务共享的确定性 10 项 OS/架构/终端指纹池。
 // 禁止私自调整顺序或字面量：account-checker/backend/app/prober.py 复用同一列表与 SHA-256 公式。
 var codexAccountPersonaSuffixes = []string{
-	" (Ubuntu 24.04.2; x86_64) xterm-256color",
-	" (Ubuntu 22.04.5; x86_64) tmux-256color",
-	" (Ubuntu 24.04.1; x86_64) ghostty",
+	" (Ubuntu 24.4.0; x86_64) xterm-256color",
+	" (Ubuntu 22.4.0; x86_64) tmux-256color",
+	" (Ubuntu 24.4.0; x86_64) ghostty",
 	" (Debian 12; x86_64) xterm-256color",
 	" (Debian 12; x86_64) screen-256color",
 	" (Mac OS 15.3.1; arm64) iTerm.app",
 	" (Mac OS 15.2.0; arm64) Apple_Terminal",
 	" (Mac OS 14.7.2; arm64) ghostty",
-	" (Ubuntu 24.04.2; arm64) xterm-256color",
+	" (Ubuntu 24.4.0; arm64) xterm-256color",
 	" (Fedora 41; x86_64) xterm-256color",
 }
 

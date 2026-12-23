@@ -37,6 +37,10 @@ services:
       # Uses a dedicated override var so upstream deploy/.env.example's
       # GATEWAY_OPENAI_WS_FORCE_HTTP=false never silently disables this guard.
       GATEWAY_OPENAI_WS_FORCE_HTTP: ${RUST_GATEWAY_WS_FORCE_HTTP:-true}
+      # Route inbound Codex CLI WebSocket sessions through HTTP/2 bridge via codex-tls-bridge
+      # instead of failing with WS 1013 / no-account rejections when WS_FORCE_HTTP=true.
+      GATEWAY_OPENAI_WS_MODE_ROUTER_V2_ENABLED: ${GATEWAY_OPENAI_WS_MODE_ROUTER_V2_ENABLED:-true}
+      GATEWAY_OPENAI_WS_INGRESS_MODE_DEFAULT: ${GATEWAY_OPENAI_WS_INGRESS_MODE_DEFAULT:-http_bridge}
       # Optional fallback if specific proxies hit CF 403 on accounts/check or settings only
       GATEWAY_OPENAI_PRIVACY_KEEP_FIREFOX: ${GATEWAY_OPENAI_PRIVACY_KEEP_FIREFOX:-false}
       # Optional Milestone 1: Session-Continuity-First OpenAI Scheduler (default: false;
@@ -69,7 +73,7 @@ services:
       BRIDGE_AUTH_TOKEN: ${BRIDGE_AUTH_TOKEN:?BRIDGE_AUTH_TOKEN is required}
       BRIDGE_LISTEN_ADDR: 0.0.0.0:8090
       BRIDGE_ALLOWED_HOSTS: ${BRIDGE_ALLOWED_HOSTS:-chatgpt.com,api.openai.com,auth.openai.com}
-      BRIDGE_MAX_CACHED_CLIENTS: ${BRIDGE_MAX_CACHED_CLIENTS:-256}
+      BRIDGE_MAX_CACHED_CLIENTS: ${BRIDGE_MAX_CACHED_CLIENTS:-1024}
       BRIDGE_CLIENT_IDLE_TTL_SECS: ${BRIDGE_CLIENT_IDLE_TTL_SECS:-1800}
       BRIDGE_CLEANUP_INTERVAL_SECS: ${BRIDGE_CLEANUP_INTERVAL_SECS:-300}
       RUST_LOG: ${RUST_LOG:-codex_tls_bridge=info}

@@ -43,6 +43,77 @@ func TestOpenAICodexTurnStateSeed(t *testing.T) {
 	require.Empty(t, openAICodexTurnStateSeed(nil))
 }
 
+func TestOpenAICodexTurnStateSeed_PromptCacheKeyFallback(t *testing.T) {
+	body := []byte(`{"model":"gpt-5.4","prompt_cache_key":"pc-session-123","input":"hi"}`)
+
+	t.Run("header_takes_precedence_over_prompt_cache_key", func(t *testing.T) {
+		c, _ := newTurnStateTestContext(t, 7, "hdr-sess-1")
+		rememberOpenAICodexTurnStateBodyFallback(c, body)
+		require.Equal(t, "7\x00hdr-sess-1", openAICodexTurnStateSeed(c))
+		require.Equal(t, "7\x00hdr-sess-1", openAICodexTurnStateSeedWithBody(c, body))
+	})
+
+	t.Run("body_fallback_used_when_session_header_absent", func(t *testing.T) {
+		c, _ := newTurnStateTestContext(t, 7, "")
+		require.Equal(t, "7\x00pc-session-123", openAICodexTurnStateSeedWithBody(c, body))
+
+		rememberOpenAICodexTurnStateBodyFallback(c, body)
+		require.Equal(t, "7\x00pc-session-123", openAICodexTurnStateSeed(c))
+
+		// Even if body is subsequently rewritten by per-account fingerprint convergence,
+		// remembered client prompt_cache_key stays authoritative across relay/stage/guard.
+		rewrittenBody := []byte(`{"model":"gpt-5.4","prompt_cache_key":"acct-b-rewritten-uuid"}`)
+		require.Equal(t, "7\x00pc-session-123", openAICodexTurnStateSeedWithBody(c, rewrittenBody))
+	})
+
+	t.Run("non_string_prompt_cache_key_ignored", func(t *testing.T) {
+		c, _ := newTurnStateTestContext(t, 7, "")
+		require.Empty(t, openAICodexTurnStateSeedWithBody(c, []byte(`{"prompt_cache_key":12345}`)))
+		require.Empty(t, openAICodexTurnStateSeedWithBody(c, []byte(`{"prompt_cache_key":null}`)))
+	})
+
+	t.Run("cross_account_failover_strips_turn_state_without_session_header", func(t *testing.T) {
+		svc := &OpenAIGatewayService{}
+
+		// Turn 1 on Account 42 (no session-id header, only prompt_cache_key in body)
+		c1, _ := newTurnStateTestContext(t, 9, "")
+		rememberOpenAICodexTurnStateBodyFallback(c1, body)
+		upstreamA := http.Header{}
+		upstreamA.Set("x-codex-turn-state", "blob-account-42")
+		svc.relayOpenAICodexTurnState(c1, &Account{ID: 42}, upstreamA)
+
+		// Turn 2 on Account 42 keeps turn_state
+		c2Same, _ := newTurnStateTestContext(t, 9, "")
+		rememberOpenAICodexTurnStateBodyFallback(c2Same, body)
+		hSame := http.Header{"X-Codex-Turn-State": []string{"blob-account-42"}}
+		svc.guardOpenAICodexTurnStateEchoWithBody(c2Same, &Account{ID: 42}, hSame, []byte(`{"prompt_cache_key":"acct-42-rewritten"}`))
+		require.Equal(t, "blob-account-42", hSame.Get("x-codex-turn-state"))
+
+		// Turn 2 fails over to Account 43: old turn_state MUST be stripped even without session-id header
+		c2Failover, _ := newTurnStateTestContext(t, 9, "")
+		rememberOpenAICodexTurnStateBodyFallback(c2Failover, body)
+		hFailover := http.Header{"X-Codex-Turn-State": []string{"blob-account-42"}}
+		svc.guardOpenAICodexTurnStateEchoWithBody(c2Failover, &Account{ID: 43}, hFailover, []byte(`{"prompt_cache_key":"acct-43-rewritten"}`))
+		require.Empty(t, hFailover.Get("x-codex-turn-state"))
+
+		// Direct guard call without prior remember() still falls back to body prompt_cache_key
+		c2Direct, _ := newTurnStateTestContext(t, 9, "")
+		hDirect := http.Header{"X-Codex-Turn-State": []string{"blob-account-42"}}
+		svc.guardOpenAICodexTurnStateEchoWithBody(c2Direct, &Account{ID: 43}, hDirect, body)
+		require.Empty(t, hDirect.Get("x-codex-turn-state"))
+
+		// Staged commit also uses the same prompt_cache_key fallback seed
+		c3, _ := newTurnStateTestContext(t, 9, "")
+		rememberOpenAICodexTurnStateBodyFallback(c3, body)
+		var staged http.Header
+		stageOpenAICodexTurnState(&staged, http.Header{"X-Codex-Turn-State": []string{"blob-account-43"}})
+		svc.noteStagedOpenAICodexTurnStateCommitted(c3, &Account{ID: 43}, staged)
+		hAfterStage := http.Header{"X-Codex-Turn-State": []string{"blob-account-43"}}
+		svc.guardOpenAICodexTurnStateEchoWithBody(c3, &Account{ID: 42}, hAfterStage, body)
+		require.Empty(t, hAfterStage.Get("x-codex-turn-state"))
+	})
+}
+
 func TestRelayOpenAICodexTurnState_SetsHeaderAndRecordsProvenance(t *testing.T) {
 	svc := &OpenAIGatewayService{}
 	account := &Account{ID: 42}

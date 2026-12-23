@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 )
 
 // openAICodexTurnStateHeader 是 Codex 的回合状态头。上游在响应头中铸造该
@@ -25,15 +26,66 @@ type openAICodexTurnStateOrigin struct {
 	expiresAt time.Time
 }
 
+const openAICodexTurnStateBodyFallbackKey = "openai_codex_turn_state_body_fallback"
+
+// extractOpenAICodexTurnStatePromptCacheKey 从客户端原始请求体提取合法字符串型 prompt_cache_key。
+func extractOpenAICodexTurnStatePromptCacheKey(body []byte) string {
+	if len(body) == 0 {
+		return ""
+	}
+	res := gjson.GetBytes(body, "prompt_cache_key")
+	if res.Type != gjson.String {
+		return ""
+	}
+	return strings.TrimSpace(res.String())
+}
+
+// rememberOpenAICodexTurnStateBodyFallback 记录客户端原始请求体中的 prompt_cache_key，
+// 作为未携带 session-id/session_id 请求头时的 turn-state 溯源兜底键。
+// 必须在按账号指纹收敛/namespace 改写 body 之前调用，确保跨账号 failover 以及
+// relay / stage / guard 全链路使用一致的客户端原始键口径。
+func rememberOpenAICodexTurnStateBodyFallback(c *gin.Context, body []byte) {
+	if c == nil {
+		return
+	}
+	c.Set(openAICodexTurnStateBodyFallbackKey, extractOpenAICodexTurnStatePromptCacheKey(body))
+}
+
+func rememberOpenAICodexTurnStateBodyFallbackIfUnset(c *gin.Context, body []byte) {
+	if c == nil {
+		return
+	}
+	if _, exists := c.Get(openAICodexTurnStateBodyFallbackKey); exists {
+		return
+	}
+	rememberOpenAICodexTurnStateBodyFallback(c, body)
+}
+
 // openAICodexTurnStateSeed 返回溯源表键：API Key + 客户端原始会话标识。
-// 客户端会话标识取自请求头（与指纹收敛的 thread 派生同源，见
-// extractClientSessionID），确保同一下游会话的记录/守卫两侧使用同一键。
+// 客户端会话标识优先取自请求头（与指纹收敛的 thread 派生同源，见
+// extractClientSessionID）；请求头为空时兜底使用已记录的原始请求体
+// prompt_cache_key，确保同一下游会话的记录/守卫两侧使用同一键。
 // 无会话标识时返回空串，表示不做跟踪（保持透传现状）。
 func openAICodexTurnStateSeed(c *gin.Context) string {
+	return openAICodexTurnStateSeedWithBody(c, nil)
+}
+
+// openAICodexTurnStateSeedWithBody 与 openAICodexTurnStateSeed 一致；当请求头为空且
+// gin context 尚未记录原始请求体兜底键时，可回退读取传入 body 的 prompt_cache_key。
+func openAICodexTurnStateSeedWithBody(c *gin.Context, body []byte) string {
 	if c == nil || c.Request == nil {
 		return ""
 	}
 	sessionID := extractClientSessionID(c.Request.Header)
+	if sessionID == "" {
+		if raw, exists := c.Get(openAICodexTurnStateBodyFallbackKey); exists {
+			if fallback, ok := raw.(string); ok {
+				sessionID = strings.TrimSpace(fallback)
+			}
+		} else if len(body) > 0 {
+			sessionID = extractOpenAICodexTurnStatePromptCacheKey(body)
+		}
+	}
 	if sessionID == "" {
 		return ""
 	}
@@ -120,13 +172,17 @@ func (s *OpenAIGatewayService) noteOpenAICodexTurnStateProvenance(c *gin.Context
 // /responses 路径的客户端是真实 Codex，会按自身回合语义自行回带；服务端
 // 注入是 Claude 兼容桥（无法回带的客户端）的专属行为。
 func (s *OpenAIGatewayService) guardOpenAICodexTurnStateEcho(c *gin.Context, account *Account, h http.Header) {
+	s.guardOpenAICodexTurnStateEchoWithBody(c, account, h, nil)
+}
+
+func (s *OpenAIGatewayService) guardOpenAICodexTurnStateEchoWithBody(c *gin.Context, account *Account, h http.Header, body []byte) {
 	if s == nil || h == nil || account == nil {
 		return
 	}
 	if strings.TrimSpace(h.Get(openAICodexTurnStateHeader)) == "" {
 		return
 	}
-	seed := openAICodexTurnStateSeed(c)
+	seed := openAICodexTurnStateSeedWithBody(c, body)
 	if seed == "" {
 		return
 	}

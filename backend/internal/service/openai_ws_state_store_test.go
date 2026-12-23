@@ -64,19 +64,57 @@ func TestOpenAIWSStateStore_ResponseConnTTL(t *testing.T) {
 
 func TestOpenAIWSStateStore_SessionTurnStateTTL(t *testing.T) {
 	store := NewOpenAIWSStateStore(nil)
-	store.BindSessionTurnState(9, "session_hash_1", "turn_state_1", 30*time.Millisecond)
+	store.BindSessionTurnState(9, 101, "session_hash_1", "turn_state_1", 30*time.Millisecond)
 
-	state, ok := store.GetSessionTurnState(9, "session_hash_1")
+	state, ok := store.GetSessionTurnState(9, 101, "session_hash_1")
 	require.True(t, ok)
 	require.Equal(t, "turn_state_1", state)
 
 	// group 隔离
-	_, ok = store.GetSessionTurnState(10, "session_hash_1")
+	_, ok = store.GetSessionTurnState(10, 101, "session_hash_1")
 	require.False(t, ok)
 
 	time.Sleep(60 * time.Millisecond)
-	_, ok = store.GetSessionTurnState(9, "session_hash_1")
+	_, ok = store.GetSessionTurnState(9, 101, "session_hash_1")
 	require.False(t, ok)
+}
+
+func TestOpenAIWSStateStore_SessionTurnStateAccountIsolation(t *testing.T) {
+	store := NewOpenAIWSStateStore(nil)
+	const (
+		groupID     int64 = 9
+		accountA    int64 = 101
+		accountB    int64 = 202
+		sessionHash       = "shared_session_hash"
+	)
+
+	store.BindSessionTurnState(groupID, accountA, sessionHash, "turn_state_account_a", time.Minute)
+
+	// 账号 A 读取命中，账号 B 在同一 (groupID, sessionHash) 下必须为空，杜绝跨账号串号
+	gotA, okA := store.GetSessionTurnState(groupID, accountA, sessionHash)
+	require.True(t, okA)
+	require.Equal(t, "turn_state_account_a", gotA)
+
+	gotB, okB := store.GetSessionTurnState(groupID, accountB, sessionHash)
+	require.False(t, okB)
+	require.Empty(t, gotB)
+
+	// 账号 B 独立写入后互不覆盖
+	store.BindSessionTurnState(groupID, accountB, sessionHash, "turn_state_account_b", time.Minute)
+	gotA, okA = store.GetSessionTurnState(groupID, accountA, sessionHash)
+	require.True(t, okA)
+	require.Equal(t, "turn_state_account_a", gotA)
+	gotB, okB = store.GetSessionTurnState(groupID, accountB, sessionHash)
+	require.True(t, okB)
+	require.Equal(t, "turn_state_account_b", gotB)
+
+	// 删除账号 A 不影响账号 B
+	store.DeleteSessionTurnState(groupID, accountA, sessionHash)
+	_, okA = store.GetSessionTurnState(groupID, accountA, sessionHash)
+	require.False(t, okA)
+	gotB, okB = store.GetSessionTurnState(groupID, accountB, sessionHash)
+	require.True(t, okB)
+	require.Equal(t, "turn_state_account_b", gotB)
 }
 
 func TestOpenAIWSStateStore_SessionConnTTL(t *testing.T) {
