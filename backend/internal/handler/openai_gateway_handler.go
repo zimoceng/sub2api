@@ -758,6 +758,8 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	// 原请求 ctx 的候选池 immutable，不把选中账号写回。非池请求恒不生效。
 	poolDenials := newCompositePoolPlatformDenials()
 	var lastPolicyFailure compositePoolAttemptPolicyFailure
+	workloadProfile := h.gatewayService.ClassifyOpenAIWorkload(sessionHashBody, previousResponseID, requireCompact)
+	c.Request = c.Request.WithContext(service.WithOpenAIRequestContinuityState(service.WithOpenAIWorkloadClassification(c.Request.Context(), workloadProfile)))
 	selectionCtx := c.Request.Context()
 	var (
 		requestPayloadHashComputed bool
@@ -1197,7 +1199,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 							continue
 						}
 					}
-					h.gatewayService.RecordOpenAIAccountSwitch()
+					h.gatewayService.RecordOpenAIPlatformAccountSwitch(account.Platform)
 					failedAccountIDs[account.ID] = struct{}{}
 					lastFailoverErr = failoverErr
 					if switchCount >= maxAccountSwitches {
@@ -1257,6 +1259,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			if account.Type == service.AccountTypeOAuth && !account.IsShadow() {
 				h.gatewayService.UpdateCodexUsageSnapshotFromHeaders(c.Request.Context(), account.ID, result.ResponseHeaders)
 			}
+			h.recordOpenAISessionContinuityCompletion(c.Request.Context(), account, scheduleDecision, result, true)
 			h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, forwardModel, requireCompact, result), openAIForwardSucceededForScheduling(result), result.FirstTokenMs)
 		} else {
 			h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, forwardModel, requireCompact, result), openAIForwardSucceededForScheduling(result), nil)
@@ -1270,6 +1273,19 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		)
 		return
 	}
+}
+
+func (h *OpenAIGatewayHandler) recordOpenAISessionContinuityCompletion(
+	ctx context.Context,
+	account *service.Account,
+	decision service.OpenAIAccountScheduleDecision,
+	result *service.OpenAIForwardResult,
+	recordColdStart bool,
+) {
+	if h == nil || h.gatewayService == nil {
+		return
+	}
+	h.gatewayService.RecordOpenAISessionContinuityCompletion(ctx, account, decision, result, recordColdStart)
 }
 
 func shouldSkipOpenAIAccountFailureReport(c *gin.Context, err error) bool {
@@ -1582,7 +1598,8 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 
 	// 分组利润控制：Messages 文本入口同样请求级装门并固定 pricingAt。
 	msgPricingCtx, pricingAt := h.gatewayService.WithOpenAIRequestPricingContext(c.Request.Context(), apiKey.GroupID)
-	c.Request = c.Request.WithContext(msgPricingCtx)
+	msgWorkload := h.gatewayService.ClassifyOpenAIWorkload(body, "", false)
+	c.Request = c.Request.WithContext(service.WithOpenAIRequestContinuityState(service.WithOpenAIWorkloadClassification(msgPricingCtx, msgWorkload)))
 
 	// composite 账号池 per-attempt 平台策略状态：被配额/渠道限制拒绝的平台记入
 	// deniedPlatforms，重选时以 filtered candidate ctx 传 selector 做整平台 mask；
@@ -1855,7 +1872,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 							continue
 						}
 					}
-					h.gatewayService.RecordOpenAIAccountSwitch()
+					h.gatewayService.RecordOpenAIPlatformAccountSwitch(account.Platform)
 					failedAccountIDs[account.ID] = struct{}{}
 					lastFailoverErr = failoverErr
 					if switchCount >= maxAccountSwitches {
@@ -1898,6 +1915,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 			}
 		}
 		if result != nil {
+			h.recordOpenAISessionContinuityCompletion(c.Request.Context(), account, scheduleDecision, result, true)
 			h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, currentRoutingModel, false, result), true, result.FirstTokenMs)
 		} else {
 			h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, currentRoutingModel, false, result), true, nil)
@@ -3375,7 +3393,10 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		if ctx.Err() != nil {
 			return false
 		}
-		h.gatewayService.RecordOpenAIAccountSwitch()
+		h.gatewayService.RecordOpenAIPlatformAccountSwitch(account.Platform)
+		if st := service.OpenAIRequestContinuityStateFromContext(ctx); st != nil {
+			st.AdvanceForNextTurnAfterFailover(account.ID)
+		}
 		failedAccountIDs[account.ID] = struct{}{}
 		lastFailoverErr = failoverErr
 		if switchCount >= maxAccountSwitches {
@@ -3414,7 +3435,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 	// 继续按建连时刻的谷价计费。生图意图只影响能力路由与图片计费，不关门。
 	// 建连时刻只用于选号/准入，不作为任何 turn 的计费定价时刻。
 	wsPricingCtx, _ := h.gatewayService.WithOpenAIRequestPricingContext(ctx, apiKey.GroupID)
-	ctx = wsPricingCtx
+	ctx = service.WithOpenAIRequestContinuityState(wsPricingCtx)
 	wsPoolDenials := newCompositePoolPlatformDenials()
 	wsSelectionCtx := ctx
 
@@ -3422,6 +3443,8 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		if ctx.Err() != nil {
 			return
 		}
+		wsWorkload := h.gatewayService.ClassifyOpenAIWorkload(wsAttemptMessage, previousResponseID, false)
+		attemptSelectionCtx := service.WithOpenAIWorkloadClassification(wsSelectionCtx, wsWorkload)
 		// Re-evaluated on every selection: a current-turn failover replay clears
 		// previousResponseID because the retry payload already carries the full
 		// input, so it must not be held to the original continuation chain.
@@ -3429,7 +3452,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		schedulePreviousResponseCanMove := previousResponseCanMove && !strictPreviousResponseAffinity
 		reqLog.Debug("openai.websocket_account_selecting", zap.Int("excluded_account_count", len(failedAccountIDs)))
 		selection, scheduleDecision, err := h.gatewayService.SelectAccountWithSchedulerForCapability(
-			wsSelectionCtx,
+			attemptSelectionCtx,
 			apiKey.GroupID,
 			previousResponseID,
 			sessionHash,
@@ -3840,6 +3863,17 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				scheduleModel := turnUpstreamModel
 				if scheduleModel == "" {
 					scheduleModel = turnRequestedModel
+				}
+				if turnErr == nil {
+					h.recordOpenAISessionContinuityCompletion(ctx, account, scheduleDecision, result, turn == 1)
+					if sessionHash != "" && account.IsOpenAI() {
+						turnWorkload := h.gatewayService.ClassifyOpenAIWorkload(cyberBlockBody, "", false)
+						if turnWorkload.Class == service.OpenAIWorkloadHeavy {
+							h.gatewayService.TouchOpenAIActiveHeavySession(account.ID, sessionHash)
+						} else {
+							h.gatewayService.RefreshOpenAIActiveHeavySessionIfTracked(account.ID, sessionHash)
+						}
+					}
 				}
 				h.gatewayService.ReportOpenAIAccountScheduleResult(account, scheduleModel, openAIForwardSucceededForScheduling(result), result.FirstTokenMs)
 				inboundEndpoint := GetInboundEndpoint(c)

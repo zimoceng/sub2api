@@ -38,7 +38,7 @@ func (h *OpenAIGatewayHandler) deriveOpenAIForwardAttemptBody(
 		return canonicalBody
 	}
 
-	sanitized, changed, err := service.SanitizeOpenAICrossModeFailoverReasoning(canonicalBody)
+	sanitized, strippedCount, err := service.SanitizeOpenAICrossModeFailoverReasoningCount(canonicalBody)
 	if err != nil {
 		if reqLog != nil {
 			reqLog.Warn("openai.failover_cross_mode_reasoning_sanitize_failed",
@@ -48,8 +48,11 @@ func (h *OpenAIGatewayHandler) deriveOpenAIForwardAttemptBody(
 		}
 		return canonicalBody
 	}
-	if !changed {
+	if strippedCount == 0 {
 		return canonicalBody
+	}
+	if h != nil && h.gatewayService != nil && account != nil && account.IsOpenAI() {
+		h.gatewayService.RecordOpenAIEncryptedContentStrip(strippedCount)
 	}
 	if reqLog != nil {
 		reqLog.Info("openai.failover_cross_mode_reasoning_stripped",

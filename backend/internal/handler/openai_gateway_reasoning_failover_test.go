@@ -144,3 +144,40 @@ func TestDeriveOpenAIForwardAttemptBody_SanitizationSticksAcrossBedrockRetries(t
 	require.Equal(t, 0, reasoningItemCount(t, nextAccount), "later Bedrock account must remain sanitized")
 	require.JSONEq(t, kiroReasoningCanonicalBody, string(canonical), "canonical forwardBody must never be mutated")
 }
+
+func TestDeriveOpenAIForwardAttemptBody_RecordsExactStripCountOnlyForOpenAI(t *testing.T) {
+	openAISvc := &service.OpenAIGatewayService{}
+	h := &OpenAIGatewayHandler{gatewayService: openAISvc}
+
+	twoReasoningBody := []byte(`{"model":"gpt-5.4","input":[` +
+		`{"type":"message","role":"user","content":"hello"},` +
+		`{"type":"reasoning","id":"rs_1","encrypted_content":"ENC_1"},` +
+		`{"type":"reasoning","id":"rs_2","encrypted_content":"ENC_2"}` +
+		`]}`)
+
+	passthroughAcc := newOpenAIPassthroughAccount(60, true)
+	nonOpenAIAcc := &service.Account{
+		ID:       61,
+		Platform: service.PlatformGrok,
+		Type:     service.AccountTypeAPIKey,
+		Extra:    map[string]any{"openai_passthrough": false},
+	}
+	openAINonPassthrough := newOpenAIPassthroughAccount(62, false)
+
+	state := &openAIPassthroughFailoverState{}
+	_ = h.deriveOpenAIForwardAttemptBody(nil, twoReasoningBody, passthroughAcc, state)
+
+	// Switching to a non-OpenAI platform must sanitize the body without incrementing OpenAI continuity strip metrics.
+	grokBody := h.deriveOpenAIForwardAttemptBody(nil, twoReasoningBody, nonOpenAIAcc, state)
+	require.Equal(t, 0, reasoningItemCount(t, grokBody))
+	snap := openAISvc.SnapshotOpenAISessionContinuityMetrics()
+	require.Equal(t, int64(0), snap.EncryptedStripEventsTotal)
+	require.Equal(t, int64(0), snap.EncryptedStripItemsTotal)
+
+	// Switching to an OpenAI non-passthrough account must record exact stripped count (2), not hardcoded 1.
+	openAIBody := h.deriveOpenAIForwardAttemptBody(nil, twoReasoningBody, openAINonPassthrough, state)
+	require.Equal(t, 0, reasoningItemCount(t, openAIBody))
+	snap = openAISvc.SnapshotOpenAISessionContinuityMetrics()
+	require.Equal(t, int64(1), snap.EncryptedStripEventsTotal)
+	require.Equal(t, int64(2), snap.EncryptedStripItemsTotal)
+}

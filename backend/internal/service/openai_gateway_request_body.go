@@ -604,24 +604,33 @@ func sanitizeEncryptedReasoningInputItem(item any) (next any, changed bool, keep
 // The input slice is treated as immutable and is never mutated; a distinct slice
 // is returned only when changed is true.
 func SanitizeOpenAICrossModeFailoverReasoning(body []byte) (sanitized []byte, changed bool, err error) {
+	sanitized, strippedCount, err := SanitizeOpenAICrossModeFailoverReasoningCount(body)
+	return sanitized, strippedCount > 0, err
+}
+
+// SanitizeOpenAICrossModeFailoverReasoningCount behaves like
+// SanitizeOpenAICrossModeFailoverReasoning and also returns the exact number of
+// provider-specific encrypted reasoning items removed from input.
+func SanitizeOpenAICrossModeFailoverReasoningCount(body []byte) (sanitized []byte, strippedCount int, err error) {
 	if len(body) == 0 {
-		return body, false, nil
+		return body, 0, nil
 	}
 	if !parseRawJSONView(body).Get("input").Exists() {
-		return body, false, nil
+		return body, 0, nil
 	}
 	var decoded map[string]any
 	if err := decodeOpenAIJSONUseNumber(body, &decoded); err != nil {
-		return body, false, fmt.Errorf("decode cross-mode failover body: %w", err)
+		return body, 0, fmt.Errorf("decode cross-mode failover body: %w", err)
 	}
-	if !dropOpenAIEncryptedReasoningInputItems(decoded) {
-		return body, false, nil
+	strippedCount = dropOpenAIEncryptedReasoningInputItemsCount(decoded)
+	if strippedCount == 0 {
+		return body, 0, nil
 	}
 	out, marshalErr := marshalOpenAIUpstreamJSON(decoded)
 	if marshalErr != nil {
-		return body, false, fmt.Errorf("serialize cross-mode failover body: %w", marshalErr)
+		return body, 0, fmt.Errorf("serialize cross-mode failover body: %w", marshalErr)
 	}
-	return out, true, nil
+	return out, strippedCount, nil
 }
 
 // dropOpenAIEncryptedReasoningInputItems removes reasoning input items that carry
@@ -630,60 +639,64 @@ func SanitizeOpenAICrossModeFailoverReasoning(body []byte) (sanitized []byte, ch
 // trimOpenAIEncryptedReasoningItems, which only strips fields while keeping the
 // reasoning item skeleton.
 func dropOpenAIEncryptedReasoningInputItems(reqBody map[string]any) bool {
+	return dropOpenAIEncryptedReasoningInputItemsCount(reqBody) > 0
+}
+
+func dropOpenAIEncryptedReasoningInputItemsCount(reqBody map[string]any) int {
 	if len(reqBody) == 0 {
-		return false
+		return 0
 	}
 	inputValue, has := reqBody["input"]
 	if !has {
-		return false
+		return 0
 	}
 	switch input := inputValue.(type) {
 	case []any:
 		filtered := input[:0]
-		changed := false
+		stripped := 0
 		for _, item := range input {
 			if isOpenAIEncryptedReasoningInputItem(item) {
-				changed = true
+				stripped++
 				continue
 			}
 			filtered = append(filtered, item)
 		}
-		if !changed {
-			return false
+		if stripped == 0 {
+			return 0
 		}
 		if len(filtered) == 0 {
 			delete(reqBody, "input")
-			return true
+			return stripped
 		}
 		reqBody["input"] = filtered
-		return true
+		return stripped
 	case []map[string]any:
 		filtered := input[:0]
-		changed := false
+		stripped := 0
 		for _, item := range input {
 			if isOpenAIEncryptedReasoningInputItem(item) {
-				changed = true
+				stripped++
 				continue
 			}
 			filtered = append(filtered, item)
 		}
-		if !changed {
-			return false
+		if stripped == 0 {
+			return 0
 		}
 		if len(filtered) == 0 {
 			delete(reqBody, "input")
-			return true
+			return stripped
 		}
 		reqBody["input"] = filtered
-		return true
+		return stripped
 	case map[string]any:
 		if isOpenAIEncryptedReasoningInputItem(input) {
 			delete(reqBody, "input")
-			return true
+			return 1
 		}
-		return false
+		return 0
 	default:
-		return false
+		return 0
 	}
 }
 

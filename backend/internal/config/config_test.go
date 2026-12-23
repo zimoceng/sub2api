@@ -2606,6 +2606,36 @@ func TestValidateConfig_OpenAIWSRules(t *testing.T) {
 			mutate:  func(c *Config) { c.Gateway.OpenAIScheduler.StickyEscapeErrorRate = 1.1 },
 			wantErr: "gateway.openai_scheduler.sticky_escape_error_rate",
 		},
+		{
+			name:    "openai_session_continuity soft_drain_5h_threshold 不能小于 0",
+			mutate:  func(c *Config) { c.Gateway.OpenAISessionContinuity.SoftDrain5hThreshold = -0.1 },
+			wantErr: "gateway.openai_session_continuity.soft_drain_5h_threshold",
+		},
+		{
+			name:    "openai_session_continuity soft_drain_5h_threshold 不能大于 1",
+			mutate:  func(c *Config) { c.Gateway.OpenAISessionContinuity.SoftDrain5hThreshold = 1.1 },
+			wantErr: "gateway.openai_session_continuity.soft_drain_5h_threshold",
+		},
+		{
+			name:    "openai_session_continuity soft_drain_5h_threshold 不能为 NaN",
+			mutate:  func(c *Config) { c.Gateway.OpenAISessionContinuity.SoftDrain5hThreshold = math.NaN() },
+			wantErr: "gateway.openai_session_continuity.soft_drain_5h_threshold",
+		},
+		{
+			name:    "openai_session_continuity heavy_session_ttl_seconds 不能为负数",
+			mutate:  func(c *Config) { c.Gateway.OpenAISessionContinuity.HeavySessionTTLSeconds = -1 },
+			wantErr: "gateway.openai_session_continuity.heavy_session_ttl_seconds",
+		},
+		{
+			name:    "openai_session_continuity heavy_input_bytes_threshold 不能为负数",
+			mutate:  func(c *Config) { c.Gateway.OpenAISessionContinuity.HeavyInputBytesThreshold = -1 },
+			wantErr: "gateway.openai_session_continuity.heavy_input_bytes_threshold",
+		},
+		{
+			name:    "openai_session_continuity heavy_tools_threshold 不能为负数",
+			mutate:  func(c *Config) { c.Gateway.OpenAISessionContinuity.HeavyToolsThreshold = -1 },
+			wantErr: "gateway.openai_session_continuity.heavy_tools_threshold",
+		},
 	}
 
 	for _, tc := range cases {
@@ -2878,4 +2908,41 @@ func TestLoadSimpleModeAutoCreateDefaultGroups(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestGatewayOpenAISessionContinuityConfigDefaultsAndEnv(t *testing.T) {
+	t.Run("defaults are disabled with RFC recommended parameters", func(t *testing.T) {
+		resetViperWithJWTSecret(t)
+		cfg, err := Load()
+		require.NoError(t, err)
+
+		got := cfg.Gateway.OpenAISessionContinuity
+		require.False(t, got.Enabled)
+		require.InDelta(t, 0.40, got.SoftDrain5hThreshold, 1e-9)
+		require.Equal(t, 1, got.MaxActiveHeavySessions)
+		require.Equal(t, 900, got.HeavySessionTTLSeconds)
+		require.Equal(t, 24576, got.HeavyInputBytesThreshold)
+		require.Equal(t, 4, got.HeavyToolsThreshold)
+	})
+
+	t.Run("env vars override all six keys", func(t *testing.T) {
+		resetViperWithJWTSecret(t)
+		t.Setenv("GATEWAY_OPENAI_SESSION_CONTINUITY_ENABLED", "true")
+		t.Setenv("GATEWAY_OPENAI_SESSION_CONTINUITY_SOFT_DRAIN_5H_THRESHOLD", "0.35")
+		t.Setenv("GATEWAY_OPENAI_SESSION_CONTINUITY_MAX_ACTIVE_HEAVY_SESSIONS", "3")
+		t.Setenv("GATEWAY_OPENAI_SESSION_CONTINUITY_HEAVY_SESSION_TTL_SECONDS", "1200")
+		t.Setenv("GATEWAY_OPENAI_SESSION_CONTINUITY_HEAVY_INPUT_BYTES_THRESHOLD", "32768")
+		t.Setenv("GATEWAY_OPENAI_SESSION_CONTINUITY_HEAVY_TOOLS_THRESHOLD", "6")
+
+		cfg, err := Load()
+		require.NoError(t, err)
+
+		got := cfg.Gateway.OpenAISessionContinuity
+		require.True(t, got.Enabled)
+		require.InDelta(t, 0.35, got.SoftDrain5hThreshold, 1e-9)
+		require.Equal(t, 3, got.MaxActiveHeavySessions)
+		require.Equal(t, 1200, got.HeavySessionTTLSeconds)
+		require.Equal(t, 32768, got.HeavyInputBytesThreshold)
+		require.Equal(t, 6, got.HeavyToolsThreshold)
+	})
 }

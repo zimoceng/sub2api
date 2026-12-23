@@ -39,6 +39,14 @@ services:
       GATEWAY_OPENAI_WS_FORCE_HTTP: ${RUST_GATEWAY_WS_FORCE_HTTP:-true}
       # Optional fallback if specific proxies hit CF 403 on accounts/check or settings only
       GATEWAY_OPENAI_PRIVACY_KEEP_FIREFOX: ${GATEWAY_OPENAI_PRIVACY_KEEP_FIREFOX:-false}
+      # Optional Milestone 1: Session-Continuity-First OpenAI Scheduler (default: false;
+      # metrics at GET /api/v1/admin/ops/openai-scheduler/continuity remain passively observable even when false).
+      # GATEWAY_OPENAI_SESSION_CONTINUITY_ENABLED: "false"
+      # GATEWAY_OPENAI_SESSION_CONTINUITY_SOFT_DRAIN_5H_THRESHOLD: "0.40"
+      # GATEWAY_OPENAI_SESSION_CONTINUITY_MAX_ACTIVE_HEAVY_SESSIONS: "1"
+      # GATEWAY_OPENAI_SESSION_CONTINUITY_HEAVY_SESSION_TTL_SECONDS: "900"
+      # GATEWAY_OPENAI_SESSION_CONTINUITY_HEAVY_INPUT_BYTES_THRESHOLD: "24576"
+      # GATEWAY_OPENAI_SESSION_CONTINUITY_HEAVY_TOOLS_THRESHOLD: "4"
     depends_on:
       postgres:
         condition: service_healthy

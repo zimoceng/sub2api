@@ -867,6 +867,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			)
 			if strippedCount > 0 {
 				body = strippedBody
+				lineageEntryBody = strippedBody
 				requestView = newOpenAIRequestView(body)
 				reqBody = nil
 			}
@@ -971,6 +972,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 					attempt,
 				)
 				return false
+			}
+			if account != nil && account.IsOpenAI() {
+				s.RecordOpenAIEncryptedContentStrip(len(invalidDigests))
 			}
 			if len(invalidDigests) > 0 {
 				if lineageSessionHash == "" {
@@ -1255,6 +1259,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				}
 				invalidDigests := collectOpenAIEncryptedContentDigestsRaw(lineageEntryBody)
 				if trimOpenAIEncryptedReasoningItems(decoded) {
+					if account != nil && account.IsOpenAI() {
+						s.RecordOpenAIEncryptedContentStrip(len(invalidDigests))
+					}
 					body, err = marshalOpenAIUpstreamJSON(decoded)
 					if err != nil {
 						return nil, fmt.Errorf("serialize invalid_encrypted_content retry body: %w", err)

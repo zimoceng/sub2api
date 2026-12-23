@@ -341,6 +341,7 @@ func (s *OpenAIGatewayService) stripSessionInvalidEncryptedContentLogged(
 		return payload, 0
 	}
 	if strippedCount > 0 {
+		s.RecordOpenAIEncryptedContentStrip(strippedCount)
 		logOpenAIWSModeInfo(
 			"%s account_id=%d turn=%d stripped_items=%d",
 			logKey,

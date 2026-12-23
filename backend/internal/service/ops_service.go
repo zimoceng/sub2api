@@ -1130,3 +1130,12 @@ func sanitizeErrorBodyForStorage(raw string, maxBytes int) (sanitized string, tr
 	}
 	return raw, false
 }
+
+// GetOpenAISessionContinuityMetrics returns a read-only observability snapshot
+// for the OpenAI session-continuity scheduler.
+func (s *OpsService) GetOpenAISessionContinuityMetrics() OpenAISessionContinuityMetricsSnapshot {
+	if s == nil || s.openAIGatewayService == nil {
+		return DefaultOpenAISessionContinuityMetricsSnapshot()
+	}
+	return s.openAIGatewayService.SnapshotOpenAISessionContinuityMetrics()
+}

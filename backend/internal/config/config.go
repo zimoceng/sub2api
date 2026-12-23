@@ -1139,6 +1139,8 @@ type GatewayConfig struct {
 	Live GatewayLiveConfig `mapstructure:"live"`
 	// OpenAIScheduler: OpenAI 高级调度器粘性逃逸配置
 	OpenAIScheduler GatewayOpenAISchedulerConfig `mapstructure:"openai_scheduler"`
+	// OpenAISessionContinuity: OpenAI 会话连贯优先调度策略配置（默认关闭，保持上游 v0.2.30 行为不变）
+	OpenAISessionContinuity GatewayOpenAISessionContinuityConfig `mapstructure:"openai_session_continuity"`
 	// OpenAIHTTP2: OpenAI HTTP 上游协议策略（默认启用 HTTP/2，可按代理能力回退 HTTP/1.1）
 	OpenAIHTTP2 GatewayOpenAIHTTP2Config `mapstructure:"openai_http2"`
 	// OpenAIProxyStreamCircuit: Responses SSE 代理断流熔断策略。
@@ -1525,6 +1527,25 @@ type GatewayOpenAISchedulerConfig struct {
 	StickyEscapeTTFTMs int `mapstructure:"sticky_escape_ttft_ms"`
 	// StickyEscapeErrorRate: 错误率 EWMA 超过该阈值时跳过 sticky
 	StickyEscapeErrorRate float64 `mapstructure:"sticky_escape_error_rate"`
+}
+
+// GatewayOpenAISessionContinuityConfig controls the session-continuity-first
+// OpenAI scheduler (dual-watermark soft drain, workload classification, and
+// bounded active heavy session slots). Disabled by default to preserve upstream
+// v0.2.30 scheduling behavior verbatim.
+type GatewayOpenAISessionContinuityConfig struct {
+	// Enabled: master opt-in switch (default false).
+	Enabled bool `mapstructure:"enabled"`
+	// SoftDrain5hThreshold: 5h utilization ratio [0, 1] where an OAuth account enters Draining.
+	SoftDrain5hThreshold float64 `mapstructure:"soft_drain_5h_threshold"`
+	// MaxActiveHeavySessions: soft cap of distinct concurrent active heavy sessions per account (<=0 disables).
+	MaxActiveHeavySessions int `mapstructure:"max_active_heavy_sessions"`
+	// HeavySessionTTLSeconds: sliding TTL (seconds) for an active heavy session slot.
+	HeavySessionTTLSeconds int `mapstructure:"heavy_session_ttl_seconds"`
+	// HeavyInputBytesThreshold: request body size (bytes) threshold classifying a request as Heavy (0 disables).
+	HeavyInputBytesThreshold int `mapstructure:"heavy_input_bytes_threshold"`
+	// HeavyToolsThreshold: number of tools entries classifying a request as Heavy (0 disables).
+	HeavyToolsThreshold int `mapstructure:"heavy_tools_threshold"`
 }
 
 // GatewayUsageRecordConfig 使用量记录异步队列配置
@@ -2812,6 +2833,13 @@ func setEnvReachableDefaults() {
 	viper.SetDefault("gateway.openai_scheduler.sticky_escape_error_rate", 0.0)
 	viper.SetDefault("gateway.openai_scheduler.sticky_escape_ttft_ms", 0)
 
+	viper.SetDefault("gateway.openai_session_continuity.enabled", false)
+	viper.SetDefault("gateway.openai_session_continuity.soft_drain_5h_threshold", 0.40)
+	viper.SetDefault("gateway.openai_session_continuity.max_active_heavy_sessions", 1)
+	viper.SetDefault("gateway.openai_session_continuity.heavy_session_ttl_seconds", 900)
+	viper.SetDefault("gateway.openai_session_continuity.heavy_input_bytes_threshold", 24576)
+	viper.SetDefault("gateway.openai_session_continuity.heavy_tools_threshold", 4)
+
 	// server.trusted_proxies and security.forwarded_client_ip_headers are the
 	// other exception: load() distinguishes explicit configuration from absence
 	// (issue #4600), and viper.IsSet also reports registered defaults, so a
@@ -3797,6 +3825,21 @@ func (c *Config) Validate() error {
 	}
 	if c.Gateway.OpenAIScheduler.StickyEscapeErrorRate < 0 || c.Gateway.OpenAIScheduler.StickyEscapeErrorRate > 1 {
 		return fmt.Errorf("gateway.openai_scheduler.sticky_escape_error_rate must be between 0 and 1")
+	}
+	if math.IsNaN(c.Gateway.OpenAISessionContinuity.SoftDrain5hThreshold) ||
+		math.IsInf(c.Gateway.OpenAISessionContinuity.SoftDrain5hThreshold, 0) ||
+		c.Gateway.OpenAISessionContinuity.SoftDrain5hThreshold < 0 ||
+		c.Gateway.OpenAISessionContinuity.SoftDrain5hThreshold > 1 {
+		return fmt.Errorf("gateway.openai_session_continuity.soft_drain_5h_threshold must be between 0 and 1")
+	}
+	if c.Gateway.OpenAISessionContinuity.HeavySessionTTLSeconds < 0 {
+		return fmt.Errorf("gateway.openai_session_continuity.heavy_session_ttl_seconds must be non-negative")
+	}
+	if c.Gateway.OpenAISessionContinuity.HeavyInputBytesThreshold < 0 {
+		return fmt.Errorf("gateway.openai_session_continuity.heavy_input_bytes_threshold must be non-negative")
+	}
+	if c.Gateway.OpenAISessionContinuity.HeavyToolsThreshold < 0 {
+		return fmt.Errorf("gateway.openai_session_continuity.heavy_tools_threshold must be non-negative")
 	}
 	if c.Gateway.MaxLineSize < 0 {
 		return fmt.Errorf("gateway.max_line_size must be non-negative")

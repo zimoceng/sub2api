@@ -76,6 +76,9 @@ Downstream Client / CLI
    - Automatic proxy **IANA timezone alignment** & instant-preserving `<environment_context>` / `user_location` local time rewriting.
    - **Cloudflare 403 edge-challenge exemption** (avoids false account strikes/cooldowns on CF interstitials while permitting failover).
    - **24h refresh throttling** on non-essential supplementary OAuth refresh queries, constant-time `X-Bridge-Auth` verification, strict HTTPS:443 host allowlist SSRF guard, credential redaction in logs, and `socks5://` -> `socks5h://` remote DNS enforcement.
+10. **Opt-In Session-Continuity-First OpenAI Scheduler (Milestone 1)**
+   - Minimizes mid-session account switches for multi-turn coding/agentic sessions via zero-copy `gjson` workload classification, dual-watermark soft-drain (`GATEWAY_OPENAI_SESSION_CONTINUITY_SOFT_DRAIN_5H_THRESHOLD`), and bounded active heavy session slots (`GATEWAY_OPENAI_SESSION_CONTINUITY_MAX_ACTIVE_HEAVY_SESSIONS`).
+   - Disabled by default (`GATEWAY_OPENAI_SESSION_CONTINUITY_ENABLED=false`) for 100% upstream `v0.2.30` parity, with passive A/B baseline metrics exposed at `GET /api/v1/admin/ops/openai-scheduler/continuity` (JSON & `?format=prometheus`). See [`docs/rfc-session-continuity-scheduler.md`](./docs/rfc-session-continuity-scheduler.md).
 
 ---
 

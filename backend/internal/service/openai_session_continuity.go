@@ -1,0 +1,1617 @@
+package service
+
+import (
+	"context"
+	"fmt"
+	"math"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/tidwall/gjson"
+)
+
+const (
+	defaultOpenAISoftDrain5hThreshold     = 0.40
+	defaultOpenAIMaxActiveHeavySessions   = 1
+	defaultOpenAIHeavySessionTTLSeconds   = 900
+	defaultOpenAIHeavyInputBytesThreshold = 24576
+	defaultOpenAIHeavyToolsThreshold      = 4
+	defaultOpenAIHighReasoningMinBytes    = 4096
+
+	defaultOpenAIHeavyTrackerMaxAccounts           = 4096
+	defaultOpenAIHeavyTrackerMaxSessionsPerAccount = 64
+	defaultOpenAIMaxDeepScanBodyBytes              = 256 * 1024
+
+	openAIContinuityTierHeavyFreshRunway = 0
+	openAIContinuityTierHeavyFreshBusy   = 1
+	openAIContinuityTierHeavyDraining    = 2
+
+	openAIContinuityTierLightDraining = 0
+	openAIContinuityTierLightFresh    = 1
+)
+
+// DefaultOpenAISessionContinuityConfig returns the default Milestone 1
+// session-continuity configuration (disabled by default for zero upstream drift).
+func DefaultOpenAISessionContinuityConfig() config.GatewayOpenAISessionContinuityConfig {
+	return config.GatewayOpenAISessionContinuityConfig{
+		Enabled:                  false,
+		SoftDrain5hThreshold:     defaultOpenAISoftDrain5hThreshold,
+		MaxActiveHeavySessions:   defaultOpenAIMaxActiveHeavySessions,
+		HeavySessionTTLSeconds:   defaultOpenAIHeavySessionTTLSeconds,
+		HeavyInputBytesThreshold: defaultOpenAIHeavyInputBytesThreshold,
+		HeavyToolsThreshold:      defaultOpenAIHeavyToolsThreshold,
+	}
+}
+
+// OpenAIWorkloadClass classifies an incoming OpenAI request for continuity scheduling.
+type OpenAIWorkloadClass string
+
+const (
+	OpenAIWorkloadUnknown OpenAIWorkloadClass = ""
+	OpenAIWorkloadLight   OpenAIWorkloadClass = "light"
+	OpenAIWorkloadHeavy   OpenAIWorkloadClass = "heavy"
+)
+
+// OpenAIWorkloadProfile captures the zero-copy classification result for one request.
+type OpenAIWorkloadProfile struct {
+	Class              OpenAIWorkloadClass `json:"class"`
+	InputBytes         int                 `json:"input_bytes"`
+	ToolCount          int                 `json:"tool_count"`
+	HasReasoningOrComp bool                `json:"has_reasoning_or_comp"`
+	RequireCompact     bool                `json:"require_compact"`
+	Reason             string              `json:"reason"`
+}
+
+type openAIWorkloadProfileCtxKey struct{}
+
+// WithOpenAIWorkloadClassification attaches a request's workload classification to ctx.
+func WithOpenAIWorkloadClassification(ctx context.Context, profile OpenAIWorkloadProfile) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, openAIWorkloadProfileCtxKey{}, profile)
+}
+
+// OpenAIWorkloadFromContext retrieves the workload classification attached to ctx.
+func OpenAIWorkloadFromContext(ctx context.Context) OpenAIWorkloadProfile {
+	if ctx == nil {
+		return OpenAIWorkloadProfile{}
+	}
+	profile, _ := ctx.Value(openAIWorkloadProfileCtxKey{}).(OpenAIWorkloadProfile)
+	return profile
+}
+
+// OpenAIRequestContinuityState carries per-logical-request continuity state
+// across multi-attempt failover loops so that:
+//  1. Pre-request sticky origin is captured once before Attempt 1 mutates Redis sticky.
+//  2. Logical request selection metrics are recorded at most once per logical turn.
+//  3. Cold-start switch tokens are only recorded when a pre-existing sticky session
+//     actually switched to a different final account.
+type OpenAIRequestContinuityState struct {
+	mu                     sync.Mutex
+	initialStickyCaptured  bool
+	initialStickyAccountID int64
+	lastSelectedAccountID  int64
+	lastStickyHit          bool
+	lastWorkload           OpenAIWorkloadProfile
+	lastSessionHash        string
+	recorded               bool
+}
+
+type openAIRequestContinuityStateCtxKey struct{}
+
+// WithOpenAIRequestContinuityState attaches a fresh per-logical-request continuity
+// state carrier to ctx before a handler's selection/failover retry loop.
+func WithOpenAIRequestContinuityState(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, openAIRequestContinuityStateCtxKey{}, &OpenAIRequestContinuityState{})
+}
+
+// OpenAIRequestContinuityStateFromContext retrieves the per-logical-request
+// continuity state carrier from ctx, or nil if the caller did not attach one.
+func OpenAIRequestContinuityStateFromContext(ctx context.Context) *OpenAIRequestContinuityState {
+	if ctx == nil {
+		return nil
+	}
+	state, _ := ctx.Value(openAIRequestContinuityStateCtxKey{}).(*OpenAIRequestContinuityState)
+	return state
+}
+
+// CaptureInitialStickyOnce records the pre-request sticky account ID on the first
+// selection attempt (before Attempt 1 writes anything to Redis sticky) and returns
+// the canonical initial sticky account ID for all attempts of this logical turn.
+func (st *OpenAIRequestContinuityState) CaptureInitialStickyOnce(prevStickyAccountID int64) int64 {
+	if st == nil {
+		return prevStickyAccountID
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if !st.initialStickyCaptured {
+		st.initialStickyAccountID = prevStickyAccountID
+		st.initialStickyCaptured = true
+	}
+	return st.initialStickyAccountID
+}
+
+// InitialStickyAccountID reports the captured pre-request sticky account ID and
+// whether it has already been captured.
+func (st *OpenAIRequestContinuityState) InitialStickyAccountID() (int64, bool) {
+	if st == nil {
+		return 0, false
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.initialStickyAccountID, st.initialStickyCaptured
+}
+
+// RecordTentativeSelection saves the latest candidate selection metadata so
+// completion recording can observe the winning attempt's workload and sticky status.
+func (st *OpenAIRequestContinuityState) RecordTentativeSelection(
+	accountID int64,
+	stickyHit bool,
+	workload OpenAIWorkloadProfile,
+	sessionHash string,
+) {
+	if st == nil {
+		return
+	}
+	st.mu.Lock()
+	st.lastSelectedAccountID = accountID
+	st.lastStickyHit = stickyHit
+	st.lastWorkload = workload
+	st.lastSessionHash = sessionHash
+	st.mu.Unlock()
+}
+
+// LastWorkload returns the workload profile from the most recent selection attempt.
+func (st *OpenAIRequestContinuityState) LastWorkload() OpenAIWorkloadProfile {
+	if st == nil {
+		return OpenAIWorkloadProfile{}
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.lastWorkload
+}
+
+// TryClaimLogicalRecord claims the single logical selection recording slot for this
+// request/turn. Returns true on the first call, false on subsequent calls.
+func (st *OpenAIRequestContinuityState) TryClaimLogicalRecord() bool {
+	if st == nil {
+		return false
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.recorded {
+		return false
+	}
+	st.recorded = true
+	return true
+}
+
+// AdvanceForNextTurnAfterFailover resets the logical recording state when a
+// multi-turn WebSocket connection fails over AFTER at least one turn already
+// completed on previousCompletedAccountID. If no turn has completed yet
+// (e.g. Turn 1 failed before succeeding), the original Turn-1 pre-request sticky
+// origin is preserved untouched.
+func (st *OpenAIRequestContinuityState) AdvanceForNextTurnAfterFailover(previousCompletedAccountID int64) {
+	if st == nil {
+		return
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if !st.recorded {
+		return
+	}
+	st.initialStickyAccountID = previousCompletedAccountID
+	st.initialStickyCaptured = true
+	st.lastSelectedAccountID = 0
+	st.lastStickyHit = false
+	st.recorded = false
+}
+
+// ClassifyOpenAIWorkload classifies an OpenAI (or Anthropic-on-OpenAI /v1/messages)
+// request payload using zero-copy gjson in a single top-level pass without
+// unmarshaling or mutating body.
+//
+// A request is classified as Heavy if ANY of the following holds:
+//  1. requireCompact == true
+//  2. previousResponseID (argument or payload field) is non-empty
+//  3. cfg.HeavyInputBytesThreshold > 0 && len(body) >= cfg.HeavyInputBytesThreshold
+//  4. cfg.HeavyToolsThreshold > 0 && len(tools) >= cfg.HeavyToolsThreshold
+//  5. Anthropic extended thinking enabled: thinking.type in {"enabled", "adaptive"}
+//     (or thinking.budget_tokens > 0 when not disabled)
+//  6. input contains any item with type "reasoning", "compaction",
+//     "compaction_summary", or "compaction_trigger"; OR Anthropic messages[].content[]
+//     contains any block with type "thinking" or "redacted_thinking"
+//     (deep array traversal is skipped when len(body) > 256 KiB to avoid scanning
+//     giant base64 image payloads when HeavyInputBytesThreshold == 0)
+//  7. reasoning.effort / reasoning_effort is "high" or "xhigh", OR Anthropic
+//     output_config.effort is "high" or "max", AND len(body) >= 4096
+//
+// Otherwise it is classified as Light.
+func ClassifyOpenAIWorkload(
+	body []byte,
+	cfg config.GatewayOpenAISessionContinuityConfig,
+	previousResponseID string,
+	requireCompact bool,
+) OpenAIWorkloadProfile {
+	profile := OpenAIWorkloadProfile{
+		Class:          OpenAIWorkloadLight,
+		InputBytes:     len(body),
+		RequireCompact: requireCompact,
+		Reason:         "light",
+	}
+
+	if requireCompact {
+		profile.Class = OpenAIWorkloadHeavy
+		profile.Reason = "require_compact"
+		return profile
+	}
+	if strings.TrimSpace(previousResponseID) != "" {
+		profile.Class = OpenAIWorkloadHeavy
+		profile.Reason = "previous_response_id"
+		return profile
+	}
+	if cfg.HeavyInputBytesThreshold > 0 && len(body) >= cfg.HeavyInputBytesThreshold {
+		profile.Class = OpenAIWorkloadHeavy
+		profile.Reason = "input_bytes"
+		return profile
+	}
+	if len(body) == 0 {
+		return profile
+	}
+
+	root := parseRawJSONView(body)
+	if !root.Exists() || !root.IsObject() {
+		return profile
+	}
+
+	type topLevelFields struct {
+		eventType        string
+		responseObj      gjson.Result
+		prevResponseID   gjson.Result
+		tools            gjson.Result
+		thinking         gjson.Result
+		reasoning        gjson.Result
+		reasoningEffort  gjson.Result
+		outputConfig     gjson.Result
+		input            gjson.Result
+		messages         gjson.Result
+	}
+	scanTopLevel := func(obj gjson.Result) topLevelFields {
+		var f topLevelFields
+		obj.ForEach(func(key, val gjson.Result) bool {
+			switch key.Str {
+			case "type":
+				f.eventType = val.String()
+			case "response":
+				f.responseObj = val
+			case "previous_response_id":
+				f.prevResponseID = val
+			case "tools":
+				f.tools = val
+			case "thinking":
+				f.thinking = val
+			case "reasoning":
+				f.reasoning = val
+			case "reasoning_effort":
+				f.reasoningEffort = val
+			case "output_config":
+				f.outputConfig = val
+			case "input":
+				f.input = val
+			case "messages":
+				f.messages = val
+			}
+			return true
+		})
+		return f
+	}
+
+	fields := scanTopLevel(root)
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(fields.eventType)), "response.") &&
+		fields.responseObj.Exists() && fields.responseObj.IsObject() {
+		fields = scanTopLevel(fields.responseObj)
+	}
+
+	if fields.prevResponseID.Exists() && strings.TrimSpace(fields.prevResponseID.String()) != "" {
+		profile.Class = OpenAIWorkloadHeavy
+		profile.Reason = "previous_response_id"
+		return profile
+	}
+
+	if fields.tools.IsArray() {
+		profile.ToolCount = int(fields.tools.Get("#").Int())
+		if cfg.HeavyToolsThreshold > 0 && profile.ToolCount >= cfg.HeavyToolsThreshold {
+			profile.Class = OpenAIWorkloadHeavy
+			profile.Reason = "tools"
+			return profile
+		}
+	}
+
+	if fields.thinking.Exists() && fields.thinking.IsObject() {
+		thinkingType := strings.ToLower(strings.TrimSpace(fields.thinking.Get("type").String()))
+		budgetTokens := fields.thinking.Get("budget_tokens")
+		if thinkingType == "adaptive" ||
+			(thinkingType == "enabled" && (!budgetTokens.Exists() || budgetTokens.Int() > 0)) ||
+			(thinkingType == "" && budgetTokens.Int() > 0) {
+			profile.Class = OpenAIWorkloadHeavy
+			profile.Reason = "thinking"
+			return profile
+		}
+	}
+
+	if len(body) <= defaultOpenAIMaxDeepScanBodyBytes {
+		if fields.input.Exists() {
+			checkInputItem := func(item gjson.Result) bool {
+				switch strings.ToLower(strings.TrimSpace(item.Get("type").String())) {
+				case "reasoning", "compaction", "compaction_summary", "compaction_trigger":
+					profile.HasReasoningOrComp = true
+					return true
+				}
+				return false
+			}
+			if fields.input.IsArray() {
+				fields.input.ForEach(func(_, item gjson.Result) bool {
+					return !checkInputItem(item)
+				})
+			} else if fields.input.IsObject() {
+				checkInputItem(fields.input)
+			}
+			if profile.HasReasoningOrComp {
+				profile.Class = OpenAIWorkloadHeavy
+				profile.Reason = "reasoning_history"
+				return profile
+			}
+		}
+
+		if fields.messages.IsArray() {
+			fields.messages.ForEach(func(_, msg gjson.Result) bool {
+				content := msg.Get("content")
+				if content.IsArray() {
+					content.ForEach(func(_, block gjson.Result) bool {
+						switch strings.ToLower(strings.TrimSpace(block.Get("type").String())) {
+						case "thinking", "redacted_thinking":
+							profile.HasReasoningOrComp = true
+							return false
+						}
+						return true
+					})
+				}
+				return !profile.HasReasoningOrComp
+			})
+			if profile.HasReasoningOrComp {
+				profile.Class = OpenAIWorkloadHeavy
+				profile.Reason = "reasoning_history"
+				return profile
+			}
+		}
+	}
+
+	if len(body) >= defaultOpenAIHighReasoningMinBytes {
+		effort := ""
+		if fields.reasoning.Exists() && fields.reasoning.IsObject() {
+			effort = strings.ToLower(strings.TrimSpace(fields.reasoning.Get("effort").String()))
+		}
+		if effort == "" && fields.reasoningEffort.Exists() {
+			effort = strings.ToLower(strings.TrimSpace(fields.reasoningEffort.String()))
+		}
+		if effort == "high" || effort == "xhigh" {
+			profile.Class = OpenAIWorkloadHeavy
+			profile.Reason = "high_reasoning_effort"
+			return profile
+		}
+		if fields.outputConfig.Exists() && fields.outputConfig.IsObject() {
+			outEffort := strings.ToLower(strings.TrimSpace(fields.outputConfig.Get("effort").String()))
+			if outEffort == "high" || outEffort == "max" {
+				profile.Class = OpenAIWorkloadHeavy
+				profile.Reason = "high_reasoning_effort"
+				return profile
+			}
+		}
+	}
+
+	return profile
+}
+
+// openAIQuotaDrainStatus evaluates the dual-watermark soft-drain status for an OpenAI
+// account. API Key accounts, non-OpenAI accounts, stale/reset/missing 5h snapshots,
+// disabled soft-drain thresholds, and accounts where hardStop5h <= softDrain5h return
+// (false, 0, false).
+func openAIQuotaDrainStatus(
+	ctx context.Context,
+	account *Account,
+	softDrain5h float64,
+	now time.Time,
+) (draining bool, util5h float64, has5h bool) {
+	if account == nil || !account.IsOpenAIOAuthLike() || len(account.Extra) == 0 {
+		return false, 0, false
+	}
+	if math.IsNaN(softDrain5h) || math.IsInf(softDrain5h, 0) || softDrain5h <= 0 || softDrain5h >= 1 {
+		return false, 0, false
+	}
+	if !resolveAccountExtraBool(account.Extra, "auto_pause_5h_disabled") {
+		hardStop5h, _ := resolveOpenAIQuotaAutoPauseThresholds(ctx, account)
+		if hardStop5h > 0 && hardStop5h <= softDrain5h {
+			return false, 0, false
+		}
+	}
+	if openAICodexSnapshotStaleForPause(account.Extra, now) && !openAIQuotaWindowResetPending(account.Extra, "5h", now) {
+		return false, 0, false
+	}
+	window5h, _ := openAICanonicalQuotaWindows(account.Extra, now)
+	if !window5h.hasUsed || window5h.reset {
+		return false, 0, false
+	}
+	util5h = clamp01(window5h.usedPercent / 100.0)
+	return util5h >= softDrain5h, util5h, true
+}
+
+// GatewayActiveHeavySessionStore reserves an optional multi-replica extension hook
+// (e.g. Redis ZSET backing in Milestone 2) without changing GatewayCache.
+type GatewayActiveHeavySessionStore interface {
+	TouchActiveHeavySession(ctx context.Context, accountID int64, sessionHash string, ttl time.Duration, now time.Time) error
+	CountActiveHeavySessionsExcluding(ctx context.Context, accountID int64, selfSessionHash string, now time.Time) (int, error)
+}
+
+// openAIActiveHeavySessionTracker tracks distinct active heavy sticky sessions per
+// account with bounded memory, sliding TTL expiry, and a reverse index so moving a
+// session to a new account immediately releases its prior account slot.
+type openAIActiveHeavySessionTracker struct {
+	mu                    sync.RWMutex
+	maxAccounts           int
+	maxSessionsPerAccount int
+	accounts              map[int64]map[string]int64 // accountID -> sessionHash -> expiresAtUnixNano
+	sessionAccount        map[string]int64           // reverse index: sessionHash -> current accountID
+}
+
+func newOpenAIActiveHeavySessionTracker(maxAccounts, maxSessionsPerAccount int) *openAIActiveHeavySessionTracker {
+	if maxAccounts <= 0 {
+		maxAccounts = defaultOpenAIHeavyTrackerMaxAccounts
+	}
+	if maxSessionsPerAccount <= 0 {
+		maxSessionsPerAccount = defaultOpenAIHeavyTrackerMaxSessionsPerAccount
+	}
+	return &openAIActiveHeavySessionTracker{
+		maxAccounts:           maxAccounts,
+		maxSessionsPerAccount: maxSessionsPerAccount,
+		accounts:              make(map[int64]map[string]int64),
+		sessionAccount:        make(map[string]int64),
+	}
+}
+
+func (t *openAIActiveHeavySessionTracker) deleteFromAccountLocked(accountID int64, sessionHash string) {
+	if sessions := t.accounts[accountID]; len(sessions) > 0 {
+		delete(sessions, sessionHash)
+		if len(sessions) == 0 {
+			delete(t.accounts, accountID)
+		}
+	}
+	if owner, ok := t.sessionAccount[sessionHash]; ok && owner == accountID {
+		delete(t.sessionAccount, sessionHash)
+	}
+}
+
+// Touch records or refreshes (accountID, sessionHash) with a sliding TTL.
+// If sessionHash was previously tracked on a different account, that old slot is
+// atomically released before inserting into accountID.
+func (t *openAIActiveHeavySessionTracker) Touch(accountID int64, sessionHash string, ttl time.Duration, now time.Time) {
+	if t == nil || accountID <= 0 || ttl <= 0 {
+		return
+	}
+	sessionHash = strings.TrimSpace(sessionHash)
+	if sessionHash == "" {
+		return
+	}
+	nowNano := now.UnixNano()
+	expiresAt := now.Add(ttl).UnixNano()
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	if oldAccID, ok := t.sessionAccount[sessionHash]; ok && oldAccID != accountID {
+		t.deleteFromAccountLocked(oldAccID, sessionHash)
+	}
+
+	sessions := t.accounts[accountID]
+	if sessions == nil {
+		if len(t.accounts) >= t.maxAccounts {
+			t.sweepExpiredLocked(nowNano)
+		}
+		if len(t.accounts) >= t.maxAccounts {
+			t.evictOldestAccountLocked()
+		}
+		sessions = make(map[string]int64, 4)
+		t.accounts[accountID] = sessions
+	}
+
+	if _, exists := sessions[sessionHash]; !exists && len(sessions) >= t.maxSessionsPerAccount {
+		for hash, exp := range sessions {
+			if exp <= nowNano {
+				delete(sessions, hash)
+				if owner, ok := t.sessionAccount[hash]; ok && owner == accountID {
+					delete(t.sessionAccount, hash)
+				}
+			}
+		}
+		if len(sessions) >= t.maxSessionsPerAccount {
+			var oldestHash string
+			var oldestExp int64
+			first := true
+			for hash, exp := range sessions {
+				if first || exp < oldestExp {
+					oldestHash = hash
+					oldestExp = exp
+					first = false
+				}
+			}
+			if !first {
+				delete(sessions, oldestHash)
+				if owner, ok := t.sessionAccount[oldestHash]; ok && owner == accountID {
+					delete(t.sessionAccount, oldestHash)
+				}
+			}
+		}
+	}
+
+	sessions[sessionHash] = expiresAt
+	t.sessionAccount[sessionHash] = accountID
+}
+
+// Delete removes sessionHash from accountID (e.g. when a session switches to another account).
+func (t *openAIActiveHeavySessionTracker) Delete(accountID int64, sessionHash string) {
+	if t == nil || accountID <= 0 {
+		return
+	}
+	sessionHash = strings.TrimSpace(sessionHash)
+	if sessionHash == "" {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.deleteFromAccountLocked(accountID, sessionHash)
+}
+
+// ReleaseOtherAccount removes sessionHash from any previously tracked account
+// other than currentAccountID (preserving a Heavy slot if the session stayed on
+// currentAccountID during a Light turn, while releasing it immediately on switch).
+func (t *openAIActiveHeavySessionTracker) ReleaseOtherAccount(currentAccountID int64, sessionHash string) {
+	if t == nil {
+		return
+	}
+	sessionHash = strings.TrimSpace(sessionHash)
+	if sessionHash == "" {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if oldAccID, ok := t.sessionAccount[sessionHash]; ok && oldAccID != currentAccountID {
+		t.deleteFromAccountLocked(oldAccID, sessionHash)
+	}
+}
+
+// RefreshIfTracked extends the sliding TTL for (accountID, sessionHash) only if
+// the session is currently actively tracked on accountID.
+func (t *openAIActiveHeavySessionTracker) RefreshIfTracked(accountID int64, sessionHash string, ttl time.Duration, now time.Time) bool {
+	if t == nil || accountID <= 0 || ttl <= 0 {
+		return false
+	}
+	sessionHash = strings.TrimSpace(sessionHash)
+	if sessionHash == "" {
+		return false
+	}
+	nowNano := now.UnixNano()
+	expiresAt := now.Add(ttl).UnixNano()
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	sessions := t.accounts[accountID]
+	if exp, ok := sessions[sessionHash]; ok && exp > nowNano {
+		sessions[sessionHash] = expiresAt
+		t.sessionAccount[sessionHash] = accountID
+		return true
+	}
+	return false
+}
+
+func (t *openAIActiveHeavySessionTracker) sweepExpiredLocked(nowNano int64) {
+	for accountID, sessions := range t.accounts {
+		for hash, exp := range sessions {
+			if exp <= nowNano {
+				delete(sessions, hash)
+				if owner, ok := t.sessionAccount[hash]; ok && owner == accountID {
+					delete(t.sessionAccount, hash)
+				}
+			}
+		}
+		if len(sessions) == 0 {
+			delete(t.accounts, accountID)
+		}
+	}
+}
+
+func (t *openAIActiveHeavySessionTracker) evictOldestAccountLocked() {
+	var victimID int64
+	var victimMaxExp int64
+	first := true
+	for accountID, sessions := range t.accounts {
+		var maxExp int64
+		for _, exp := range sessions {
+			if exp > maxExp {
+				maxExp = exp
+			}
+		}
+		if first || maxExp < victimMaxExp {
+			victimID = accountID
+			victimMaxExp = maxExp
+			first = false
+		}
+	}
+	if !first {
+		for hash := range t.accounts[victimID] {
+			if owner, ok := t.sessionAccount[hash]; ok && owner == victimID {
+				delete(t.sessionAccount, hash)
+			}
+		}
+		delete(t.accounts, victimID)
+	}
+}
+
+// CountExcluding returns the count of non-expired heavy sessions on accountID
+// excluding selfSessionHash so a session never double-counts itself.
+func (t *openAIActiveHeavySessionTracker) CountExcluding(accountID int64, selfSessionHash string, now time.Time) int {
+	if t == nil || accountID <= 0 {
+		return 0
+	}
+	self := strings.TrimSpace(selfSessionHash)
+	nowNano := now.UnixNano()
+
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+
+	sessions := t.accounts[accountID]
+	if len(sessions) == 0 {
+		return 0
+	}
+	count := 0
+	for hash, exp := range sessions {
+		if exp > nowNano && (self == "" || hash != self) {
+			count++
+		}
+	}
+	return count
+}
+
+// SnapshotActiveCounts returns the number of accounts with active heavy sessions
+// and total active heavy session slots at now.
+func (t *openAIActiveHeavySessionTracker) SnapshotActiveCounts(now time.Time) (trackedAccounts, activeHeavySessions int) {
+	if t == nil {
+		return 0, 0
+	}
+	nowNano := now.UnixNano()
+
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+
+	for _, sessions := range t.accounts {
+		active := 0
+		for _, exp := range sessions {
+			if exp > nowNano {
+				active++
+			}
+		}
+		if active > 0 {
+			trackedAccounts++
+			activeHeavySessions += active
+		}
+	}
+	return trackedAccounts, activeHeavySessions
+}
+
+type openAISessionContinuityCandidateMeta struct {
+	priority    int
+	tier        int
+	draining    bool
+	util5h      float64
+	activeHeavy int
+}
+
+// openAISessionContinuityTier computes the continuity tier and metadata for one
+// candidate account:
+//   - Heavy: 0 = Fresh Runway, 1 = Fresh but Busy, 2 = Draining Overflow
+//   - Light: 0 = Drain Harvester, 1 = Fresh Fallback
+func openAISessionContinuityTier(
+	ctx context.Context,
+	account *Account,
+	workloadClass OpenAIWorkloadClass,
+	selfSessionHash string,
+	softDrain5h float64,
+	maxActiveHeavy int,
+	tracker *openAIActiveHeavySessionTracker,
+	now time.Time,
+) openAISessionContinuityCandidateMeta {
+	draining, util5h, _ := openAIQuotaDrainStatus(ctx, account, softDrain5h, now)
+	activeHeavy := 0
+	if tracker != nil && account != nil {
+		activeHeavy = tracker.CountExcluding(account.ID, selfSessionHash, now)
+	}
+	meta := openAISessionContinuityCandidateMeta{
+		priority:    openAIAccountSchedulingPriority(account),
+		draining:    draining,
+		util5h:      util5h,
+		activeHeavy: activeHeavy,
+	}
+	switch workloadClass {
+	case OpenAIWorkloadHeavy:
+		if draining {
+			meta.tier = openAIContinuityTierHeavyDraining
+		} else if maxActiveHeavy > 0 && activeHeavy >= maxActiveHeavy {
+			meta.tier = openAIContinuityTierHeavyFreshBusy
+		} else {
+			meta.tier = openAIContinuityTierHeavyFreshRunway
+		}
+	case OpenAIWorkloadLight:
+		if draining {
+			meta.tier = openAIContinuityTierLightDraining
+		} else {
+			meta.tier = openAIContinuityTierLightFresh
+		}
+	default:
+		meta.tier = 0
+	}
+	return meta
+}
+
+func isContinuityMetaBetter(
+	a, b openAISessionContinuityCandidateMeta,
+	workloadClass OpenAIWorkloadClass,
+) (decided bool, aBetter bool) {
+	if a.priority != b.priority {
+		return true, a.priority < b.priority
+	}
+	if a.tier != b.tier {
+		return true, a.tier < b.tier
+	}
+	if workloadClass == OpenAIWorkloadHeavy && a.tier == openAIContinuityTierHeavyDraining {
+		if a.util5h != b.util5h {
+			return true, a.util5h < b.util5h
+		}
+		if a.activeHeavy != b.activeHeavy {
+			return true, a.activeHeavy < b.activeHeavy
+		}
+	}
+	return false, false
+}
+
+// reorderAccountsBySessionContinuity stably reorders accounts by (Priority, ContinuityTier)
+// while strictly preserving priority bands and existing tie-break order within each band.
+func reorderAccountsBySessionContinuity(
+	ctx context.Context,
+	accounts []*Account,
+	workloadClass OpenAIWorkloadClass,
+	selfSessionHash string,
+	cfg config.GatewayOpenAISessionContinuityConfig,
+	tracker *openAIActiveHeavySessionTracker,
+	now time.Time,
+) {
+	if !cfg.Enabled || workloadClass == OpenAIWorkloadUnknown || len(accounts) <= 1 {
+		return
+	}
+	type item struct {
+		account *Account
+		meta    openAISessionContinuityCandidateMeta
+	}
+	items := make([]item, len(accounts))
+	for i, acc := range accounts {
+		items[i] = item{
+			account: acc,
+			meta: openAISessionContinuityTier(
+				ctx, acc, workloadClass, selfSessionHash,
+				cfg.SoftDrain5hThreshold, cfg.MaxActiveHeavySessions, tracker, now,
+			),
+		}
+	}
+	sort.SliceStable(items, func(i, j int) bool {
+		if decided, better := isContinuityMetaBetter(items[i].meta, items[j].meta, workloadClass); decided {
+			return better
+		}
+		return false
+	})
+	for i := range items {
+		accounts[i] = items[i].account
+	}
+}
+
+// reorderAccountWithLoadBySessionContinuity stably reorders legacy load-aware candidates
+// by (Priority, ContinuityTier) while strictly preserving priority bands and existing
+// load/LRU/shuffle order within each tier.
+func reorderAccountWithLoadBySessionContinuity(
+	ctx context.Context,
+	candidates []accountWithLoad,
+	workloadClass OpenAIWorkloadClass,
+	selfSessionHash string,
+	cfg config.GatewayOpenAISessionContinuityConfig,
+	tracker *openAIActiveHeavySessionTracker,
+	now time.Time,
+) {
+	if !cfg.Enabled || workloadClass == OpenAIWorkloadUnknown || len(candidates) <= 1 {
+		return
+	}
+	type item struct {
+		candidate accountWithLoad
+		meta      openAISessionContinuityCandidateMeta
+	}
+	items := make([]item, len(candidates))
+	for i, cand := range candidates {
+		items[i] = item{
+			candidate: cand,
+			meta: openAISessionContinuityTier(
+				ctx, cand.account, workloadClass, selfSessionHash,
+				cfg.SoftDrain5hThreshold, cfg.MaxActiveHeavySessions, tracker, now,
+			),
+		}
+	}
+	sort.SliceStable(items, func(i, j int) bool {
+		if decided, better := isContinuityMetaBetter(items[i].meta, items[j].meta, workloadClass); decided {
+			return better
+		}
+		return false
+	})
+	for i := range items {
+		candidates[i] = items[i].candidate
+	}
+}
+
+// buildContinuityOpenAISelectionOrder constructs the priority-band-preserving,
+// continuity-tiered selection order for the advanced scheduler.
+func buildContinuityOpenAISelectionOrder(
+	ctx context.Context,
+	pool []openAIAccountCandidateScore,
+	req OpenAIAccountScheduleRequest,
+	plan openAIAccountLoadPlan,
+	cfg config.GatewayOpenAISessionContinuityConfig,
+	tracker *openAIActiveHeavySessionTracker,
+	now time.Time,
+) []openAIAccountCandidateScore {
+	if len(pool) == 0 || plan.topK <= 0 {
+		return nil
+	}
+
+	var stickyLead []openAIAccountCandidateScore
+	remaining := pool
+	if req.StickyWeighted && (req.StickyPreviousAccountID > 0 || req.StickyAccountID > 0) {
+		poolTopK := plan.topK
+		if poolTopK > len(pool) {
+			poolTopK = len(pool)
+		}
+		topKRanked := selectTopKOpenAICandidates(pool, poolTopK)
+		stickySeen := make(map[int64]struct{}, 2)
+		for _, stickyID := range []int64{req.StickyPreviousAccountID, req.StickyAccountID} {
+			if stickyID <= 0 {
+				continue
+			}
+			if _, dup := stickySeen[stickyID]; dup {
+				continue
+			}
+			for _, cand := range topKRanked {
+				if cand.account != nil && cand.account.ID == stickyID {
+					stickyLead = append(stickyLead, cand)
+					stickySeen[stickyID] = struct{}{}
+					break
+				}
+			}
+		}
+		if len(stickyLead) > 0 {
+			remaining = make([]openAIAccountCandidateScore, 0, len(pool)-len(stickyLead))
+			for _, cand := range pool {
+				if cand.account != nil {
+					if _, isSticky := stickySeen[cand.account.ID]; isSticky {
+						continue
+					}
+				}
+				remaining = append(remaining, cand)
+			}
+		}
+	}
+
+	type annotated struct {
+		candidate openAIAccountCandidateScore
+		meta      openAISessionContinuityCandidateMeta
+	}
+	items := make([]annotated, len(remaining))
+	for i, cand := range remaining {
+		items[i] = annotated{
+			candidate: cand,
+			meta: openAISessionContinuityTier(
+				ctx, cand.account, req.Workload.Class, req.SessionHash,
+				cfg.SoftDrain5hThreshold, cfg.MaxActiveHeavySessions, tracker, now,
+			),
+		}
+	}
+
+	sort.SliceStable(items, func(i, j int) bool {
+		if items[i].meta.priority != items[j].meta.priority {
+			return items[i].meta.priority < items[j].meta.priority
+		}
+		return items[i].meta.tier < items[j].meta.tier
+	})
+
+	out := make([]openAIAccountCandidateScore, 0, len(pool))
+	out = append(out, stickyLead...)
+
+	for start := 0; start < len(items); {
+		end := start + 1
+		for end < len(items) &&
+			items[end].meta.priority == items[start].meta.priority &&
+			items[end].meta.tier == items[start].meta.tier {
+			end++
+		}
+		group := items[start:end]
+		if req.Workload.Class == OpenAIWorkloadHeavy && group[0].meta.tier == openAIContinuityTierHeavyDraining {
+			sort.SliceStable(group, func(i, j int) bool {
+				if group[i].meta.util5h != group[j].meta.util5h {
+					return group[i].meta.util5h < group[j].meta.util5h
+				}
+				if group[i].meta.activeHeavy != group[j].meta.activeHeavy {
+					return group[i].meta.activeHeavy < group[j].meta.activeHeavy
+				}
+				return isOpenAIAccountCandidateBetter(group[i].candidate, group[j].candidate)
+			})
+			for _, g := range group {
+				out = append(out, g.candidate)
+			}
+		} else {
+			bucket := make([]openAIAccountCandidateScore, len(group))
+			for i, g := range group {
+				bucket[i] = g.candidate
+			}
+			groupTopK := plan.topK
+			if groupTopK > len(bucket) {
+				groupTopK = len(bucket)
+			}
+			ranked := selectTopKOpenAICandidates(bucket, groupTopK)
+			primary := buildOpenAIWeightedSelectionOrder(ranked, req)
+			out = append(out, primary...)
+			if groupTopK < len(bucket) {
+				selected := make(map[int64]struct{}, len(primary))
+				for _, c := range primary {
+					if c.account != nil {
+						selected[c.account.ID] = struct{}{}
+					}
+				}
+				overflow := make([]openAIAccountCandidateScore, 0, len(bucket)-len(primary))
+				for _, c := range bucket {
+					if c.account != nil {
+						if _, ok := selected[c.account.ID]; !ok {
+							overflow = append(overflow, c)
+						}
+					}
+				}
+				sort.Slice(overflow, func(i, j int) bool {
+					return isOpenAIAccountCandidateBetter(overflow[i], overflow[j])
+				})
+				out = append(out, overflow...)
+			}
+		}
+		start = end
+	}
+
+	return out
+}
+
+// OpenAISessionContinuityMetricsSnapshot is the read-only observability snapshot
+// exposed by GET /api/v1/admin/ops/openai-scheduler/continuity.
+type OpenAISessionContinuityMetricsSnapshot struct {
+	Enabled                  bool    `json:"enabled"`
+	SoftDrain5hThreshold     float64 `json:"soft_drain_5h_threshold"`
+	MaxActiveHeavySessions   int     `json:"max_active_heavy_sessions"`
+	HeavySessionTTLSeconds   int     `json:"heavy_session_ttl_seconds"`
+	HeavyInputBytesThreshold int     `json:"heavy_input_bytes_threshold"`
+	HeavyToolsThreshold      int     `json:"heavy_tools_threshold"`
+
+	TotalOpenAISelections   int64   `json:"total_openai_selections"`
+	ExistingStickyAttempts  int64   `json:"existing_sticky_attempts"`
+	MidwaySwitchTotal       int64   `json:"midway_switch_total"`
+	FailoverSwitchTotal     int64   `json:"failover_switch_total"`
+	SessionMidwaySwitchRate float64 `json:"session_midway_switch_rate"`
+
+	CacheColdStartTokensOnSwitch int64 `json:"cache_cold_start_tokens_on_switch"`
+	SwitchObservedResponses      int64 `json:"switch_observed_responses"`
+
+	EncryptedStripEventsTotal int64   `json:"encrypted_strip_events_total"`
+	EncryptedStripItemsTotal  int64   `json:"encrypted_strip_items_total"`
+	EncryptedContentStripRate float64 `json:"encrypted_content_strip_rate"`
+
+	DrainSelectLightTotal         int64 `json:"drain_select_light_total"`
+	DrainSelectStickyTotal        int64 `json:"drain_select_sticky_total"`
+	DrainSelectHeavyFallbackTotal int64 `json:"drain_select_heavy_fallback_total"`
+	DrainCompletedTokens          int64 `json:"drain_completed_tokens"`
+
+	HeavyRequestsTotal   int64 `json:"heavy_requests_total"`
+	LightRequestsTotal   int64 `json:"light_requests_total"`
+	TrackedHeavyAccounts int   `json:"tracked_heavy_accounts"`
+	ActiveHeavySessions  int   `json:"active_heavy_sessions"`
+}
+
+// DefaultOpenAISessionContinuityMetricsSnapshot returns a zero-traffic snapshot
+// populated with default configuration values.
+func DefaultOpenAISessionContinuityMetricsSnapshot() OpenAISessionContinuityMetricsSnapshot {
+	cfg := DefaultOpenAISessionContinuityConfig()
+	return OpenAISessionContinuityMetricsSnapshot{
+		Enabled:                  cfg.Enabled,
+		SoftDrain5hThreshold:     cfg.SoftDrain5hThreshold,
+		MaxActiveHeavySessions:   cfg.MaxActiveHeavySessions,
+		HeavySessionTTLSeconds:   cfg.HeavySessionTTLSeconds,
+		HeavyInputBytesThreshold: cfg.HeavyInputBytesThreshold,
+		HeavyToolsThreshold:      cfg.HeavyToolsThreshold,
+	}
+}
+
+// RenderPrometheus renders the snapshot in Prometheus text exposition format (0.0.4)
+// using only Go stdlib (no external Prometheus dependency).
+func (s OpenAISessionContinuityMetricsSnapshot) RenderPrometheus() string {
+	var b strings.Builder
+	b.Grow(2048)
+
+	enabledVal := 0
+	if s.Enabled {
+		enabledVal = 1
+	}
+
+	writeGaugeInt := func(name, help string, value int64) {
+		fmt.Fprintf(&b, "# HELP %s %s\n# TYPE %s gauge\n%s %d\n", name, help, name, name, value)
+	}
+	writeGaugeFloat := func(name, help string, value float64) {
+		if math.IsNaN(value) || math.IsInf(value, 0) {
+			value = 0
+		}
+		fmt.Fprintf(&b, "# HELP %s %s\n# TYPE %s gauge\n%s %s\n", name, help, name, name, strconv.FormatFloat(value, 'f', -1, 64))
+	}
+	writeCounterInt := func(name, help string, value int64) {
+		fmt.Fprintf(&b, "# HELP %s %s\n# TYPE %s counter\n%s %d\n", name, help, name, name, value)
+	}
+
+	writeGaugeInt("sub2api_openai_session_continuity_enabled", "Whether OpenAI session-continuity scheduling is enabled (1=enabled, 0=passive baseline).", int64(enabledVal))
+	writeGaugeFloat("sub2api_openai_session_continuity_soft_drain_5h_threshold", "Configured 5h soft-drain watermark ratio [0, 1].", s.SoftDrain5hThreshold)
+	writeGaugeInt("sub2api_openai_session_continuity_max_active_heavy_sessions", "Configured soft cap of active heavy sessions per account.", int64(s.MaxActiveHeavySessions))
+
+	writeCounterInt("sub2api_openai_session_continuity_selections_total", "Total successful OpenAI account selections observed.", s.TotalOpenAISelections)
+	writeCounterInt("sub2api_openai_session_continuity_existing_sticky_attempts_total", "Total OpenAI account selections with a prior sticky account.", s.ExistingStickyAttempts)
+	writeCounterInt("sub2api_openai_session_continuity_midway_switch_total", "Total mid-session account switches where selected account differed from prior sticky account.", s.MidwaySwitchTotal)
+	writeCounterInt("sub2api_openai_session_continuity_failover_switch_total", "Total upstream failover account switches recorded.", s.FailoverSwitchTotal)
+	writeGaugeFloat("sub2api_openai_session_continuity_session_midway_switch_rate", "Ratio of midway_switch_total to existing_sticky_attempts.", s.SessionMidwaySwitchRate)
+
+	writeCounterInt("sub2api_openai_session_continuity_cache_cold_start_tokens_on_switch_total", "Cumulative uncached input tokens (input_tokens - cache_read_input_tokens) on switched turns.", s.CacheColdStartTokensOnSwitch)
+	writeCounterInt("sub2api_openai_session_continuity_switch_observed_responses_total", "Total completed responses observed on switched turns.", s.SwitchObservedResponses)
+
+	writeCounterInt("sub2api_openai_session_continuity_encrypted_strip_events_total", "Total encrypted reasoning/compaction strip events.", s.EncryptedStripEventsTotal)
+	writeCounterInt("sub2api_openai_session_continuity_encrypted_strip_items_total", "Total encrypted reasoning/compaction items stripped.", s.EncryptedStripItemsTotal)
+	writeGaugeFloat("sub2api_openai_session_continuity_encrypted_content_strip_rate", "Ratio of encrypted_strip_events_total to total_openai_selections.", s.EncryptedContentStripRate)
+
+	fmt.Fprintf(&b, "# HELP sub2api_openai_session_continuity_drain_select_total Total selections targeting draining OpenAI OAuth accounts by kind.\n")
+	fmt.Fprintf(&b, "# TYPE sub2api_openai_session_continuity_drain_select_total counter\n")
+	fmt.Fprintf(&b, "sub2api_openai_session_continuity_drain_select_total{kind=\"light\"} %d\n", s.DrainSelectLightTotal)
+	fmt.Fprintf(&b, "sub2api_openai_session_continuity_drain_select_total{kind=\"sticky\"} %d\n", s.DrainSelectStickyTotal)
+	fmt.Fprintf(&b, "sub2api_openai_session_continuity_drain_select_total{kind=\"heavy_fallback\"} %d\n", s.DrainSelectHeavyFallbackTotal)
+	writeCounterInt("sub2api_openai_session_continuity_drain_completed_tokens_total", "Cumulative input+output tokens completed on draining accounts.", s.DrainCompletedTokens)
+
+	fmt.Fprintf(&b, "# HELP sub2api_openai_session_continuity_workload_requests_total Total OpenAI selections classified by workload class.\n")
+	fmt.Fprintf(&b, "# TYPE sub2api_openai_session_continuity_workload_requests_total counter\n")
+	fmt.Fprintf(&b, "sub2api_openai_session_continuity_workload_requests_total{class=\"heavy\"} %d\n", s.HeavyRequestsTotal)
+	fmt.Fprintf(&b, "sub2api_openai_session_continuity_workload_requests_total{class=\"light\"} %d\n", s.LightRequestsTotal)
+
+	writeGaugeInt("sub2api_openai_session_continuity_tracked_heavy_accounts", "Current number of accounts holding at least one active heavy session slot.", int64(s.TrackedHeavyAccounts))
+	writeGaugeInt("sub2api_openai_session_continuity_active_heavy_sessions", "Current total number of active heavy session slots tracked.", int64(s.ActiveHeavySessions))
+
+	return b.String()
+}
+
+type openAISessionContinuityCoordinator struct {
+	tracker *openAIActiveHeavySessionTracker
+
+	totalOpenAISelections        atomic.Int64
+	existingStickyAttempts       atomic.Int64
+	midwaySwitchTotal            atomic.Int64
+	failoverSwitchTotal          atomic.Int64
+	cacheColdStartTokensOnSwitch atomic.Int64
+	switchObservedResponses      atomic.Int64
+	encryptedStripEventsTotal    atomic.Int64
+	encryptedStripItemsTotal     atomic.Int64
+	drainSelectLightTotal        atomic.Int64
+	drainSelectStickyTotal       atomic.Int64
+	drainSelectHeavyFallback     atomic.Int64
+	drainCompletedTokens         atomic.Int64
+	heavyRequestsTotal           atomic.Int64
+	lightRequestsTotal           atomic.Int64
+}
+
+func newOpenAISessionContinuityCoordinator() *openAISessionContinuityCoordinator {
+	return &openAISessionContinuityCoordinator{
+		tracker: newOpenAIActiveHeavySessionTracker(
+			defaultOpenAIHeavyTrackerMaxAccounts,
+			defaultOpenAIHeavyTrackerMaxSessionsPerAccount,
+		),
+	}
+}
+
+func heavySessionTTLFromConfig(cfg config.GatewayOpenAISessionContinuityConfig) time.Duration {
+	if cfg.HeavySessionTTLSeconds > 0 {
+		return time.Duration(cfg.HeavySessionTTLSeconds) * time.Second
+	}
+	return time.Duration(defaultOpenAIHeavySessionTTLSeconds) * time.Second
+}
+
+func (c *openAISessionContinuityCoordinator) touchHeavySession(
+	accountID int64,
+	sessionHash string,
+	cfg config.GatewayOpenAISessionContinuityConfig,
+	now time.Time,
+) {
+	if c == nil || c.tracker == nil || accountID <= 0 || strings.TrimSpace(sessionHash) == "" {
+		return
+	}
+	c.tracker.Touch(accountID, sessionHash, heavySessionTTLFromConfig(cfg), now)
+}
+
+func (c *openAISessionContinuityCoordinator) recordFailoverSwitch() {
+	if c == nil {
+		return
+	}
+	c.failoverSwitchTotal.Add(1)
+}
+
+func (c *openAISessionContinuityCoordinator) recordSwitchColdStartTokens(uncachedInputTokens int64) {
+	if c == nil {
+		return
+	}
+	if uncachedInputTokens < 0 {
+		uncachedInputTokens = 0
+	}
+	c.cacheColdStartTokensOnSwitch.Add(uncachedInputTokens)
+	c.switchObservedResponses.Add(1)
+}
+
+func (c *openAISessionContinuityCoordinator) recordEncryptedStrip(itemsStripped int) {
+	if c == nil || itemsStripped <= 0 {
+		return
+	}
+	c.encryptedStripEventsTotal.Add(1)
+	c.encryptedStripItemsTotal.Add(int64(itemsStripped))
+}
+
+func (c *openAISessionContinuityCoordinator) recordDrainTokens(totalTokens int64) {
+	if c == nil || totalTokens <= 0 {
+		return
+	}
+	c.drainCompletedTokens.Add(totalTokens)
+}
+
+func (c *openAISessionContinuityCoordinator) updateTrackerForSelection(
+	prevStickyAccountID int64,
+	selectedAccount *Account,
+	midwaySwitch bool,
+	workload OpenAIWorkloadProfile,
+	sessionHash string,
+	cfg config.GatewayOpenAISessionContinuityConfig,
+	now time.Time,
+) {
+	if c == nil || c.tracker == nil || selectedAccount == nil || !selectedAccount.IsOpenAI() {
+		return
+	}
+	trimmedSession := strings.TrimSpace(sessionHash)
+	if trimmedSession == "" {
+		return
+	}
+	if midwaySwitch && prevStickyAccountID > 0 {
+		c.tracker.Delete(prevStickyAccountID, trimmedSession)
+	}
+	if workload.Class == OpenAIWorkloadHeavy {
+		c.touchHeavySession(selectedAccount.ID, trimmedSession, cfg, now)
+	} else {
+		c.tracker.ReleaseOtherAccount(selectedAccount.ID, trimmedSession)
+	}
+}
+
+func (c *openAISessionContinuityCoordinator) recordSelectionCounters(
+	prevStickyAccountID int64,
+	selectedAccountID int64,
+	stickyHit bool,
+	draining bool,
+	workloadClass OpenAIWorkloadClass,
+) (midwaySwitch bool) {
+	if c == nil || selectedAccountID <= 0 || workloadClass == OpenAIWorkloadUnknown {
+		return false
+	}
+
+	c.totalOpenAISelections.Add(1)
+	switch workloadClass {
+	case OpenAIWorkloadHeavy:
+		c.heavyRequestsTotal.Add(1)
+	case OpenAIWorkloadLight:
+		c.lightRequestsTotal.Add(1)
+	}
+
+	if prevStickyAccountID > 0 {
+		c.existingStickyAttempts.Add(1)
+		if selectedAccountID != prevStickyAccountID {
+			midwaySwitch = true
+			c.midwaySwitchTotal.Add(1)
+		}
+	}
+
+	if draining {
+		if stickyHit {
+			c.drainSelectStickyTotal.Add(1)
+		} else if workloadClass == OpenAIWorkloadLight {
+			c.drainSelectLightTotal.Add(1)
+		} else if workloadClass == OpenAIWorkloadHeavy {
+			c.drainSelectHeavyFallback.Add(1)
+		}
+	}
+
+	return midwaySwitch
+}
+
+func (c *openAISessionContinuityCoordinator) recordSelection(
+	ctx context.Context,
+	prevStickyAccountID int64,
+	selectedAccount *Account,
+	stickyHit bool,
+	workload OpenAIWorkloadProfile,
+	sessionHash string,
+	cfg config.GatewayOpenAISessionContinuityConfig,
+	now time.Time,
+) (midwaySwitch bool, draining bool) {
+	if c == nil || selectedAccount == nil || !selectedAccount.IsOpenAI() || workload.Class == OpenAIWorkloadUnknown {
+		return false, false
+	}
+
+	draining, _, _ = openAIQuotaDrainStatus(ctx, selectedAccount, cfg.SoftDrain5hThreshold, now)
+	midwaySwitch = c.recordSelectionCounters(prevStickyAccountID, selectedAccount.ID, stickyHit, draining, workload.Class)
+	c.updateTrackerForSelection(prevStickyAccountID, selectedAccount, midwaySwitch, workload, sessionHash, cfg, now)
+
+	return midwaySwitch, draining
+}
+
+func (c *openAISessionContinuityCoordinator) snapshot(
+	cfg config.GatewayOpenAISessionContinuityConfig,
+	now time.Time,
+) OpenAISessionContinuityMetricsSnapshot {
+	snap := OpenAISessionContinuityMetricsSnapshot{
+		Enabled:                  cfg.Enabled,
+		SoftDrain5hThreshold:     cfg.SoftDrain5hThreshold,
+		MaxActiveHeavySessions:   cfg.MaxActiveHeavySessions,
+		HeavySessionTTLSeconds:   cfg.HeavySessionTTLSeconds,
+		HeavyInputBytesThreshold: cfg.HeavyInputBytesThreshold,
+		HeavyToolsThreshold:      cfg.HeavyToolsThreshold,
+	}
+	if c == nil {
+		return snap
+	}
+
+	// Read numerators before denominators so concurrent increments never produce
+	// a transient midway switch ratio > 1.0.
+	midwaySwitches := c.midwaySwitchTotal.Load()
+	existingSticky := c.existingStickyAttempts.Load()
+	stripEvents := c.encryptedStripEventsTotal.Load()
+	totalSelections := c.totalOpenAISelections.Load()
+
+	snap.TotalOpenAISelections = totalSelections
+	snap.ExistingStickyAttempts = existingSticky
+	snap.MidwaySwitchTotal = midwaySwitches
+	snap.FailoverSwitchTotal = c.failoverSwitchTotal.Load()
+	if existingSticky > 0 {
+		rate := float64(midwaySwitches) / float64(existingSticky)
+		if rate > 1.0 {
+			rate = 1.0
+		}
+		snap.SessionMidwaySwitchRate = rate
+	}
+
+	snap.CacheColdStartTokensOnSwitch = c.cacheColdStartTokensOnSwitch.Load()
+	snap.SwitchObservedResponses = c.switchObservedResponses.Load()
+
+	snap.EncryptedStripEventsTotal = stripEvents
+	snap.EncryptedStripItemsTotal = c.encryptedStripItemsTotal.Load()
+	if totalSelections > 0 {
+		snap.EncryptedContentStripRate = float64(stripEvents) / float64(totalSelections)
+	}
+
+	snap.DrainSelectLightTotal = c.drainSelectLightTotal.Load()
+	snap.DrainSelectStickyTotal = c.drainSelectStickyTotal.Load()
+	snap.DrainSelectHeavyFallbackTotal = c.drainSelectHeavyFallback.Load()
+	snap.DrainCompletedTokens = c.drainCompletedTokens.Load()
+
+	snap.HeavyRequestsTotal = c.heavyRequestsTotal.Load()
+	snap.LightRequestsTotal = c.lightRequestsTotal.Load()
+	snap.TrackedHeavyAccounts, snap.ActiveHeavySessions = c.tracker.SnapshotActiveCounts(now)
+
+	return snap
+}
+
+func (s *OpenAIGatewayService) continuityCoordinator() *openAISessionContinuityCoordinator {
+	if s == nil {
+		return nil
+	}
+	s.openaiContinuityOnce.Do(func() {
+		if s.openaiContinuity == nil {
+			s.openaiContinuity = newOpenAISessionContinuityCoordinator()
+		}
+	})
+	return s.openaiContinuity
+}
+
+func (s *OpenAIGatewayService) openAISessionContinuityConfig() config.GatewayOpenAISessionContinuityConfig {
+	if s == nil || s.cfg == nil {
+		return DefaultOpenAISessionContinuityConfig()
+	}
+	cfg := s.cfg.Gateway.OpenAISessionContinuity
+	if cfg == (config.GatewayOpenAISessionContinuityConfig{}) {
+		return DefaultOpenAISessionContinuityConfig()
+	}
+	return cfg
+}
+
+// ClassifyOpenAIWorkload classifies an incoming OpenAI request using the gateway's
+// configured workload thresholds.
+func (s *OpenAIGatewayService) ClassifyOpenAIWorkload(
+	body []byte,
+	previousResponseID string,
+	requireCompact bool,
+) OpenAIWorkloadProfile {
+	return ClassifyOpenAIWorkload(body, s.openAISessionContinuityConfig(), previousResponseID, requireCompact)
+}
+
+// SnapshotOpenAISessionContinuityMetrics returns a thread-safe snapshot of all
+// session-continuity scheduler configuration and runtime metrics.
+func (s *OpenAIGatewayService) SnapshotOpenAISessionContinuityMetrics() OpenAISessionContinuityMetricsSnapshot {
+	cfg := s.openAISessionContinuityConfig()
+	if s == nil {
+		return (&openAISessionContinuityCoordinator{}).snapshot(cfg, time.Now())
+	}
+	return s.continuityCoordinator().snapshot(cfg, time.Now())
+}
+
+// RecordOpenAISwitchColdStartTokens records uncached input tokens incurred on a
+// switched OpenAI turn (input_tokens - cache_read_input_tokens, clamped >= 0).
+func (s *OpenAIGatewayService) RecordOpenAISwitchColdStartTokens(uncachedInputTokens int64) {
+	if s == nil {
+		return
+	}
+	s.continuityCoordinator().recordSwitchColdStartTokens(uncachedInputTokens)
+}
+
+// RecordOpenAIEncryptedContentStrip records an encrypted reasoning/compaction
+// strip event and the number of stripped items.
+func (s *OpenAIGatewayService) RecordOpenAIEncryptedContentStrip(itemsStripped int) {
+	if s == nil {
+		return
+	}
+	s.continuityCoordinator().recordEncryptedStrip(itemsStripped)
+}
+
+// RecordOpenAIDrainTokens records completed input+output tokens served by a
+// draining OpenAI OAuth account.
+func (s *OpenAIGatewayService) RecordOpenAIDrainTokens(totalTokens int64) {
+	if s == nil {
+		return
+	}
+	s.continuityCoordinator().recordDrainTokens(totalTokens)
+}
+
+// TouchOpenAIActiveHeavySession records or refreshes an active heavy session
+// slot for (accountID, sessionHash), releasing any prior account holding sessionHash.
+func (s *OpenAIGatewayService) TouchOpenAIActiveHeavySession(accountID int64, sessionHash string) {
+	if s == nil || accountID <= 0 || strings.TrimSpace(sessionHash) == "" {
+		return
+	}
+	s.continuityCoordinator().touchHeavySession(accountID, sessionHash, s.openAISessionContinuityConfig(), time.Now())
+}
+
+// RefreshOpenAIActiveHeavySessionIfTracked refreshes an existing heavy session's
+// sliding TTL on accountID without promoting a Light-only session to Heavy.
+func (s *OpenAIGatewayService) RefreshOpenAIActiveHeavySessionIfTracked(accountID int64, sessionHash string) bool {
+	if s == nil || accountID <= 0 || strings.TrimSpace(sessionHash) == "" {
+		return false
+	}
+	coord := s.continuityCoordinator()
+	if coord == nil || coord.tracker == nil {
+		return false
+	}
+	return coord.tracker.RefreshIfTracked(accountID, sessionHash, heavySessionTTLFromConfig(s.openAISessionContinuityConfig()), time.Now())
+}
+
+func (s *OpenAIGatewayService) lookupPreviousResponseOwnerAccountID(ctx context.Context, groupID *int64, previousResponseID string) int64 {
+	if s == nil {
+		return 0
+	}
+	responseID := strings.TrimSpace(previousResponseID)
+	if responseID == "" {
+		return 0
+	}
+	store := s.getOpenAIWSStateStore()
+	if store == nil {
+		return 0
+	}
+	accountID, err := store.GetResponseAccount(ctx, derefGroupID(groupID), responseID)
+	if err != nil || accountID <= 0 {
+		return 0
+	}
+	return accountID
+}
+
+func (s *OpenAIGatewayService) resolvePreRequestStickyAccountID(
+	ctx context.Context,
+	groupID *int64,
+	previousResponseID string,
+	sessionHash string,
+) int64 {
+	if s == nil {
+		return 0
+	}
+	if prevRespOwnerID := s.lookupPreviousResponseOwnerAccountID(ctx, groupID, previousResponseID); prevRespOwnerID > 0 {
+		return prevRespOwnerID
+	}
+	if strings.TrimSpace(sessionHash) != "" && s.cache != nil {
+		if accID, err := s.getStickySessionAccountID(ctx, groupID, sessionHash); err == nil && accID > 0 {
+			return accID
+		}
+	}
+	return 0
+}
+
+// RecordOpenAISessionContinuityCompletion records the logical request selection
+// metrics (once per logical request/turn when OpenAIRequestContinuityState is
+// attached to ctx), cold-start tokens on genuine mid-session switches, and drain
+// completed tokens.
+func (s *OpenAIGatewayService) RecordOpenAISessionContinuityCompletion(
+	ctx context.Context,
+	account *Account,
+	decision OpenAIAccountScheduleDecision,
+	result *OpenAIForwardResult,
+	recordColdStart bool,
+) {
+	if s == nil || account == nil || !account.IsOpenAI() || result == nil {
+		return
+	}
+	coord := s.continuityCoordinator()
+	state := OpenAIRequestContinuityStateFromContext(ctx)
+
+	var switchedMidConversation bool
+	if state != nil {
+		initialStickyID, _ := state.InitialStickyAccountID()
+		workloadClass := decision.WorkloadClass
+		if workloadClass == OpenAIWorkloadUnknown {
+			workloadClass = state.LastWorkload().Class
+		}
+		if workloadClass == OpenAIWorkloadUnknown {
+			workloadClass = OpenAIWorkloadFromContext(ctx).Class
+		}
+		if workloadClass != OpenAIWorkloadUnknown && state.TryClaimLogicalRecord() {
+			stickyHit := (decision.StickyPreviousHit || decision.StickySessionHit) &&
+				initialStickyID > 0 && account.ID == initialStickyID
+			coord.recordSelectionCounters(
+				initialStickyID,
+				account.ID,
+				stickyHit,
+				decision.SelectedAccountDraining,
+				workloadClass,
+			)
+			switchedMidConversation = initialStickyID > 0 && account.ID != initialStickyID
+		}
+	} else {
+		switchedMidConversation = decision.MidwaySwitch
+	}
+
+	if recordColdStart && switchedMidConversation {
+		uncached := int64(result.Usage.InputTokens - result.Usage.CacheReadInputTokens)
+		if uncached < 0 {
+			uncached = 0
+		}
+		coord.recordSwitchColdStartTokens(uncached)
+	}
+	if decision.SelectedAccountDraining {
+		coord.recordDrainTokens(int64(result.Usage.InputTokens + result.Usage.OutputTokens))
+	}
+}
+
+func (s *OpenAIGatewayService) recordOpenAISessionContinuitySelection(
+	ctx context.Context,
+	prevStickyAccountID int64,
+	selectedAccount *Account,
+	decision *OpenAIAccountScheduleDecision,
+	workload OpenAIWorkloadProfile,
+	sessionHash string,
+) {
+	if s == nil || selectedAccount == nil || !selectedAccount.IsOpenAI() || workload.Class == OpenAIWorkloadUnknown {
+		return
+	}
+	stickyHit := decision != nil && (decision.StickyPreviousHit || decision.StickySessionHit)
+	cfg := s.openAISessionContinuityConfig()
+	now := time.Now()
+	coord := s.continuityCoordinator()
+
+	if state := OpenAIRequestContinuityStateFromContext(ctx); state != nil {
+		effectivePrevStickyID := state.CaptureInitialStickyOnce(prevStickyAccountID)
+		midwaySwitch := effectivePrevStickyID > 0 && selectedAccount.ID != effectivePrevStickyID
+		draining, _, _ := openAIQuotaDrainStatus(ctx, selectedAccount, cfg.SoftDrain5hThreshold, now)
+		coord.updateTrackerForSelection(effectivePrevStickyID, selectedAccount, midwaySwitch, workload, sessionHash, cfg, now)
+		state.RecordTentativeSelection(selectedAccount.ID, stickyHit, workload, sessionHash)
+		if decision != nil {
+			decision.MidwaySwitch = midwaySwitch
+			if midwaySwitch {
+				decision.PreviousStickyAccountID = effectivePrevStickyID
+			} else {
+				decision.PreviousStickyAccountID = 0
+			}
+			decision.SelectedAccountDraining = draining
+			decision.WorkloadClass = workload.Class
+		}
+		return
+	}
+
+	midwaySwitch, draining := coord.recordSelection(
+		ctx, prevStickyAccountID, selectedAccount, stickyHit, workload, sessionHash, cfg, now,
+	)
+	if decision != nil {
+		decision.MidwaySwitch = midwaySwitch
+		if midwaySwitch {
+			decision.PreviousStickyAccountID = prevStickyAccountID
+		} else {
+			decision.PreviousStickyAccountID = 0
+		}
+		decision.SelectedAccountDraining = draining
+		decision.WorkloadClass = workload.Class
+	}
+}
+
+func (s *OpenAIGatewayService) recordLegacySessionContinuitySelection(
+	ctx context.Context,
+	prevStickyAccountID int64,
+	selection *AccountSelectionResult,
+	workload OpenAIWorkloadProfile,
+	sessionHash string,
+) {
+	if s == nil || selection == nil || selection.Account == nil || !selection.Account.IsOpenAI() || workload.Class == OpenAIWorkloadUnknown {
+		return
+	}
+	cfg := s.openAISessionContinuityConfig()
+	now := time.Now()
+	coord := s.continuityCoordinator()
+
+	if state := OpenAIRequestContinuityStateFromContext(ctx); state != nil {
+		effectivePrevStickyID := state.CaptureInitialStickyOnce(prevStickyAccountID)
+		midwaySwitch := effectivePrevStickyID > 0 && selection.Account.ID != effectivePrevStickyID
+		draining, _, _ := openAIQuotaDrainStatus(ctx, selection.Account, cfg.SoftDrain5hThreshold, now)
+		coord.updateTrackerForSelection(effectivePrevStickyID, selection.Account, midwaySwitch, workload, sessionHash, cfg, now)
+		state.RecordTentativeSelection(selection.Account.ID, selection.stickySessionHit, workload, sessionHash)
+		selection.midwaySwitch = midwaySwitch
+		if midwaySwitch {
+			selection.previousStickyAccountID = effectivePrevStickyID
+		} else {
+			selection.previousStickyAccountID = 0
+		}
+		selection.selectedAccountDraining = draining
+		selection.workloadClass = workload.Class
+		return
+	}
+
+	midwaySwitch, draining := coord.recordSelection(
+		ctx, prevStickyAccountID, selection.Account, selection.stickySessionHit, workload, sessionHash, cfg, now,
+	)
+	selection.midwaySwitch = midwaySwitch
+	if midwaySwitch {
+		selection.previousStickyAccountID = prevStickyAccountID
+	} else {
+		selection.previousStickyAccountID = 0
+	}
+	selection.selectedAccountDraining = draining
+	selection.workloadClass = workload.Class
+}

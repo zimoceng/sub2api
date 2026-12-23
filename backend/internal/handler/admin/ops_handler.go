@@ -72,6 +72,27 @@ func NewOpsHandler(opsService *service.OpsService) *OpsHandler {
 	return &OpsHandler{opsService: opsService}
 }
 
+// GetOpenAISessionContinuityMetrics returns read-only observability metrics for
+// the OpenAI session-continuity scheduler. Supports JSON (default) and
+// Prometheus text format (?format=prometheus).
+// GET /api/v1/admin/ops/openai-scheduler/continuity
+func (h *OpsHandler) GetOpenAISessionContinuityMetrics(c *gin.Context) {
+	if h.opsService == nil {
+		response.Error(c, http.StatusServiceUnavailable, "Ops service not available")
+		return
+	}
+	if err := h.opsService.RequireMonitoringEnabled(c.Request.Context()); err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	snap := h.opsService.GetOpenAISessionContinuityMetrics()
+	if strings.EqualFold(strings.TrimSpace(c.Query("format")), "prometheus") {
+		c.Data(http.StatusOK, "text/plain; version=0.0.4; charset=utf-8", []byte(snap.RenderPrometheus()))
+		return
+	}
+	response.Success(c, snap)
+}
+
 // GetErrorLogs lists ops error logs.
 // applyOpsErrorSortParams reads sort_by/sort_order query params into the filter.
 // Column whitelist and order normalization live in the repository; unknown

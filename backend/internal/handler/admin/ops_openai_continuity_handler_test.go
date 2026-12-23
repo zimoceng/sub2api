@@ -1,0 +1,75 @@
+package admin
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/require"
+)
+
+func TestOpsHandler_GetOpenAISessionContinuityMetrics_JSONAndPrometheus(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	openAISvc := &service.OpenAIGatewayService{}
+	openAISvc.RecordOpenAISwitchColdStartTokens(12345)
+	openAISvc.RecordOpenAIEncryptedContentStrip(3)
+	openAISvc.RecordOpenAIDrainTokens(999)
+	openAISvc.RecordOpenAIAccountSwitch()
+
+	opsSvc := service.NewOpsService(nil, nil, nil, nil, nil, nil, nil, openAISvc, nil, nil, nil)
+	h := NewOpsHandler(opsSvc)
+
+	t.Run("default JSON response", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodGet, "/api/v1/admin/ops/openai-scheduler/continuity", nil)
+
+		h.GetOpenAISessionContinuityMetrics(c)
+		require.Equal(t, http.StatusOK, rec.Code)
+
+		var envelope struct {
+			Code int                                            `json:"code"`
+			Data service.OpenAISessionContinuityMetricsSnapshot `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &envelope))
+		require.Equal(t, 0, envelope.Code)
+		require.False(t, envelope.Data.Enabled)
+		require.InDelta(t, 0.40, envelope.Data.SoftDrain5hThreshold, 1e-9)
+		require.Equal(t, int64(12345), envelope.Data.CacheColdStartTokensOnSwitch)
+		require.Equal(t, int64(1), envelope.Data.SwitchObservedResponses)
+		require.Equal(t, int64(1), envelope.Data.EncryptedStripEventsTotal)
+		require.Equal(t, int64(3), envelope.Data.EncryptedStripItemsTotal)
+		require.Equal(t, int64(999), envelope.Data.DrainCompletedTokens)
+		require.Equal(t, int64(1), envelope.Data.FailoverSwitchTotal)
+	})
+
+	t.Run("prometheus exposition format", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodGet, "/api/v1/admin/ops/openai-scheduler/continuity?format=prometheus", nil)
+
+		h.GetOpenAISessionContinuityMetrics(c)
+		require.Equal(t, http.StatusOK, rec.Code)
+		require.Equal(t, "text/plain; version=0.0.4; charset=utf-8", rec.Header().Get("Content-Type"))
+
+		body := rec.Body.String()
+		require.Contains(t, body, "# TYPE sub2api_openai_session_continuity_enabled gauge")
+		require.Contains(t, body, "sub2api_openai_session_continuity_cache_cold_start_tokens_on_switch_total 12345")
+		require.Contains(t, body, "sub2api_openai_session_continuity_encrypted_strip_items_total 3")
+		require.Contains(t, body, "sub2api_openai_session_continuity_drain_completed_tokens_total 999")
+		require.Contains(t, body, "sub2api_openai_session_continuity_failover_switch_total 1")
+	})
+
+	t.Run("nil opsService returns 503", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodGet, "/api/v1/admin/ops/openai-scheduler/continuity", nil)
+
+		NewOpsHandler(nil).GetOpenAISessionContinuityMetrics(c)
+		require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+	})
+}

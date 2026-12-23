@@ -1032,7 +1032,7 @@ func (s *OpenAIGatewayService) selectAccountForModelWithExclusionsStickyHit(ctx 
 
 	// 3. 按优先级 + LRU 选择最佳账号
 	// Select by priority + LRU
-	selected, compactBlocked, filterStats := s.selectBestAccount(ctx, groupID, platform, accounts, requestedModel, excludedIDs, requireCompact, requiredCapability, preferLowUpstreamRate)
+	selected, compactBlocked, filterStats := s.selectBestAccount(ctx, groupID, platform, sessionHash, accounts, requestedModel, excludedIDs, requireCompact, requiredCapability, preferLowUpstreamRate)
 
 	if selected == nil {
 		return nil, false, noAvailableOpenAISelectionError(requestedModel, compactBlocked, filterStats.summary(""))
@@ -1139,7 +1139,7 @@ func (s *OpenAIGatewayService) tryStickySessionHit(ctx context.Context, groupID 
 // (only meaningful when the legacy /responses/compact requireCompact flag is
 // true); the third contains deterministic
 // exclusion diagnostics for the evaluated snapshot.
-func (s *OpenAIGatewayService) selectBestAccount(ctx context.Context, groupID *int64, platform string, accounts []Account, requestedModel string, excludedIDs map[int64]struct{}, requireCompact bool, requiredCapability OpenAIEndpointCapability, preferLowUpstreamRate bool) (*Account, bool, openAISelectionFilterStats) {
+func (s *OpenAIGatewayService) selectBestAccount(ctx context.Context, groupID *int64, platform string, sessionHash string, accounts []Account, requestedModel string, excludedIDs map[int64]struct{}, requireCompact bool, requiredCapability OpenAIEndpointCapability, preferLowUpstreamRate bool) (*Account, bool, openAISelectionFilterStats) {
 	platform = NormalizeOpenAICompatiblePlatform(platform)
 	compactBlocked := false
 	filterStats := openAISelectionFilterStats{pool: len(accounts)}
@@ -1196,16 +1196,36 @@ func (s *OpenAIGatewayService) selectBestAccount(ctx context.Context, groupID *i
 	if preferLowUpstreamRate {
 		rateOrder = newOpenAILegacyUpstreamRateOrder(eligible, time.Now(), s.openAIOAuthSchedulingRateMultiplier(ctx))
 	}
-	sort.SliceStable(eligible, func(i, j int) bool {
-		a, b := eligible[i], eligible[j]
-		if requireCompact && compactTiers[a.ID] != compactTiers[b.ID] {
-			return compactTiers[a.ID] > compactTiers[b.ID]
+	continuityCfg := s.openAISessionContinuityConfig()
+	workload := OpenAIWorkloadFromContext(ctx)
+	useContinuity := continuityCfg.Enabled && workload.Class != OpenAIWorkloadUnknown && platform == PlatformOpenAI
+	if useContinuity {
+		sort.SliceStable(eligible, func(i, j int) bool {
+			return s.isBetterAccount(eligible[i], eligible[j])
+		})
+		reorderAccountsBySessionContinuity(ctx, eligible, workload.Class, sessionHash, continuityCfg, s.continuityCoordinator().tracker, time.Now())
+		if rateOrder.enabled {
+			sort.SliceStable(eligible, func(i, j int) bool {
+				return rateOrder.compare(eligible[i], eligible[j]) < 0
+			})
 		}
-		if rateCmp := rateOrder.compare(a, b); rateCmp != 0 {
-			return rateCmp < 0
+		if requireCompact {
+			sort.SliceStable(eligible, func(i, j int) bool {
+				return compactTiers[eligible[i].ID] > compactTiers[eligible[j].ID]
+			})
 		}
-		return s.isBetterAccount(a, b)
-	})
+	} else {
+		sort.SliceStable(eligible, func(i, j int) bool {
+			a, b := eligible[i], eligible[j]
+			if requireCompact && compactTiers[a.ID] != compactTiers[b.ID] {
+				return compactTiers[a.ID] > compactTiers[b.ID]
+			}
+			if rateCmp := rateOrder.compare(a, b); rateCmp != 0 {
+				return rateCmp < 0
+			}
+			return s.isBetterAccount(a, b)
+		})
+	}
 	return eligible[0], compactBlocked, filterStats
 }
 
@@ -1253,16 +1273,27 @@ func (s *OpenAIGatewayService) SelectAccountWithLoadAwareness(ctx context.Contex
 }
 
 func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Context, groupID *int64, platform string, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}, requireCompact bool, requiredCapability OpenAIEndpointCapability, useUpstreamTokenCost bool, requiredTransport OpenAIUpstreamTransport) (*AccountSelectionResult, error) {
+	selection, prevStickyID, err := s.selectAccountWithLoadAwarenessCore(ctx, groupID, platform, sessionHash, requestedModel, excludedIDs, requireCompact, requiredCapability, useUpstreamTokenCost, requiredTransport)
+	if err == nil && selection != nil && selection.Account != nil {
+		s.recordLegacySessionContinuitySelection(ctx, prevStickyID, selection, OpenAIWorkloadFromContext(ctx), sessionHash)
+	}
+	return selection, err
+}
+
+func (s *OpenAIGatewayService) selectAccountWithLoadAwarenessCore(ctx context.Context, groupID *int64, platform string, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}, requireCompact bool, requiredCapability OpenAIEndpointCapability, useUpstreamTokenCost bool, requiredTransport OpenAIUpstreamTransport) (*AccountSelectionResult, int64, error) {
 	ctx = s.withOpenAIVideoSchedulingChannelContext(ctx, groupID)
 	platform = NormalizeOpenAICompatiblePlatform(platform)
 	if s.checkChannelPricingRestriction(ctx, groupID, requestedModel) {
 		slog.Warn("channel pricing restriction blocked request",
 			"group_id", derefGroupID(groupID),
 			"model", requestedModel)
-		return nil, fmt.Errorf("%w supporting model: %s (channel pricing restriction)", ErrNoAvailableAccounts, requestedModel)
+		return nil, 0, fmt.Errorf("%w supporting model: %s (channel pricing restriction)", ErrNoAvailableAccounts, requestedModel)
 	}
 
 	cfg := s.schedulingConfig()
+	continuityCfg := s.openAISessionContinuityConfig()
+	workload := OpenAIWorkloadFromContext(ctx)
+	useContinuity := continuityCfg.Enabled && workload.Class != OpenAIWorkloadUnknown && platform == PlatformOpenAI
 	preferLowUpstreamRate := useUpstreamTokenCost && s.isOpenAILowUpstreamRatePriorityEnabled(ctx)
 	needsUpstreamCheck := s.needsUpstreamChannelRestrictionCheck(ctx, groupID)
 	var stickyAccountID int64
@@ -1271,18 +1302,21 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 			stickyAccountID = accountID
 		}
 	}
+	if state := OpenAIRequestContinuityStateFromContext(ctx); state != nil && platform == PlatformOpenAI {
+		state.CaptureInitialStickyOnce(stickyAccountID)
+	}
 	ctx = withOpenAIImageSizeStickyAccount(ctx, stickyAccountID)
 	if s.concurrencyService == nil || !cfg.LoadBatchEnabled {
 		account, stickyHit, err := s.selectAccountForModelWithExclusionsStickyHit(ctx, groupID, platform, sessionHash, requestedModel, excludedIDs, requireCompact, stickyAccountID, requiredCapability, preferLowUpstreamRate)
 		if err != nil {
-			return nil, err
+			return nil, stickyAccountID, err
 		}
 		// 获取并发槽位期间账号快照可能更新，拿到槽位和进入等待队列都以最终快照为准。
-		finish := func(selection *AccountSelectionResult, err error) (*AccountSelectionResult, error) {
+		finish := func(selection *AccountSelectionResult, err error) (*AccountSelectionResult, int64, error) {
 			if err == nil && !stickyHit && selection != nil {
 				s.bindLegacyStickyCandidate(ctx, groupID, sessionHash, selection.Account, requiredTransport)
 			}
-			return markStickySessionHit(selection, stickyHit), err
+			return markStickySessionHit(selection, stickyHit), stickyAccountID, err
 		}
 		result, err := s.tryAcquireAccountSlot(ctx, account.ID, account.Concurrency)
 		if err == nil && result != nil && result.Acquired {
@@ -1309,10 +1343,10 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 
 	accounts, err := s.listSchedulableAccounts(ctx, groupID, platform)
 	if err != nil {
-		return nil, err
+		return nil, stickyAccountID, err
 	}
 	if len(accounts) == 0 {
-		return nil, noAvailableOpenAISelectionError(requestedModel, false, openAISelectionFilterStats{}.summary(""))
+		return nil, stickyAccountID, noAvailableOpenAISelectionError(requestedModel, false, openAISelectionFilterStats{}.summary(""))
 	}
 
 	isExcluded := func(accountID int64) bool {
@@ -1358,10 +1392,10 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 						if err == nil && result != nil && result.Acquired {
 							selection, selectErr := s.newAcquiredSelectionResult(ctx, groupID, account, result.ReleaseFunc)
 							if selectErr != nil {
-								return nil, selectErr
+								return nil, stickyAccountID, selectErr
 							}
 							_ = s.refreshStickySessionTTL(ctx, groupID, sessionHash, openaiStickySessionTTL)
-							return markStickySessionHit(selection, true), nil
+							return markStickySessionHit(selection, true), stickyAccountID, nil
 						}
 
 						waitingCount, _ := s.concurrencyService.GetAccountWaitingCount(ctx, accountID)
@@ -1372,7 +1406,7 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 								Timeout:        cfg.StickySessionWaitTimeout,
 								MaxWaiting:     cfg.StickySessionMaxWaiting,
 							})
-							return markStickySessionHit(selection, true), selectErr
+							return markStickySessionHit(selection, true), stickyAccountID, selectErr
 						}
 						stickySpillover = true
 					}
@@ -1432,7 +1466,7 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 	}
 
 	if len(candidates) == 0 {
-		return nil, noAvailableOpenAISelectionError(requestedModel, false, filterStats.summary(""))
+		return nil, stickyAccountID, noAvailableOpenAISelectionError(requestedModel, false, filterStats.summary(""))
 	}
 	rateOrder := openAILegacyUpstreamRateOrder{}
 	if preferLowUpstreamRate {
@@ -1486,6 +1520,9 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 			}
 		})
 		shuffleWithinSortGroups(available)
+		if useContinuity {
+			reorderAccountWithLoadBySessionContinuity(ctx, available, workload.Class, sessionHash, continuityCfg, s.continuityCoordinator().tracker, time.Now())
+		}
 		if rateOrder.enabled {
 			sort.SliceStable(available, func(i, j int) bool {
 				return rateOrder.compare(available[i].account, available[j].account) < 0
@@ -1542,6 +1579,9 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 	if err != nil {
 		ordered := append([]*Account(nil), candidates...)
 		sortAccountsByPriorityAndLastUsed(ordered, false)
+		if useContinuity {
+			reorderAccountsBySessionContinuity(ctx, ordered, workload.Class, sessionHash, continuityCfg, s.continuityCoordinator().tracker, time.Now())
+		}
 		if rateOrder.enabled {
 			sort.SliceStable(ordered, func(i, j int) bool {
 				return rateOrder.compare(ordered[i], ordered[j]) < 0
@@ -1566,25 +1606,25 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 			if err == nil && result != nil && result.Acquired {
 				selection, selectErr := s.newAcquiredSelectionResult(ctx, groupID, fresh, result.ReleaseFunc)
 				if selectErr != nil {
-					return nil, selectErr
+					return nil, stickyAccountID, selectErr
 				}
 				if !stickySpillover {
 					s.bindLegacyStickyCandidate(ctx, groupID, sessionHash, selection.Account, requiredTransport)
 				}
-				return selection, nil
+				return selection, stickyAccountID, nil
 			}
 		}
 	} else {
 		if selection, attempted, selectErr := tryAcquireFromLoadMap(loadMap); selectErr != nil {
-			return nil, selectErr
+			return nil, stickyAccountID, selectErr
 		} else if selection != nil {
-			return selection, nil
+			return selection, stickyAccountID, nil
 		} else if attempted {
 			if freshLoadMap, loadErr := s.concurrencyService.GetAccountsLoadBatchFresh(ctx, accountLoads); loadErr == nil {
 				if selection, _, selectErr := tryAcquireFromLoadMap(freshLoadMap); selectErr != nil {
-					return nil, selectErr
+					return nil, stickyAccountID, selectErr
 				} else if selection != nil {
-					return selection, nil
+					return selection, stickyAccountID, nil
 				}
 			}
 		}
@@ -1592,6 +1632,9 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 
 	// ============ Layer 3: Fallback wait ============
 	sortAccountsByPriorityAndLastUsed(candidates, false)
+	if useContinuity {
+		reorderAccountsBySessionContinuity(ctx, candidates, workload.Class, sessionHash, continuityCfg, s.continuityCoordinator().tracker, time.Now())
+	}
 	if rateOrder.enabled {
 		sort.SliceStable(candidates, func(i, j int) bool {
 			return rateOrder.compare(candidates[i], candidates[j]) < 0
@@ -1612,18 +1655,19 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 		if needsUpstreamCheck && s.isUpstreamModelRestrictedByChannel(ctx, *groupID, fresh, requestedModel, requireCompact) {
 			continue
 		}
-		return s.newSelectionResult(ctx, groupID, fresh, false, nil, &AccountWaitPlan{
+		selection, selectErr := s.newSelectionResult(ctx, groupID, fresh, false, nil, &AccountWaitPlan{
 			AccountID:      fresh.ID,
 			MaxConcurrency: fresh.Concurrency,
 			Timeout:        cfg.FallbackWaitTimeout,
 			MaxWaiting:     cfg.FallbackMaxWaiting,
 		})
+		return selection, stickyAccountID, selectErr
 	}
 
 	if requireCompact && baseCandidateCount > 0 {
-		return nil, ErrNoAvailableCompactAccounts
+		return nil, stickyAccountID, ErrNoAvailableCompactAccounts
 	}
-	return nil, ErrNoAvailableAccounts
+	return nil, stickyAccountID, ErrNoAvailableAccounts
 }
 
 func (s *OpenAIGatewayService) listSchedulableAccounts(ctx context.Context, groupID *int64, platform string) ([]Account, error) {
