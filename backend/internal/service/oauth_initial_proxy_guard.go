@@ -56,25 +56,20 @@ func (a *Account) ValidateInitialProxy() error {
 	return nil
 }
 
-// GuardInitialProxy runs after repository hydration. It clones the hydrated
-// proxy before setting RequireValid = true so sibling accounts sharing a Proxy
-// pointer are not mutated. When the bound proxy is missing, inactive, expired,
-// or direct-fallback, account.Proxy.URL() returns blockedInitialProxyURL, which
-// proxyurl.Parse rejects fail-closed instead of falling back to direct egress.
+// GuardInitialProxy runs after repository hydration. When a proxy-bound account
+// has a hydrated Proxy, it clones the struct before setting RequireValid = true
+// so sibling accounts sharing a Proxy pointer are not mutated and Proxy.URL()
+// fails closed if the proxy is inactive, expired, or direct-fallback.
+// When a.Proxy is nil (or ProxyID is nil), it leaves both fields untouched
+// rather than fabricating &0 ProxyIDs or phantom empty Proxy pointers;
+// ValidateInitialProxy() and BoundProxyURL() already fail closed in that case.
 func (a *Account) GuardInitialProxy() {
-	if !a.RequireInitialProxy() {
+	if !a.RequireInitialProxy() || a.Proxy == nil {
 		return
 	}
-	p := Proxy{}
-	if a.ProxyID != nil && a.Proxy != nil && a.Proxy.ID == *a.ProxyID {
-		p = *a.Proxy
-	}
+	p := *a.Proxy
 	p.RequireValid = true
 	a.Proxy = &p
-	if a.ProxyID == nil {
-		blockedID := int64(0)
-		a.ProxyID = &blockedID
-	}
 }
 
 // BoundProxyURL returns the proxy URL to pass to upstream HTTP clients.

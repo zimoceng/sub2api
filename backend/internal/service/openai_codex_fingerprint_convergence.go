@@ -4,9 +4,9 @@ import (
 	"crypto/sha256"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -94,20 +94,20 @@ const codexConvergenceUUIDPattern = `[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f
 var codexConvergenceWindowIDPattern = regexp.MustCompile(`^(` + codexConvergenceUUIDPattern + `):([0-9]+)$`)
 
 // Official Codex subagent prompt_cache_key format: "<source>:<parent_thread_uuid>".
-var codexConvergencePromptCacheKeyPattern = regexp.MustCompile(`^([A-Za-z0-9_-]{1,64}):(` + codexConvergenceUUIDPattern + `)$`)
+var codexConvergencePromptCacheKeyPattern = regexp.MustCompile(`^([A-Za-z0-9_-]{1,64}):([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$`)
 
 // deriveCodexIdentityCompositeValue preserves composite Codex formats when
 // scoping per account: window_id "<thread>:<n>" keeps ":<n>" and subagent
 // prompt_cache_key "<source>:<thread>" keeps "<source>:".
 func deriveCodexIdentityCompositeValue(account *Account, apiKeyID int64, kind, raw string) (string, bool) {
 	switch kind {
-	case "window":
-		if m := codexConvergenceWindowIDPattern.FindStringSubmatch(raw); m != nil {
+	case "window", "context_window":
+		if m := codexConvergenceWindowIDPattern.FindStringSubmatch(strings.ToLower(raw)); m != nil {
 			return scopeCodexAccountIdentityValue(account, apiKeyID, "thread", m[1]) + ":" + m[2], true
 		}
 	case "prompt-cache":
 		if m := codexConvergencePromptCacheKeyPattern.FindStringSubmatch(raw); m != nil {
-			return m[1] + ":" + scopeCodexAccountIdentityValue(account, apiKeyID, "thread", m[2]), true
+			return m[1] + ":" + scopeCodexAccountIdentityValue(account, apiKeyID, "thread", strings.ToLower(m[2])), true
 		}
 	}
 	return "", false
@@ -179,53 +179,149 @@ func isCanonicalUUIDv7(raw string) bool {
 	return err == nil && parsed.Version() == 7 && parsed.Variant() == uuid.RFC4122 && parsed.String() == trimmed
 }
 
-// codexTurnClock remembers the first-seen unix ms for non-UUID session/thread
-// keys so repeated requests for the same session derive the exact same UUIDv7.
+const (
+	maxCodexTurnClockEntries          = 16384
+	defaultCodexTurnClockTTL          = 6 * time.Hour
+	ephemeralCodexTurnClockMaxEntries = 4096
+	ephemeralCodexTurnClockTTL        = 5 * time.Minute
+	codexTurnClockTouchIntervalMs     = 60 * 1000
+)
+
+// codexTurnClock remembers the first-seen unix ms for non-UUID reusable
+// session/thread/window or short-lived turn/request keys so repeated
+// projections for the same key derive the exact same UUIDv7, while enforcing a
+// hard entry cap and TTL to bound memory.
 type codexTurnClock struct {
-	entries sync.Map // key -> *codexTurnClockEntry
-	inserts atomic.Int64
-	ttl     time.Duration
-	now     func() time.Time
+	mu         sync.RWMutex
+	entries    map[string]codexTurnClockEntry
+	maxEntries int
+	ttl        time.Duration
+	now        func() time.Time
 }
 
 type codexTurnClockEntry struct {
 	startedAtMs int64
-	lastSeen    atomic.Int64
+	lastSeenMs  int64
 }
 
-var defaultCodexTurnClock = &codexTurnClock{ttl: 6 * time.Hour, now: time.Now}
+func newCodexTurnClock(maxEntries int, ttl time.Duration) *codexTurnClock {
+	if maxEntries <= 0 {
+		maxEntries = maxCodexTurnClockEntries
+	}
+	return &codexTurnClock{
+		entries:    make(map[string]codexTurnClockEntry),
+		maxEntries: maxEntries,
+		ttl:        ttl,
+		now:        time.Now,
+	}
+}
 
-const codexTurnClockPruneEvery = 4096
+var (
+	defaultCodexTurnClock   = newCodexTurnClock(maxCodexTurnClockEntries, defaultCodexTurnClockTTL)
+	ephemeralCodexTurnClock = newCodexTurnClock(ephemeralCodexTurnClockMaxEntries, ephemeralCodexTurnClockTTL)
+)
+
+func (c *codexTurnClock) currentTime() time.Time {
+	if c != nil && c.now != nil {
+		return c.now()
+	}
+	return time.Now()
+}
+
+func (c *codexTurnClock) isExpired(entry codexTurnClockEntry, nowMs int64) bool {
+	if c == nil || c.ttl <= 0 {
+		return false
+	}
+	return nowMs-entry.lastSeenMs >= c.ttl.Milliseconds()
+}
+
+func (c *codexTurnClock) Len() int {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return len(c.entries)
+}
 
 func (c *codexTurnClock) StartedAt(key string) int64 {
-	now := c.now()
+	now := c.currentTime()
 	nowMs := now.UnixMilli()
-	fresh := &codexTurnClockEntry{startedAtMs: nowMs}
-	fresh.lastSeen.Store(nowMs)
-	raw, loaded := c.entries.LoadOrStore(key, fresh)
-	entry, ok := raw.(*codexTurnClockEntry)
-	if !ok {
-		c.entries.Store(key, fresh)
-		return nowMs
+
+	c.mu.RLock()
+	if entry, ok := c.entries[key]; ok {
+		if !c.isExpired(entry, nowMs) && nowMs-entry.lastSeenMs < codexTurnClockTouchIntervalMs {
+			c.mu.RUnlock()
+			return entry.startedAtMs
+		}
 	}
-	if loaded {
-		entry.lastSeen.Store(nowMs)
-		return entry.startedAtMs
+	c.mu.RUnlock()
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		c.entries = make(map[string]codexTurnClockEntry)
 	}
-	if c.inserts.Add(1)%codexTurnClockPruneEvery == 0 {
-		c.prune(now)
+	if entry, ok := c.entries[key]; ok {
+		if !c.isExpired(entry, nowMs) {
+			entry.lastSeenMs = nowMs
+			c.entries[key] = entry
+			return entry.startedAtMs
+		}
+		delete(c.entries, key)
 	}
-	return entry.startedAtMs
+	maxEntries := c.maxEntries
+	if maxEntries <= 0 {
+		maxEntries = maxCodexTurnClockEntries
+	}
+	if len(c.entries) >= maxEntries {
+		c.evictLocked(now, maxEntries)
+	}
+	c.entries[key] = codexTurnClockEntry{
+		startedAtMs: nowMs,
+		lastSeenMs:  nowMs,
+	}
+	return nowMs
 }
 
-func (c *codexTurnClock) prune(now time.Time) {
-	cutoff := now.Add(-c.ttl).UnixMilli()
-	c.entries.Range(func(k, v any) bool {
-		if entry, ok := v.(*codexTurnClockEntry); !ok || entry.lastSeen.Load() < cutoff {
-			c.entries.Delete(k)
+func (c *codexTurnClock) evictLocked(now time.Time, maxEntries int) {
+	if c.ttl > 0 {
+		cutoff := now.Add(-c.ttl).UnixMilli()
+		for k, entry := range c.entries {
+			if entry.lastSeenMs <= cutoff {
+				delete(c.entries, k)
+			}
 		}
-		return true
+	}
+	if len(c.entries) < maxEntries {
+		return
+	}
+	type keyAge struct {
+		key        string
+		lastSeenMs int64
+	}
+	items := make([]keyAge, 0, len(c.entries))
+	for k, entry := range c.entries {
+		items = append(items, keyAge{key: k, lastSeenMs: entry.lastSeenMs})
+	}
+	slices.SortFunc(items, func(a, b keyAge) int {
+		switch {
+		case a.lastSeenMs < b.lastSeenMs:
+			return -1
+		case a.lastSeenMs > b.lastSeenMs:
+			return 1
+		default:
+			return 0
+		}
 	})
+	// Evict at least enough entries to restore headroom (oldest quarter).
+	evictCount := max(1, maxEntries/4)
+	if excess := len(c.entries) - maxEntries + 1; excess > evictCount {
+		evictCount = excess
+	}
+	if evictCount > len(items) {
+		evictCount = len(items)
+	}
+	for i := 0; i < evictCount; i++ {
+		delete(c.entries, items[i].key)
+	}
 }
 
 // canonicalCodexSessionHeaderValue ensures outbound session-id / thread-id /

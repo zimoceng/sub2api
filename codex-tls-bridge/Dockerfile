@@ -22,15 +22,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /build
 
 # Pre-build dependencies in a cached layer before copying real source
-COPY Cargo.toml Cargo.lock* ./
+COPY Cargo.toml Cargo.lock ./
 RUN mkdir -p src \
     && echo "fn main() {}" > src/main.rs \
-    && cargo build --release \
+    && cargo build --release --locked \
     && rm -rf src target/release/codex-tls-bridge target/release/deps/codex_tls_bridge*
 
 # Compile the real binary
 COPY src ./src
-RUN touch src/main.rs && cargo build --release
+RUN touch src/main.rs && cargo build --release --locked
 
 # ==============================================================================
 # Stage 2: Minimal hardened runtime image (Debian Bookworm matches builder glibc)

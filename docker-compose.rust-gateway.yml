@@ -28,13 +28,15 @@ services:
         VERSION: ${SUB2API_VERSION:-0.2.30}
         COMMIT: ${SUB2API_COMMIT:-v0.2.30-rust-gateway}
     environment:
-      # Native Rust TLS bridge routing (covers all 5 OpenAI/ChatGPT OAuth surfaces)
+      # Native Rust TLS bridge routing (covers all OpenAI/ChatGPT OAuth surfaces)
       GATEWAY_OPENAI_RUST_TLS_BRIDGE_URL: ${GATEWAY_OPENAI_RUST_TLS_BRIDGE_URL:-http://codex-tls-bridge:8090}
       GATEWAY_OPENAI_RUST_TLS_BRIDGE_AUTH: ${GATEWAY_OPENAI_RUST_TLS_BRIDGE_AUTH:-${BRIDGE_AUTH_TOKEN:?BRIDGE_AUTH_TOKEN is required}}
       GATEWAY_OPENAI_RUST_TLS_BRIDGE_HOSTS: ${GATEWAY_OPENAI_RUST_TLS_BRIDGE_HOSTS:-chatgpt.com,auth.openai.com}
-      GATEWAY_OPENAI_RUST_TLS_BRIDGE_PATH_PREFIX: ${GATEWAY_OPENAI_RUST_TLS_BRIDGE_PATH_PREFIX:-/backend-api/codex,/backend-api/wham,/backend-api/accounts,/backend-api/subscriptions,/backend-api/settings,/oauth/token,/api/accounts/v1/user-auth-credential/whoami}
-      # Fail-closed guard: hard-block outbound Go coder/websocket dials to chatgpt.com
-      GATEWAY_OPENAI_WS_FORCE_HTTP: ${GATEWAY_OPENAI_WS_FORCE_HTTP:-true}
+      GATEWAY_OPENAI_RUST_TLS_BRIDGE_PATH_PREFIX: ${GATEWAY_OPENAI_RUST_TLS_BRIDGE_PATH_PREFIX:-/backend-api/codex,/backend-api/wham,/backend-api/accounts,/backend-api/subscriptions,/backend-api/settings,/backend-api/referrals,/oauth/token,/api/accounts/v1/user-auth-credential/whoami,/api/accounts/v1/agent}
+      # Fail-closed guard: hard-block outbound Go coder/websocket dials to chatgpt.com.
+      # Uses a dedicated override var so upstream deploy/.env.example's
+      # GATEWAY_OPENAI_WS_FORCE_HTTP=false never silently disables this guard.
+      GATEWAY_OPENAI_WS_FORCE_HTTP: ${RUST_GATEWAY_WS_FORCE_HTTP:-true}
       # Optional fallback if specific proxies hit CF 403 on accounts/check or settings only
       GATEWAY_OPENAI_PRIVACY_KEEP_FIREFOX: ${GATEWAY_OPENAI_PRIVACY_KEEP_FIREFOX:-false}
     depends_on:

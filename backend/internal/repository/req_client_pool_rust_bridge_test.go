@@ -9,8 +9,10 @@ import (
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/httpclient"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
 )
@@ -181,4 +183,177 @@ func TestCreatePrivacyReqClient_PropagatesBridgeAccountIDFromContext(t *testing.
 		require.True(t, resp.IsSuccessState(), target)
 	}
 	require.Equal(t, []string{"sub2api-77", "sub2api-77", "sub2api-77", "sub2api-77"}, seenTags)
+}
+
+func TestGetSharedReqClient_DisablesCookieJarAndBlocksCrossAccountLeakage(t *testing.T) {
+	var seenCookies []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenCookies = append(seenCookies, r.Header.Get("Cookie"))
+		http.SetCookie(w, &http.Cookie{Name: "__cf_bm", Value: "acct-a-secret", Path: "/"})
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	for _, opts := range []reqClientOptions{
+		{Timeout: 5 * time.Second},
+		{Timeout: 5 * time.Second, Impersonate: true},
+		{Timeout: 5 * time.Second, RustTLSBridge: true},
+		{Timeout: 5 * time.Second, Impersonate: true, RustTLSBridge: true, KeepFirefoxNonWham: true},
+		{Timeout: 5 * time.Second, OmitDefaultUserAgent: true},
+	} {
+		client, err := getSharedReqClient(opts)
+		require.NoError(t, err)
+		require.Nil(t, client.GetClient().Jar, "shared req.Client MUST disable CookieJar to prevent cross-account cookie contamination")
+	}
+
+	client, err := getSharedReqClient(reqClientOptions{Timeout: 5 * time.Second})
+	require.NoError(t, err)
+	_, err = client.R().Get(srv.URL + "/first")
+	require.NoError(t, err)
+	_, err = client.R().Get(srv.URL + "/second")
+	require.NoError(t, err)
+	require.Equal(t, []string{"", ""}, seenCookies, "second account request must never inherit Set-Cookie from first account")
+}
+
+func TestCreatePrivacyReqClient_BridgeBlocksRedirectsStripsCookieAndResolvesContextUA(t *testing.T) {
+	customPersonaUA := "codex_cli_rs/" + service.CodexCanonicalClientVersion() + " (Mac OS 15.3.1; arm64) iTerm.app"
+
+	var outsideHits atomic.Int32
+	outsideSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		outsideHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer outsideSrv.Close()
+
+	var gotUA, gotCookie, gotOrigin, gotReferer, gotAccept, gotSecFetch string
+	bridgeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotUA = r.Header.Get("User-Agent")
+		gotCookie = r.Header.Get("Cookie")
+		gotOrigin = r.Header.Get("Origin")
+		gotReferer = r.Header.Get("Referer")
+		gotAccept = r.Header.Get("Accept")
+		gotSecFetch = r.Header.Get("Sec-Fetch-Mode")
+		if r.URL.Path == "/backend-api/accounts/redirect" {
+			w.Header().Set("Location", outsideSrv.URL+"/escaped")
+			w.WriteHeader(http.StatusFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer bridgeSrv.Close()
+
+	t.Setenv(httpclient.EnvOpenAIRustTLSBridgeURL, bridgeSrv.URL)
+	t.Setenv(httpclient.EnvOpenAIRustTLSBridgeAuth, "bridge-secret")
+	t.Setenv(httpclient.EnvOpenAIRustTLSBridgeHosts, "chatgpt.com")
+	t.Setenv(httpclient.EnvOpenAIRustTLSBridgePathPrefix, "/backend-api/accounts,/backend-api/wham,/backend-api/settings")
+	t.Setenv(EnvOpenAIPrivacyKeepFirefox, "")
+
+	client, err := CreatePrivacyReqClient("")
+	require.NoError(t, err)
+	require.Nil(t, client.GetClient().Jar)
+
+	// 1. Privacy request with Origin/Referer/Accept/sec-fetch/Cookie and NO explicit User-Agent
+	// must strip all browser/cookie headers and inject account Codex persona UA from context.
+	ctx := openai.WithCodexUserAgent(context.Background(), customPersonaUA)
+	resp, err := client.R().
+		SetContext(ctx).
+		SetHeader("Origin", "https://chatgpt.com").
+		SetHeader("Referer", "https://chatgpt.com/").
+		SetHeader("Accept", "application/json").
+		SetHeader("sec-fetch-mode", "cors").
+		SetHeader("Cookie", "__cf_bm=leaked").
+		Get("https://chatgpt.com/backend-api/accounts/check")
+	require.NoError(t, err)
+	require.True(t, resp.IsSuccessState())
+	require.Equal(t, customPersonaUA, gotUA)
+	require.Empty(t, gotCookie)
+	require.Empty(t, gotOrigin)
+	require.Empty(t, gotReferer)
+	require.Empty(t, gotAccept)
+	require.Empty(t, gotSecFetch)
+
+	// 2. Upstream 3xx from bridge must NOT escape via redirect policy.
+	redirResp, err := client.R().SetContext(ctx).Get("https://chatgpt.com/backend-api/accounts/redirect")
+	require.NoError(t, err)
+	require.Equal(t, http.StatusFound, redirResp.StatusCode)
+	require.Zero(t, outsideHits.Load())
+}
+
+func TestCreatePrivacyReqClient_NoBridgePreservesCoherentFirefoxHeaders(t *testing.T) {
+	var gotUA, gotOrigin, gotReferer, gotAccept string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotUA = r.Header.Get("User-Agent")
+		gotOrigin = r.Header.Get("Origin")
+		gotReferer = r.Header.Get("Referer")
+		gotAccept = r.Header.Get("Accept")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	t.Setenv(httpclient.EnvOpenAIRustTLSBridgeURL, "")
+	t.Setenv(EnvOpenAIPrivacyKeepFirefox, "")
+
+	client, err := CreatePrivacyReqClient("")
+	require.NoError(t, err)
+	require.Nil(t, client.GetClient().Jar)
+
+	// Mimic openai_privacy_service.go (sets Origin/Referer/Accept, does NOT set User-Agent).
+	resp, err := client.R().
+		SetHeader("Origin", "https://chatgpt.com").
+		SetHeader("Referer", "https://chatgpt.com/").
+		SetHeader("Accept", "application/json").
+		Get(srv.URL + "/backend-api/accounts/check")
+	require.NoError(t, err)
+	require.True(t, resp.IsSuccessState())
+	require.Contains(t, gotUA, "Firefox", "non-bridge mode must emit coherent Firefox UA")
+	require.NotContains(t, gotUA, "codex_cli_rs", "non-bridge Firefox TLS must never mix Codex CLI UA")
+	require.Equal(t, "https://chatgpt.com", gotOrigin)
+	require.Equal(t, "https://chatgpt.com/", gotReferer)
+	require.Equal(t, "application/json", gotAccept)
+}
+
+func TestUnwrapGzipResponseBody_EmptyAndNoContentSafe(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		length int64
+	}{
+		{name: "204_no_content", status: http.StatusNoContent, length: -1},
+		{name: "304_not_modified", status: http.StatusNotModified, length: -1},
+		{name: "zero_content_length", status: http.StatusOK, length: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := &http.Response{
+				StatusCode:    tc.status,
+				ContentLength: tc.length,
+				Header:        http.Header{"Content-Encoding": []string{"gzip"}},
+				Body:          io.NopCloser(bytes.NewReader(nil)),
+			}
+			require.NoError(t, unwrapGzipResponseBody(resp))
+		})
+	}
+}
+
+func TestGetSharedReqClient_OmitDefaultUserAgentDoesNotMutateCallerRequest(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.Empty(t, r.Header.Get("User-Agent"))
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	client, err := getSharedReqClient(reqClientOptions{
+		Timeout:              5 * time.Second,
+		OmitDefaultUserAgent: true,
+	})
+	require.NoError(t, err)
+
+	origReq, err := http.NewRequest(http.MethodGet, srv.URL, nil)
+	require.NoError(t, err)
+	origReq.Header.Set("User-Agent", "req/v3-test")
+
+	resp, err := client.GetTransport().RoundTrip(origReq)
+	require.NoError(t, err)
+	_ = resp.Body.Close()
+	require.Equal(t, "req/v3-test", origReq.Header.Get("User-Agent"), "RoundTrip must clone header before mutating User-Agent")
 }

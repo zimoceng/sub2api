@@ -25,7 +25,10 @@ func (s *httpUpstreamService) tryDoRustTLSBridge(
 	profile service.HTTPUpstreamProfile,
 ) (*http.Response, bool, error) {
 	accountTag := ""
-	if accountID > 0 {
+	if req != nil {
+		accountTag = httpclient.BridgeAccountIDFromContext(req.Context())
+	}
+	if accountTag == "" && accountID > 0 {
 		accountTag = fmt.Sprintf("sub2api-%d", accountID)
 	}
 	bridgeReq, handled, err := httpclient.PrepareRustTLSBridgeRequestWithAccountTag(req, proxyURL, accountTag)

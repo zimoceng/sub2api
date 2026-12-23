@@ -175,13 +175,27 @@ func ResolveAccountCodexUserAgent(account *Account) string {
 	return ResolveAccountCodexIdentity(account).userAgent
 }
 
+// openAICredentialBridgeAccountID returns the owning credential account ID for
+// Rust TLS bridge pool isolation so Spark shadow accounts unify onto their parent
+// account's connection pool and Cloudflare Cookie Jar.
+func openAICredentialBridgeAccountID(account *Account) int64 {
+	if account == nil {
+		return 0
+	}
+	if account.IsShadow() && account.ParentAccountID != nil && *account.ParentAccountID > 0 {
+		return *account.ParentAccountID
+	}
+	return account.ID
+}
+
 // withOpenAIBridgeAccountID attaches the canonical per-account Rust TLS bridge
-// pool tag ("sub2api-<id>") to ctx when account has a positive ID.
+// pool tag ("sub2api-<id>") to ctx when account has a positive credential ID.
 func withOpenAIBridgeAccountID(ctx context.Context, account *Account) context.Context {
-	if account == nil || account.ID <= 0 {
+	id := openAICredentialBridgeAccountID(account)
+	if id <= 0 {
 		return ctx
 	}
-	return httpclient.WithBridgeAccountID(ctx, fmt.Sprintf("sub2api-%d", account.ID))
+	return httpclient.WithBridgeAccountID(ctx, fmt.Sprintf("sub2api-%d", id))
 }
 
 // withOpenAICodexAccountContext attaches both the canonical per-account Rust
@@ -301,7 +315,7 @@ func applyOpenAICodexProbeHeaders(h http.Header) {
 		return
 	}
 	ensureCodexIdentityHeaders(h)
-	h.Set("X-Codex-Window-ID", uuid.NewString())
+	h.Set("X-Codex-Window-ID", uuid.Must(uuid.NewV7()).String()+":0")
 }
 
 // enforceCodexIdentityHeaders 收口 OAuth（ChatGPT 内部接口）出站请求的客户端身份头。

@@ -129,6 +129,7 @@ func (s *OpenAIQuotaService) QueryReferralEligibility(ctx context.Context, id in
 	}
 	callCtx, cancel := context.WithTimeout(ctx, openaiQuotaUpstreamTimeout)
 	defer cancel()
+	callCtx = withOpenAICodexAccountContext(callCtx, account)
 	program := referralProgram(account)
 	call, err := s.referralCall(callCtx, id, program)
 	if err != nil {
@@ -189,6 +190,7 @@ func (s *OpenAIQuotaService) SendReferralInvite(ctx context.Context, id int64, i
 	}
 	callCtx, cancel := context.WithTimeout(ctx, openaiQuotaUpstreamTimeout)
 	defer cancel()
+	callCtx = withOpenAICodexAccountContext(callCtx, account)
 	call, err := s.referralCall(callCtx, id, eligibility.ProgramID)
 	if err != nil {
 		return nil, err

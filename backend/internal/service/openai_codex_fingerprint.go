@@ -287,6 +287,8 @@ type codexFingerprintIDs struct {
 	turnID                        string
 	windowID                      string
 	turnStartedAtUnixMs           int64
+	originalHeaderSessionID       string
+	scopedHeaderSessionID         string
 	originalBodySessionID         string
 	originalBodySessionIDCaptured bool
 }
@@ -306,9 +308,10 @@ func resolveCodexFingerprintIDs(account *Account, clientSessionID string, mode c
 	}
 
 	ids := &codexFingerprintIDs{
-		accountID:           account.ID,
-		mode:                mode,
-		turnStartedAtUnixMs: time.Now().UnixMilli(),
+		accountID:               account.ID,
+		mode:                    mode,
+		turnStartedAtUnixMs:     time.Now().UnixMilli(),
+		originalHeaderSessionID: strings.TrimSpace(clientSessionID),
 	}
 
 	ids.installationID = resolveConvergedInstallationID(account, seed)
@@ -510,13 +513,22 @@ func captureCodexFingerprintOriginalBodySessionIDRaw(ids *codexFingerprintIDs, v
 }
 
 func shouldRewriteCodexFingerprintPromptCacheKey(ids *codexFingerprintIDs, promptCacheKey string) bool {
-	if ids == nil || !ids.originalBodySessionIDCaptured || ids.originalBodySessionID == "" || ids.sessionID == "" {
+	if ids == nil || ids.sessionID == "" {
 		return false
 	}
 	if ids.mode != codexFingerprintSession && ids.mode != codexFingerprintFull {
 		return false
 	}
-	return promptCacheKey == ids.originalBodySessionID
+	if ids.originalBodySessionIDCaptured && ids.originalBodySessionID != "" && promptCacheKey == ids.originalBodySessionID {
+		return true
+	}
+	if ids.originalHeaderSessionID != "" && promptCacheKey == ids.originalHeaderSessionID {
+		return true
+	}
+	if ids.scopedHeaderSessionID != "" && promptCacheKey == ids.scopedHeaderSessionID {
+		return true
+	}
+	return false
 }
 
 func applyCodexFingerprintPromptCacheKey(reqBody map[string]any, ids *codexFingerprintIDs) bool {

@@ -1194,6 +1194,7 @@ func decodeCachedAccountPayload(payload string) (*service.Account, error) {
 	if err := json.Unmarshal([]byte(payload), &account); err != nil {
 		return nil, err
 	}
+	account.GuardInitialProxy()
 	return &account, nil
 }
 
@@ -1579,6 +1580,9 @@ func buildSchedulerMetadataAccount(account service.Account) service.Account {
 			metadata.Extra = make(map[string]any)
 		}
 		metadata.Extra[service.CodexVideoReadBridgeExtraKey] = *override
+	}
+	if account.ValidateInitialProxy() != nil {
+		metadata.Schedulable = false
 	}
 	return metadata
 }

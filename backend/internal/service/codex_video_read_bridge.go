@@ -580,10 +580,7 @@ func (s *OpenAIGatewayService) forwardOpenAICodexVideoRead(
 		return nil, s.writeOpenAIVideoLocalError(c, http.StatusUnprocessableEntity, "invalid_request_error", openaivideo.ErrUnsupported.Error(), openaivideo.ErrUnsupported)
 	}
 
-	proxyURL := ""
-	if account.ProxyID != nil && account.Proxy != nil {
-		proxyURL = account.Proxy.URL()
-	}
+	proxyURL := account.BoundProxyURL()
 
 	isCodexCLI := false
 	if c != nil {

@@ -2,6 +2,7 @@ package repository
 
 import (
 	"compress/gzip"
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -11,8 +12,10 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/httpclient"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/proxyurl"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/servertiming"
+	"github.com/Wei-Shaw/sub2api/internal/service"
 
 	"github.com/imroc/req/v3"
 )
@@ -58,7 +61,9 @@ func getSharedReqClient(opts reqClientOptions) (*req.Client, error) {
 		}
 	}
 
-	client := req.C().SetTimeout(opts.Timeout)
+	// Always disable imroc/req's shared CookieJar so sibling accounts sharing a
+	// pooled *req.Client can never leak Cloudflare/session cookies across accounts.
+	client := req.C().SetTimeout(opts.Timeout).SetCookieJar(nil)
 	if opts.ForceHTTP2 {
 		client = client.EnableForceHTTP2()
 	}
@@ -86,12 +91,14 @@ func getSharedReqClient(opts reqClientOptions) (*req.Client, error) {
 				if r != nil && r.Header != nil {
 					ua := strings.TrimSpace(r.Header.Get("User-Agent"))
 					if ua == "" || strings.HasPrefix(ua, "req/v3") {
-						for k := range r.Header {
+						cloned := r.Clone(r.Context())
+						for k := range cloned.Header {
 							if strings.EqualFold(k, "User-Agent") {
-								delete(r.Header, k)
+								delete(cloned.Header, k)
 							}
 						}
-						r.Header["User-Agent"] = []string{""}
+						cloned.Header["User-Agent"] = []string{""}
+						return rt.RoundTrip(cloned)
 					}
 				}
 				return rt.RoundTrip(r)
@@ -99,12 +106,14 @@ func getSharedReqClient(opts reqClientOptions) (*req.Client, error) {
 		})
 	}
 	if opts.RustTLSBridge {
+		// Never follow upstream 3xx redirects out of the Rust TLS bridge prefix.
+		client = client.SetRedirectPolicy(req.NoRedirectPolicy())
 		proxyForBridge := trimmed
 		timeout := opts.Timeout
 		keepFirefoxNonWham := opts.KeepFirefoxNonWham
 		client.GetTransport().WrapRoundTripFunc(func(rt http.RoundTripper) req.HttpRoundTripFunc {
 			return func(r *http.Request) (*http.Response, error) {
-				if keepFirefoxNonWham && (r == nil || r.URL == nil || !strings.HasPrefix(r.URL.Path, "/backend-api/wham")) {
+				if keepFirefoxNonWham && (r == nil || r.URL == nil || (!strings.HasPrefix(r.URL.Path, "/backend-api/wham") && !strings.HasPrefix(r.URL.Path, "/backend-api/referrals"))) {
 					return rt.RoundTrip(r)
 				}
 				bridgeReq, handled, bridgeErr := httpclient.PrepareRustTLSBridgeRequest(r, proxyForBridge)
@@ -114,7 +123,7 @@ func getSharedReqClient(opts reqClientOptions) (*req.Client, error) {
 				if bridgeErr != nil {
 					return nil, bridgeErr
 				}
-				sanitizePrivacyBridgeRequestHeaders(bridgeReq.Header, keepFirefoxNonWham)
+				sanitizePrivacyBridgeRequestHeaders(bridgeReq.Header, r.Context())
 				resp, rtErr := httpclient.GetRustTLSBridgeTransport(timeout).RoundTrip(bridgeReq)
 				if rtErr != nil || resp == nil {
 					return resp, rtErr
@@ -155,7 +164,8 @@ func (g *gzipReadCloser) Close() error {
 }
 
 func unwrapGzipResponseBody(resp *http.Response) error {
-	if resp == nil || resp.Body == nil {
+	if resp == nil || resp.Body == nil || resp.ContentLength == 0 ||
+		resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusNotModified {
 		return nil
 	}
 	ce := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
@@ -174,7 +184,7 @@ func unwrapGzipResponseBody(resp *http.Response) error {
 	return nil
 }
 
-func sanitizePrivacyBridgeRequestHeaders(h http.Header, stripFirefoxHeaders bool) {
+func sanitizePrivacyBridgeRequestHeaders(h http.Header, ctx context.Context) {
 	if h == nil {
 		return
 	}
@@ -185,28 +195,28 @@ func sanitizePrivacyBridgeRequestHeaders(h http.Header, stripFirefoxHeaders bool
 			}
 		}
 	}
-	deleteHeaderCaseInsensitive("Accept-Encoding")
-	if ua := strings.TrimSpace(h.Get("User-Agent")); ua == "" || strings.HasPrefix(ua, "req/v3") || (stripFirefoxHeaders && strings.HasPrefix(ua, "Mozilla/")) {
-		deleteHeaderCaseInsensitive("User-Agent")
-		h["User-Agent"] = []string{""}
+	for _, name := range []string{
+		"Accept-Encoding",
+		"Cookie",
+		"Accept",
+		"Accept-Language",
+		"Sec-Fetch-Site",
+		"Sec-Fetch-Mode",
+		"Sec-Fetch-Dest",
+		"Sec-Fetch-User",
+		"Upgrade-Insecure-Requests",
+		"Priority",
+		"Te",
+		"Origin",
+		"Referer",
+		"Dnt",
+	} {
+		deleteHeaderCaseInsensitive(name)
 	}
-	if stripFirefoxHeaders {
-		for _, name := range []string{
-			"Accept",
-			"Accept-Language",
-			"Sec-Fetch-Site",
-			"Sec-Fetch-Mode",
-			"Sec-Fetch-Dest",
-			"Sec-Fetch-User",
-			"Upgrade-Insecure-Requests",
-			"Priority",
-			"Te",
-			"Origin",
-			"Referer",
-			"Dnt",
-		} {
-			deleteHeaderCaseInsensitive(name)
-		}
+	if ua := strings.TrimSpace(h.Get("User-Agent")); ua == "" || strings.HasPrefix(ua, "req/v3") || strings.HasPrefix(ua, "Mozilla/") {
+		resolvedUA, _ := service.ResolveCodexAuthIdentity(openai.CodexUserAgentFromContext(ctx))
+		deleteHeaderCaseInsensitive("User-Agent")
+		h.Set("User-Agent", resolvedUA)
 	}
 }
 

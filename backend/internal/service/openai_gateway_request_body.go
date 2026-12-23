@@ -1062,6 +1062,9 @@ func normalizeOpenAICodexCompactReasoningEffort(body []byte, effectiveModel stri
 
 func resolveOpenAICompactSessionID(c *gin.Context) string {
 	if c != nil {
+		if sessionID := strings.TrimSpace(c.GetHeader("session-id")); sessionID != "" {
+			return sessionID
+		}
 		if sessionID := strings.TrimSpace(c.GetHeader("session_id")); sessionID != "" {
 			return sessionID
 		}
@@ -1074,7 +1077,7 @@ func resolveOpenAICompactSessionID(c *gin.Context) string {
 			}
 		}
 	}
-	return uuid.NewString()
+	return uuid.Must(uuid.NewV7()).String()
 }
 
 // openAIResponsesRequestPathSuffix 返回可拼接到上游 /responses URL 后面的子路径。

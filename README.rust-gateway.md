@@ -58,10 +58,10 @@ Downstream Client / CLI
 4. **True 1-Account-1-Pool Isolation Across All 5 OAuth Surfaces**
    - Routes all 5 surfaces through `codex-tls-bridge` with `X-Bridge-Account-Id: sub2api-<id>`:
      1. Inference & compact (`/backend-api/codex`)
-     2. Quota & usage (`/backend-api/wham`)
+     2. Quota, usage & referrals (`/backend-api/wham`, `/backend-api/referrals`)
      3. Accounts & subscriptions (`/backend-api/accounts`, `/backend-api/subscriptions`)
      4. Privacy & settings (`/backend-api/settings`)
-     5. OAuth token refresh & whoami (`/oauth/token`, `/api/accounts/v1/user-auth-credential/whoami`)
+     5. OAuth token refresh, whoami & agent registration (`/oauth/token`, `/api/accounts/v1/user-auth-credential/whoami`, `/api/accounts/v1/agent`)
    - Keys connection pools by `(account_tag, normalized_proxy_url)` so sibling accounts sharing a residential proxy IP never coalesce onto a shared TCP/TLS/H2 socket.
 5. **True RFC 9562 UUIDv7 in `session` & `full` Modes**
    - Preserves 48-bit Unix millisecond timestamps and RFC 9562 v7 version/variant bits when deriving scoped `session-id`, `thread-id`, `prompt_cache_key`, `window_id`, and `x-client-request-id`.
@@ -93,7 +93,7 @@ echo "BRIDGE_AUTH_TOKEN=$(openssl rand -hex 32)" >> deploy/.env
 chmod 600 deploy/.env
 ```
 
-> Tip: `docker-compose.rust-gateway.yml` automatically wires `BRIDGE_AUTH_TOKEN` into both `codex-tls-bridge` and `sub2api` (`GATEWAY_OPENAI_RUST_TLS_BRIDGE_AUTH`), so both services always stay in sync.
+> Tip: `docker-compose.rust-gateway.yml` automatically wires `BRIDGE_AUTH_TOKEN` into both `codex-tls-bridge` and `sub2api` (`GATEWAY_OPENAI_RUST_TLS_BRIDGE_AUTH`), so both services always stay in sync. It also sets `GATEWAY_OPENAI_WS_FORCE_HTTP: ${RUST_GATEWAY_WS_FORCE_HTTP:-true}` (instead of inheriting upstream `deploy/.env.example`'s `GATEWAY_OPENAI_WS_FORCE_HTTP=false`) so the fail-closed WebSocket guard stays active by default; only set `RUST_GATEWAY_WS_FORCE_HTTP=false` if you explicitly intend to disable it.
 
 ### 2. Build & Launch in One Command / 一键构建并启动
 
@@ -132,13 +132,16 @@ curl -s -o /dev/null -w "%{http_code}\n" \
 If you already operate an external `sub2api` Compose stack and want to run only `codex-tls-bridge` separately:
 
 ```bash
+# Find the exact Compose network name used by your existing sub2api stack:
+docker network ls | grep sub2api-network
+
 cd codex-tls-bridge
 cp .env.example .env
-# Edit BRIDGE_AUTH_TOKEN and SUB2API_DOCKER_NETWORK in .env
+# Edit BRIDGE_AUTH_TOKEN and SUB2API_DOCKER_NETWORK (from the output above) in .env
 DOCKER_BUILDKIT=1 docker compose up -d --build
 ```
 
-Then set the matching `GATEWAY_OPENAI_RUST_TLS_BRIDGE_*` and `GATEWAY_OPENAI_WS_FORCE_HTTP=true` variables on your `sub2api` container.
+Then set the matching `GATEWAY_OPENAI_RUST_TLS_BRIDGE_*` (including `/backend-api/codex,/backend-api/wham,/backend-api/accounts,/backend-api/subscriptions,/backend-api/settings,/backend-api/referrals,/oauth/token,/api/accounts/v1/user-auth-credential/whoami,/api/accounts/v1/agent`) and `GATEWAY_OPENAI_WS_FORCE_HTTP=true` variables on your `sub2api` container.
 
 ---
 

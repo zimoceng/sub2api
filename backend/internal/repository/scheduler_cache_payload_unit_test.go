@@ -82,7 +82,9 @@ func TestSchedulerCacheAccountOmitsExpandedGroups(t *testing.T) {
 					for _, membership := range full.AccountGroups {
 						require.True(t, membership.Group == nil && membership.Account == nil, "full cache must omit relationship objects")
 					}
-					require.Equal(t, &expected, full, "hydration must retain account configuration and membership")
+					expectedDecoded := expected
+					expectedDecoded.GuardInitialProxy()
+					require.Equal(t, &expectedDecoded, full, "hydration must retain account configuration and membership")
 					payload, err := cache.rdb.Get(ctx, schedulerAccountKey(strconv.FormatInt(account.ID, 10))).Bytes()
 					require.NoError(t, err)
 					require.NotContains(t, string(payload), "unused group configuration")
@@ -113,4 +115,61 @@ func TestSchedulerCacheReadsLegacyExpandedGroups(t *testing.T) {
 	full, err := cache.GetAccount(ctx, account.ID)
 	require.NoError(t, err)
 	require.Equal(t, &account, full, "rolling upgrades can still read records written by old instances")
+}
+
+func TestDecodeCachedAccountPayload_AppliesGuardInitialProxy(t *testing.T) {
+	proxyID := int64(42)
+	past := time.Now().Add(-time.Hour)
+
+	// 1. Cached OpenAI OAuth account with hydrated proxy gets RequireValid=true on decode.
+	withProxy := service.Account{
+		ID:       9001,
+		Platform: service.PlatformOpenAI,
+		Type:     service.AccountTypeOAuth,
+		Status:   service.StatusActive,
+		Schedulable: true,
+		ProxyID:  &proxyID,
+		Proxy: &service.Proxy{
+			ID:        proxyID,
+			Protocol:  "socks5",
+			Host:      "proxy.example.com",
+			Port:      1080,
+			Status:    service.StatusActive,
+			ExpiresAt: &past,
+		},
+	}
+	rawWithProxy, err := json.Marshal(withProxy)
+	require.NoError(t, err)
+	decoded, err := decodeCachedAccountPayload(string(rawWithProxy))
+	require.NoError(t, err)
+	require.NotNil(t, decoded.Proxy)
+	require.True(t, decoded.Proxy.RequireValid, "decoded cached account must apply GuardInitialProxy")
+	require.ErrorIs(t, decoded.ValidateInitialProxy(), service.ErrOAuthInitialProxyUnavailable)
+	require.False(t, decoded.IsSchedulable())
+	require.NotEmpty(t, decoded.Proxy.URL())
+	require.Contains(t, decoded.Proxy.URL(), "oauth-initial-proxy-unavailable")
+
+	// Metadata projection marks expired-proxy account unschedulable before selection.
+	meta := buildSchedulerMetadataAccount(*decoded)
+	require.False(t, meta.Schedulable)
+	require.False(t, meta.IsSchedulable())
+
+	// 2. Missing proxy stays nil (no phantom empty Proxy) and ProxyID stays intact.
+	missingProxy := service.Account{
+		ID:          9002,
+		Platform:    service.PlatformOpenAI,
+		Type:        service.AccountTypeOAuth,
+		Status:      service.StatusActive,
+		Schedulable: true,
+		ProxyID:     &proxyID,
+	}
+	rawMissing, err := json.Marshal(missingProxy)
+	require.NoError(t, err)
+	decodedMissing, err := decodeCachedAccountPayload(string(rawMissing))
+	require.NoError(t, err)
+	require.Nil(t, decodedMissing.Proxy, "GuardInitialProxy must not fabricate a phantom empty Proxy")
+	require.NotNil(t, decodedMissing.ProxyID)
+	require.Equal(t, proxyID, *decodedMissing.ProxyID)
+	require.ErrorIs(t, decodedMissing.ValidateInitialProxy(), service.ErrOAuthInitialProxyUnavailable)
+	require.Contains(t, decodedMissing.BoundProxyURL(), "oauth-initial-proxy-unavailable")
 }

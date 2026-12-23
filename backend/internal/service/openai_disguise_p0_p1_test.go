@@ -50,8 +50,7 @@ func TestP0_1_BuildCodexCommonHeaders_MinimalOfficialCLIOnly(t *testing.T) {
 	require.False(t, hasFedRAMP)
 }
 
-func TestP0_1_PrivacyAndAccountEndpoints_MinimalHeaders(t *testing.T) {
-	wantUA := CodexCanonicalUserAgent()
+func TestP0_1_PrivacyAndAccountEndpoints_CoherentBrowserDefaultsNoCodexUAOverwrite(t *testing.T) {
 	var seen []struct {
 		method      string
 		path        string
@@ -61,8 +60,6 @@ func TestP0_1_PrivacyAndAccountEndpoints_MinimalHeaders(t *testing.T) {
 		origin      string
 		referer     string
 		accept      string
-		secFetch    string
-		oaiLang     string
 	}
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -75,8 +72,6 @@ func TestP0_1_PrivacyAndAccountEndpoints_MinimalHeaders(t *testing.T) {
 			origin      string
 			referer     string
 			accept      string
-			secFetch    string
-			oaiLang     string
 		}{
 			method:      r.Method,
 			path:        r.URL.Path,
@@ -86,8 +81,6 @@ func TestP0_1_PrivacyAndAccountEndpoints_MinimalHeaders(t *testing.T) {
 			origin:      r.Header.Get("Origin"),
 			referer:     r.Header.Get("Referer"),
 			accept:      r.Header.Get("Accept"),
-			secFetch:    r.Header.Get("sec-fetch-mode") + r.Header.Get("sec-fetch-site") + r.Header.Get("sec-fetch-dest"),
-			oaiLang:     r.Header.Get("oai-language"),
 		})
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
@@ -111,8 +104,10 @@ func TestP0_1_PrivacyAndAccountEndpoints_MinimalHeaders(t *testing.T) {
 		chatGPTSubscriptionsURL = oldSubs
 	})
 
+	// Mimic Firefox impersonated client (used when KEEP_FIREFOX=true or no Rust bridge):
+	// openai_privacy_service MUST NOT overwrite Firefox UA with codex_cli_rs!
 	factory := func(string) (*req.Client, error) {
-		return req.C().SetTimeout(5 * time.Second), nil
+		return req.C().SetTimeout(5 * time.Second).ImpersonateFirefox(), nil
 	}
 
 	require.Equal(t, PrivacyModeTrainingOff, disableOpenAITraining(context.Background(), factory, "tok-1", ""))
@@ -123,13 +118,12 @@ func TestP0_1_PrivacyAndAccountEndpoints_MinimalHeaders(t *testing.T) {
 
 	require.Len(t, seen, 3)
 	for _, rec := range seen {
-		require.Equal(t, wantUA, rec.userAgent, rec.path)
+		require.Contains(t, rec.userAgent, "Firefox", rec.path)
+		require.NotContains(t, rec.userAgent, "codex_cli_rs", rec.path)
 		require.Equal(t, "Bearer tok-1", rec.auth, rec.path)
-		require.Empty(t, rec.origin, rec.path)
-		require.Empty(t, rec.referer, rec.path)
-		require.Empty(t, rec.accept, rec.path)
-		require.Empty(t, rec.secFetch, rec.path)
-		require.Empty(t, rec.oaiLang, rec.path)
+		require.Equal(t, "https://chatgpt.com", rec.origin, rec.path)
+		require.Equal(t, "https://chatgpt.com/", rec.referer, rec.path)
+		require.Equal(t, "application/json", rec.accept, rec.path)
 	}
 	require.Equal(t, http.MethodPatch, seen[0].method)
 	require.Equal(t, "application/json", seen[0].contentType)
@@ -172,31 +166,83 @@ func TestP0_1_RefreshEnrichment24hThrottle(t *testing.T) {
 	openAIRefreshEnrichLast.Delete("throttle-acct-1|throttle-user-1")
 	t.Cleanup(func() { openAIRefreshEnrichLast.Delete("throttle-acct-1|throttle-user-1") })
 
+	// Pure check does not mutate timestamp until enrichment succeeds.
 	require.True(t, shouldEnrichOpenAITokenOnRefresh(info, t0))
+	require.True(t, shouldEnrichOpenAITokenOnRefresh(info, t0.Add(time.Minute)))
+	recordOpenAITokenRefreshEnriched(info, t0)
 	require.False(t, shouldEnrichOpenAITokenOnRefresh(info, t0.Add(23*time.Hour+59*time.Minute)))
 	require.True(t, shouldEnrichOpenAITokenOnRefresh(info, t0.Add(24*time.Hour)))
 
-	// End-to-end via RefreshTokenWithClientID: second routine refresh skips enrichment calls.
+	// End-to-end via RefreshTokenWithClientID:
+	// 1) Failed enrichment MUST NOT record timestamp so next refresh retries.
+	// 2) Successful enrichment records timestamp so second refresh within 24h skips.
 	acctID := "e2e-throttle-acct-" + uuid.NewString()
 	userID := "e2e-throttle-user"
 	t.Cleanup(func() { openAIRefreshEnrichLast.Delete(acctID + "|" + userID) })
 
 	var enrichHits atomic.Int32
+	var shouldFail atomic.Bool
+	shouldFail.Store(true)
 	svc := NewOpenAIOAuthService(nil, &p0_1OAuthClientStub{idToken: makeFakeOpenAIIDToken(t, acctID, userID)})
 	defer svc.Stop()
 	svc.SetPrivacyClientFactory(func(string) (*req.Client, error) {
 		enrichHits.Add(1)
-		return nil, errors.New("stop")
+		if shouldFail.Load() {
+			return nil, errors.New("transient failure")
+		}
+		c := req.C().SetTimeout(5 * time.Second)
+		c.GetTransport().WrapRoundTripFunc(func(rt http.RoundTripper) req.HttpRoundTripFunc {
+			return func(r *http.Request) (*http.Response, error) {
+				var body string
+				switch {
+				case strings.Contains(r.URL.Path, "/accounts/check"):
+					body = `{"accounts":{"` + acctID + `":{"account":{"account_id":"` + acctID + `","plan_type":"plus","is_default":true}}}}`
+				case strings.Contains(r.URL.Path, "/subscriptions"):
+					body = `{"plan_type":"plus","active_until":"2026-12-31T00:00:00Z"}`
+				default:
+					body = `{"ok":true}`
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(body)),
+				}, nil
+			}
+		})
+		return c, nil
 	})
 
-	_, err := svc.RefreshTokenWithClientID(context.Background(), "rt-1", "", "")
+	_, err := svc.RefreshTokenWithClientID(context.Background(), "rt-fail", "", "")
 	require.NoError(t, err)
-	firstHits := enrichHits.Load()
-	require.Positive(t, firstHits)
+	afterFailHits := enrichHits.Load()
+	require.Positive(t, afterFailHits)
 
-	_, err = svc.RefreshTokenWithClientID(context.Background(), "rt-2", "", "")
+	// Because previous enrichment failed, the next refresh MUST retry and succeed.
+	shouldFail.Store(false)
+	_, err = svc.RefreshTokenWithClientID(context.Background(), "rt-ok-1", "", "")
 	require.NoError(t, err)
-	require.Equal(t, firstHits, enrichHits.Load(), "second refresh within 24h must skip enrichment calls")
+	afterSuccessHits := enrichHits.Load()
+	require.Greater(t, afterSuccessHits, afterFailHits, "failed enrichment must not lock out retries for 24h")
+
+	// Next refresh within 24h must skip enrichment calls.
+	_, err = svc.RefreshTokenWithClientID(context.Background(), "rt-ok-2", "", "")
+	require.NoError(t, err)
+	require.Equal(t, afterSuccessHits, enrichHits.Load(), "second refresh within 24h must skip enrichment calls")
+
+	// Access-token-only branch in RefreshAccountToken MUST also honor the 24h throttle.
+	atOnlyAcct := &Account{
+		ID:       9101,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeOAuth,
+		Credentials: map[string]any{
+			"access_token":       "at-only",
+			"chatgpt_account_id": acctID,
+			"chatgpt_user_id":    userID,
+		},
+	}
+	_, err = svc.RefreshAccountToken(context.Background(), atOnlyAcct)
+	require.NoError(t, err)
+	require.Equal(t, afterSuccessHits, enrichHits.Load(), "access_token-only refresh within 24h must honor throttle")
 }
 
 // ==================== P0-2 Tests ====================
@@ -530,10 +576,10 @@ func TestP1_3_StructuredLocalTimeRewriteAntiLeakAndZeroRegexCorruption(t *testin
 		"model": "gpt-5.6-sol",
 		"stream": true,
 		"tools": [
-			{"type": "web_search", "user_location": {"type": "approximate", "timezone": "Asia/Shanghai"}}
+			{"type": "web_search", "user_location": {"type": "approximate", "country": "CN", "region": "Beijing", "city": "Beijing", "timezone": "Asia/Shanghai"}}
 		],
 		"web_search_options": {
-			"user_location": {"approximate": {"timezone": "Asia/Shanghai"}}
+			"user_location": {"approximate": {"country": "CN", "city": "Shanghai", "timezone": "Asia/Shanghai"}}
 		},
 		"input": [
 			{
@@ -568,7 +614,7 @@ func TestP1_3_StructuredLocalTimeRewriteAntiLeakAndZeroRegexCorruption(t *testin
 		]
 	}`)
 
-	rewritten := rewriteOpenAILocalTimeContextWithNow(body, "America/New_York", fixedNow)
+	rewritten := rewriteOpenAILocalTimeContextWithAnchor(body, "America/New_York", fixedNow.UnixMilli())
 	require.True(t, gjson.ValidBytes(rewritten))
 
 	// 1. Full clock <environment_context>: instant-preserving conversion across midnight, literal XML (no \u003c).
@@ -578,10 +624,18 @@ func TestP1_3_StructuredLocalTimeRewriteAntiLeakAndZeroRegexCorruption(t *testin
 	require.Contains(t, env0, "<timezone>America/New_York</timezone>")
 	require.NotContains(t, string(rewritten), `\u003cenvironment_context`)
 
-	// 2. Date+timezone <environment_context> (Codex CLI format without <current_time>): timezone rewritten & today date aligned.
+	// 2. Date+timezone <environment_context> anchored to immutable session UUIDv7 timestamp:
+	// converts 2026-12-21 -> 2026-12-20 and NEVER flips later at noon CST (00:00 EST).
 	env1 := gjson.GetBytes(rewritten, "input.1.content.0.text").String()
 	require.Contains(t, env1, "<current_date>2026-12-20</current_date>")
 	require.Contains(t, env1, "<timezone>America/New_York</timezone>")
+
+	// 2b. Without a session UUIDv7 anchor (anchorMs == 0), rewrites ONLY <timezone> and leaves
+	// <current_date> untouched so Turn 1 stays 100% Prompt-Cache-stable across local midnight.
+	unanchored := rewriteOpenAILocalTimeContext(body, "America/New_York")
+	env1Unanchored := gjson.GetBytes(unanchored, "input.1.content.0.text").String()
+	require.Contains(t, env1Unanchored, "<current_date>2026-12-21</current_date>")
+	require.Contains(t, env1Unanchored, "<timezone>America/New_York</timezone>")
 
 	// 3. Anti-regression #4: user prose/code quoting JSON or XML is NEVER corrupted!
 	prose := gjson.GetBytes(rewritten, "input.2.content").String()
@@ -592,9 +646,14 @@ func TestP1_3_StructuredLocalTimeRewriteAntiLeakAndZeroRegexCorruption(t *testin
 	require.Contains(t, gjson.GetBytes(rewritten, "input.3.content").String(), "<timezone>Asia/Shanghai</timezone>")
 	require.Contains(t, gjson.GetBytes(rewritten, "input.4.content").String(), "<timezone>Asia/Shanghai</timezone>")
 
-	// 5. Structured user_location paths rewritten!
+	// 5. Structured user_location paths rewritten AND conflicting geo sibling fields deleted (Low #14)!
 	require.Equal(t, "America/New_York", gjson.GetBytes(rewritten, "tools.0.user_location.timezone").String())
+	require.False(t, gjson.GetBytes(rewritten, "tools.0.user_location.country").Exists(), "conflicting country=CN must be removed")
+	require.False(t, gjson.GetBytes(rewritten, "tools.0.user_location.region").Exists(), "conflicting region=Beijing must be removed")
+	require.False(t, gjson.GetBytes(rewritten, "tools.0.user_location.city").Exists(), "conflicting city=Beijing must be removed")
 	require.Equal(t, "America/New_York", gjson.GetBytes(rewritten, "web_search_options.user_location.approximate.timezone").String())
+	require.False(t, gjson.GetBytes(rewritten, "web_search_options.user_location.approximate.country").Exists())
+	require.False(t, gjson.GetBytes(rewritten, "web_search_options.user_location.approximate.city").Exists())
 }
 
 func TestP1_3_GatewayForwardAndPassthroughRewriteCodexAndNonCodexTimezone(t *testing.T) {
@@ -698,19 +757,45 @@ func TestP1_4_FailClosedProxyGuardForAllBoundOpenAIOAuthAccounts(t *testing.T) {
 	require.False(t, validProxy.RequireValid, "GuardInitialProxy must copy shared Proxy without mutating original")
 	require.Equal(t, "socks5://proxy.example.com:1080", acctValid.Proxy.URL())
 
-	// Missing proxy installs sentinel making URL() return blockedInitialProxyURL (rejected by proxyurl.Parse) and IsSchedulable() == false.
+	// Missing proxy leaves Proxy == nil and ProxyID untouched (no phantom &Proxy{} or &0 ProxyID),
+	// while ValidateInitialProxy / IsSchedulable / BoundProxyURL all fail closed.
 	acctMissing := &Account{ID: 11, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true, ProxyID: &pid}
 	acctMissing.GuardInitialProxy()
+	require.Nil(t, acctMissing.Proxy, "GuardInitialProxy must not fabricate a phantom empty Proxy")
+	require.NotNil(t, acctMissing.ProxyID)
+	require.Equal(t, pid, *acctMissing.ProxyID)
 	require.False(t, acctMissing.IsSchedulable())
-	require.Equal(t, blockedInitialProxyURL, acctMissing.Proxy.URL())
-	_, _, parseErr := proxyurl.Parse(acctMissing.Proxy.URL())
+	require.ErrorIs(t, acctMissing.ValidateInitialProxy(), ErrOAuthInitialProxyUnavailable)
+	require.Equal(t, blockedInitialProxyURL, acctMissing.BoundProxyURL())
+	_, _, parseErr := proxyurl.Parse(acctMissing.BoundProxyURL())
 	require.Error(t, parseErr, "blockedInitialProxyURL must always be rejected by proxyurl.Parse")
 
-	// Expired proxy also fails closed.
+	// Explicit oauth_initial_proxy_required with nil ProxyID must NOT mutate ProxyID to &0.
+	acctNilProxyID := &Account{
+		ID: 111, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true,
+		Extra: map[string]any{OAuthInitialProxyRequiredExtraKey: true},
+	}
+	acctNilProxyID.GuardInitialProxy()
+	require.Nil(t, acctNilProxyID.ProxyID, "GuardInitialProxy must never mutate nil ProxyID to &0")
+	require.Nil(t, acctNilProxyID.Proxy)
+	require.ErrorIs(t, acctNilProxyID.ValidateInitialProxy(), ErrOAuthInitialProxyUnavailable)
+	require.Equal(t, blockedInitialProxyURL, acctNilProxyID.BoundProxyURL())
+
+	// Expired proxy also fails closed via both Proxy.URL() and BoundProxyURL().
 	acctExpired := &Account{ID: 12, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true, ProxyID: &pid, Proxy: expiredProxy}
 	acctExpired.GuardInitialProxy()
 	require.False(t, acctExpired.IsSchedulable())
 	require.Equal(t, blockedInitialProxyURL, acctExpired.Proxy.URL())
+	require.Equal(t, blockedInitialProxyURL, acctExpired.BoundProxyURL())
+
+	// SchedulerSnapshotService.hydrateSelectedAccount rejects dead-proxy accounts cleanly.
+	snapSvc := &SchedulerSnapshotService{
+		cache: &stubHydrateSchedulerCache{accounts: map[int64]*Account{12: acctExpired}},
+		cfg:   &config.Config{},
+	}
+	hydrated, hydrateErr := snapSvc.hydrateSelectedAccount(context.Background(), nil, &Account{ID: 12})
+	require.ErrorIs(t, hydrateErr, ErrOAuthInitialProxyUnavailable)
+	require.Nil(t, hydrated)
 
 	// Background site 1: OpenAIOAuthService.RefreshAccountToken fails closed when proxy lookup fails.
 	oauthSvc := NewOpenAIOAuthService(&stubGuardProxyRepo{err: errors.New("proxy deleted")}, &p0_1OAuthClientStub{})
@@ -1144,13 +1229,13 @@ func TestTier1_3_AccountPersonaPoolAll10ValidAndConsistentAcrossAll5Surfaces(t *
 			acctID := "acct-5surf-" + tc.name + "-" + uuid.NewString()
 			t.Cleanup(func() { openAIRefreshEnrichLast.Delete(acctID + "|u-5surf") })
 			oauthStub := &tier1CaptureOAuthClient{idToken: makeFakeOpenAIIDToken(t, acctID, "u-5surf")}
-			var privacyUAs []string
+			var privacyCtxUAs []string
 			var privacyTags []string
 			privacyFactory := func(string) (*req.Client, error) {
 				c := req.C().SetTimeout(5 * time.Second)
 				c.GetTransport().WrapRoundTripFunc(func(rt http.RoundTripper) req.HttpRoundTripFunc {
 					return func(r *http.Request) (*http.Response, error) {
-						privacyUAs = append(privacyUAs, r.Header.Get("User-Agent"))
+						privacyCtxUAs = append(privacyCtxUAs, openai.CodexUserAgentFromContext(r.Context()))
 						privacyTags = append(privacyTags, httpclient.BridgeAccountIDFromContext(r.Context()))
 						var respBody string
 						switch {
@@ -1178,20 +1263,20 @@ func TestTier1_3_AccountPersonaPoolAll10ValidAndConsistentAcrossAll5Surfaces(t *
 			require.NoError(t, err)
 			require.Equal(t, wantPoolTag, oauthStub.lastBridgeTag, "OAuth RefreshAccountToken must pass sub2api-<id>")
 			require.Equal(t, wantUA, oauthStub.lastCodexUA, "OAuth RefreshAccountToken must pass account UA")
-			require.Len(t, privacyUAs, 3, "must hit accounts/check, subscriptions, and settings")
-			for i := range privacyUAs {
-				require.Equal(t, wantUA, privacyUAs[i], "privacy surface #%d UA must match inference", i)
+			require.Len(t, privacyCtxUAs, 3, "must hit accounts/check, subscriptions, and settings")
+			for i := range privacyCtxUAs {
+				require.Equal(t, wantUA, privacyCtxUAs[i], "privacy surface #%d ctx UA must match inference", i)
 				require.Equal(t, wantPoolTag, privacyTags[i], "privacy surface #%d must carry sub2api-<id>", i)
 			}
 
 			// Verify TokenRefreshService.ensureOpenAIPrivacy and adminServiceImpl.{Ensure,Force}OpenAIPrivacy also unify pool + UA.
-			var bgUAs []string
+			var bgCtxUAs []string
 			var bgTags []string
 			bgFactory := func(string) (*req.Client, error) {
 				c := req.C().SetTimeout(5 * time.Second)
 				c.GetTransport().WrapRoundTripFunc(func(rt http.RoundTripper) req.HttpRoundTripFunc {
 					return func(r *http.Request) (*http.Response, error) {
-						bgUAs = append(bgUAs, r.Header.Get("User-Agent"))
+						bgCtxUAs = append(bgCtxUAs, openai.CodexUserAgentFromContext(r.Context()))
 						bgTags = append(bgTags, httpclient.BridgeAccountIDFromContext(r.Context()))
 						return &http.Response{
 							StatusCode: http.StatusOK,
@@ -1207,8 +1292,314 @@ func TestTier1_3_AccountPersonaPoolAll10ValidAndConsistentAcrossAll5Surfaces(t *
 			adminSvc := &adminServiceImpl{accountRepo: quotaRepo, privacyClientFactory: bgFactory}
 			require.Equal(t, PrivacyModeTrainingOff, adminSvc.EnsureOpenAIPrivacy(context.Background(), account))
 			require.Equal(t, PrivacyModeTrainingOff, adminSvc.ForceOpenAIPrivacy(context.Background(), account))
-			require.Equal(t, []string{wantUA, wantUA, wantUA}, bgUAs)
+			require.Equal(t, []string{wantUA, wantUA, wantUA}, bgCtxUAs)
 			require.Equal(t, []string{wantPoolTag, wantPoolTag, wantPoolTag}, bgTags)
 		})
 	}
+}
+
+// ==================== Code Review Fixes Regression Tests ====================
+
+func TestReviewFix_NoonCSTPromptCacheStabilityViaSessionUUIDv7Anchor(t *testing.T) {
+	// Session started at 2026-12-21 02:30 Asia/Shanghai (2026-12-20 13:30 America/New_York).
+	sessionStart := time.Date(2026, 12, 20, 18, 30, 0, 0, time.UTC)
+	sessionV7 := deriveStableCodexUUIDv7("test-noon-cst-session", sessionStart.UnixMilli())
+
+	proxyID := int64(818)
+	validProxy := &Proxy{ID: proxyID, Protocol: "http", Host: "proxy.ny.example", Port: 8080, Status: StatusActive}
+	latencyCache := &stubProxyLatencyCache{
+		data: map[int64]*ProxyLatencyInfo{proxyID: {Success: true, Timezone: "America/New_York"}},
+	}
+	svc := &OpenAIGatewayService{
+		cfg:                     &config.Config{},
+		requestTimezoneResolver: NewOpenAIRequestTimezoneResolver(latencyCache, DefaultOpenAIRequestTimezone),
+	}
+	account := newTestOAuthAccount(8818, map[string]any{codexFingerprintModeExtraKey: "session"})
+	account.ProxyID = &proxyID
+	account.Proxy = validProxy
+
+	body := []byte(`{"model":"gpt-5.6-sol","stream":true,"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>\n  <cwd>/repo</cwd>\n  <current_date>2026-12-21</current_date>\n  <timezone>Asia/Shanghai</timezone>\n</environment_context>"}]}]}`)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
+	c.Request.Header.Set("session-id", sessionV7)
+
+	// Rewriting at ANY wall-clock time (including after noon CST / midnight EST) MUST produce
+	// byte-identical Turn 1 <environment_context> anchored to sessionV7.
+	turn1 := svc.rewriteOpenAILocalTimeForAccount(context.Background(), c, account, body)
+	turn20 := svc.rewriteOpenAILocalTimeForAccount(context.Background(), c, account, body)
+	require.Equal(t, string(turn1), string(turn20))
+	env := gjson.GetBytes(turn1, "input.0.content.0.text").String()
+	require.Contains(t, env, "<current_date>2026-12-20</current_date>")
+	require.Contains(t, env, "<timezone>America/New_York</timezone>")
+}
+
+func TestReviewFix_CodexTurnClockBoundedAndSkipsEphemeralTurnRequest(t *testing.T) {
+	// 1. Bounded clock enforces hard cap and evicts expired entries first, then oldest quarter.
+	now := time.Date(2026, 12, 23, 0, 0, 0, 0, time.UTC)
+	clock := &codexTurnClock{
+		entries:    make(map[string]codexTurnClockEntry),
+		maxEntries: 32,
+		ttl:        time.Hour,
+		now:        func() time.Time { return now },
+	}
+	for i := 0; i < 200; i++ {
+		now = now.Add(time.Second)
+		_ = clock.StartedAt("sess-" + uuid.NewString())
+		require.LessOrEqual(t, clock.Len(), 32, "codexTurnClock must never exceed maxEntries")
+	}
+
+	// 2. Ephemeral "turn" and "request" keys must NEVER be stored in defaultCodexTurnClock.
+	account := &Account{
+		ID:          9201,
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeOAuth,
+		Credentials: map[string]any{"chatgpt_account_id": "acct-ephemeral-clock"},
+	}
+	beforeLen := defaultCodexTurnClock.Len()
+	for i := 0; i < 20; i++ {
+		turnOut := scopeCodexAccountIdentityValue(account, 1, "turn", "ephemeral-turn-"+uuid.NewString())
+		reqOut := scopeCodexAccountIdentityValue(account, 1, "request", "ephemeral-req-"+uuid.NewString())
+		require.True(t, isCanonicalUUIDv7(turnOut))
+		require.True(t, isCanonicalUUIDv7(reqOut))
+	}
+	require.Equal(t, beforeLen, defaultCodexTurnClock.Len(), "turn/request keys must never be cached in defaultCodexTurnClock")
+}
+
+func TestReviewFix_WindowIDUppercaseAndContextWindowUUIDv7(t *testing.T) {
+	account := &Account{
+		ID:          9202,
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeOAuth,
+		Credentials: map[string]any{"chatgpt_account_id": "acct-window-norm"},
+	}
+	rootV7 := uuid.Must(uuid.NewV7()).String()
+	upperV7 := strings.ToUpper(rootV7)
+
+	scopedThread := scopeCodexAccountIdentityValue(account, 5, "thread", rootV7)
+	require.Equal(t, scopedThread+":2", scopeCodexAccountIdentityValue(account, 5, "window", upperV7+":2"))
+	require.Equal(t, scopedThread+":4", scopeCodexAccountIdentityValue(account, 5, "context_window", upperV7+":4"))
+
+	// Non-composite context_window and fallback window must derive UUIDv7 (not UUIDv4).
+	ctxWinOut := scopeCodexAccountIdentityValue(account, 5, "context_window", "opaque-context-window")
+	winFallbackOut := scopeCodexAccountIdentityValue(account, 5, "window", "opaque-window")
+	require.True(t, isCanonicalUUIDv7(ctxWinOut), "context_window fallback must be UUIDv7")
+	require.True(t, isCanonicalUUIDv7(winFallbackOut), "window fallback must be UUIDv7")
+}
+
+func TestReviewFix_PromptCacheKeyConvergenceWithoutClientMetadataAndCompactConvergence(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	clientV7 := uuid.Must(uuid.NewV7()).String()
+
+	for _, mode := range []string{"session", "full"} {
+		for _, passthrough := range []bool{false, true} {
+			name := mode + "_forward"
+			if passthrough {
+				name = mode + "_passthrough"
+			}
+			t.Run(name, func(t *testing.T) {
+				upstream := &httpUpstreamRecorder{resp: &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"text/event-stream"}, "x-request-id": []string{"rid-m8"}},
+					Body:       io.NopCloser(strings.NewReader("data: [DONE]\n\n")),
+				}}
+				svc := &OpenAIGatewayService{
+					cfg:           &config.Config{},
+					httpUpstream:  upstream,
+					toolCorrector: NewCodexToolCorrector(),
+				}
+				account := newTestOAuthAccount(9301, map[string]any{
+					codexFingerprintModeExtraKey: mode,
+					codexFingerprintSeedExtraKey: testCodexFingerprintSeed,
+					"openai_oauth_passthrough":   passthrough,
+				})
+				account.Status = StatusActive
+				account.Schedulable = true
+				account.Concurrency = 1
+				account.Credentials = map[string]any{"access_token": "tok-m8", "chatgpt_account_id": "acct-m8"}
+
+				// 1. /v1/responses with session-id header + body.prompt_cache_key WITHOUT body.client_metadata.
+				respBody := []byte(`{"model":"gpt-5.6-sol","stream":true,"prompt_cache_key":"` + clientV7 + `","input":[{"type":"message","role":"user","content":"hi"}]}`)
+				c1, _ := gin.CreateTestContext(httptest.NewRecorder())
+				c1.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(respBody))
+				c1.Request.Header.Set("session-id", clientV7)
+				c1.Set("api_key", &APIKey{ID: 77})
+
+				_, err := svc.Forward(context.Background(), c1, account, respBody)
+				require.NoError(t, err)
+				require.NotNil(t, upstream.lastReq)
+				respSessionID := upstream.lastReq.Header.Get("session-id")
+				respThreadID := upstream.lastReq.Header.Get("thread-id")
+				respWindowID := upstream.lastReq.Header.Get("x-codex-window-id")
+				require.True(t, isCanonicalUUIDv7(respSessionID))
+				require.True(t, isCanonicalUUIDv7(respThreadID))
+				require.Equal(t, respSessionID, gjson.GetBytes(upstream.lastBody, "prompt_cache_key").String(),
+					"prompt_cache_key must converge to session-id even when client_metadata is absent")
+
+				// 2. /v1/responses/compact MUST carry identical converged session-id / thread-id / x-codex-window-id
+				// WITHOUT injecting client_metadata into compact body.
+				compactUpstream := &httpUpstreamRecorder{resp: &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"text/event-stream"}, "x-request-id": []string{"rid-compact"}},
+					Body:       io.NopCloser(strings.NewReader(compactProbeSSESuccessBody)),
+				}}
+				svc.httpUpstream = compactUpstream
+				compactBody := []byte(`{"model":"gpt-5.4","stream":false,"input":[]}`)
+				c2, _ := gin.CreateTestContext(httptest.NewRecorder())
+				c2.Request = httptest.NewRequest(http.MethodPost, "/v1/responses/compact", bytes.NewReader(compactBody))
+				c2.Request.Header.Set("session-id", clientV7)
+				c2.Set("api_key", &APIKey{ID: 77})
+
+				_, err = svc.Forward(context.Background(), c2, account, compactBody)
+				require.NoError(t, err)
+				require.NotNil(t, compactUpstream.lastReq)
+				require.Equal(t, respSessionID, compactUpstream.lastReq.Header.Get("session-id"))
+				require.Equal(t, respThreadID, compactUpstream.lastReq.Header.Get("thread-id"))
+				require.Equal(t, respThreadID, compactUpstream.lastReq.Header.Get("x-client-request-id"))
+				require.Equal(t, respWindowID, compactUpstream.lastReq.Header.Get("x-codex-window-id"))
+				require.False(t, gjson.GetBytes(compactUpstream.lastBody, "client_metadata").Exists(),
+					"compact body must not have client_metadata injected")
+			})
+		}
+	}
+
+	// resolveOpenAICompactSessionID prefers hyphenated session-id and falls back to UUIDv7.
+	cPref, _ := gin.CreateTestContext(httptest.NewRecorder())
+	cPref.Request = httptest.NewRequest(http.MethodPost, "/v1/responses/compact", nil)
+	cPref.Request.Header.Set("session-id", "hyphen-first")
+	cPref.Request.Header.Set("session_id", "underscore-second")
+	require.Equal(t, "hyphen-first", resolveOpenAICompactSessionID(cPref))
+
+	cFallback, _ := gin.CreateTestContext(httptest.NewRecorder())
+	cFallback.Request = httptest.NewRequest(http.MethodPost, "/v1/responses/compact", nil)
+	require.True(t, isCanonicalUUIDv7(resolveOpenAICompactSessionID(cFallback)))
+}
+
+type stubReferralClientCapture struct {
+	lastEligibilityCtx context.Context
+	lastInviteCtx      context.Context
+}
+
+func (s *stubReferralClientCapture) QueryEligibility(ctx context.Context, _ OpenAIReferralCall) (*OpenAIReferralEligibility, error) {
+	s.lastEligibilityCtx = ctx
+	capCount := 2
+	reqConfirm := true
+	return &OpenAIReferralEligibility{
+		ShouldShow:                   true,
+		RemainingSendCapacity:        &capCount,
+		RequiresExplicitConfirmation: &reqConfirm,
+	}, nil
+}
+
+func (s *stubReferralClientCapture) SendInvite(ctx context.Context, _ OpenAIReferralCall, _ string) error {
+	s.lastInviteCtx = ctx
+	return nil
+}
+
+func TestReviewFix_ReferralsBridgeContextAndSparkShadowParentPoolUnification(t *testing.T) {
+	parentID := int64(42)
+	parent := &Account{
+		ID:          parentID,
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeOAuth,
+		Status:      StatusActive,
+		Schedulable: true,
+		Concurrency: 2,
+		Credentials: map[string]any{"access_token": "tok-parent", "chatgpt_account_id": "acct-parent"},
+		Extra:       map[string]any{codexFingerprintSeedExtraKey: testCodexFingerprintSeed},
+	}
+	shadow := &Account{
+		ID:              200,
+		Platform:        PlatformOpenAI,
+		Type:            AccountTypeOAuth,
+		Status:          StatusActive,
+		Schedulable:     true,
+		Concurrency:     2,
+		ParentAccountID: &parentID,
+		QuotaDimension:  QuotaDimensionSpark,
+	}
+	wantUA := ResolveAccountCodexUserAgent(parent)
+
+	// 1. Referrals attach parent BridgeAccountID and CodexUserAgent to callCtx.
+	refCapture := &stubReferralClientCapture{}
+	repo := &stubQuotaAccountRepo{accounts: map[int64]*Account{parent.ID: parent, shadow.ID: shadow}}
+	tokenCache := &stubQuotaTokenCache{tokens: map[string]string{OpenAITokenCacheKey(parent): "tok-parent"}}
+	quotaSvc := NewOpenAIQuotaService(repo, nil, NewOpenAITokenProvider(repo, tokenCache, nil), func(string) (*req.Client, error) { return req.C(), nil }, refCapture)
+
+	_, err := quotaSvc.QueryReferralEligibility(context.Background(), shadow.ID)
+	require.NoError(t, err)
+	require.Equal(t, "sub2api-42", httpclient.BridgeAccountIDFromContext(refCapture.lastEligibilityCtx))
+	require.Equal(t, wantUA, openai.CodexUserAgentFromContext(refCapture.lastEligibilityCtx))
+
+	_, err = quotaSvc.SendReferralInvite(context.Background(), parent.ID, OpenAIReferralSendRequest{
+		Email: "friend@example.com", ProgramID: openAIReferralConsumer, Confirmed: true,
+	})
+	require.NoError(t, err)
+	require.Equal(t, "sub2api-42", httpclient.BridgeAccountIDFromContext(refCapture.lastInviteCtx))
+	require.Equal(t, wantUA, openai.CodexUserAgentFromContext(refCapture.lastInviteCtx))
+
+	// 2. Spark shadow inference unifies pool accountID onto parent ID (42),
+	// and withOpenAIBridgeAccountID emits parent tag "sub2api-42".
+	var gotAccountID int64
+	upstream := &httpUpstreamShadowCapture{
+		onDo: func(req *http.Request, _ string, accountID int64, _ int) (*http.Response, error) {
+			gotAccountID = accountID
+			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(""))}, nil
+		},
+	}
+	gw := &OpenAIGatewayService{httpUpstream: upstream}
+	req, err := http.NewRequest(http.MethodPost, chatgptCodexURL, strings.NewReader(`{}`))
+	require.NoError(t, err)
+	resp, err := gw.doOpenAIUpstream(req, "", shadow)
+	require.NoError(t, err)
+	_ = resp.Body.Close()
+	require.Equal(t, parentID, gotAccountID, "shadow upstream must unify onto parent credential ID")
+	require.Equal(t, "sub2api-42", httpclient.BridgeAccountIDFromContext(withOpenAIBridgeAccountID(context.Background(), shadow)))
+}
+
+type stubHydrateSchedulerCache struct {
+	SchedulerCache
+	accounts map[int64]*Account
+}
+
+func (s *stubHydrateSchedulerCache) GetAccount(_ context.Context, accountID int64) (*Account, error) {
+	return s.accounts[accountID], nil
+}
+
+type httpUpstreamShadowCapture struct {
+	HTTPUpstream
+	onDo func(req *http.Request, proxyURL string, accountID int64, accountConcurrency int) (*http.Response, error)
+}
+
+func (c *httpUpstreamShadowCapture) Do(req *http.Request, proxyURL string, accountID int64, accountConcurrency int) (*http.Response, error) {
+	return c.onDo(req, proxyURL, accountID, accountConcurrency)
+}
+
+func TestReviewFix_SecondaryPathsHeaderProjectionAndAccountPersona(t *testing.T) {
+	account := &Account{
+		ID:          9401,
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeOAuth,
+		Status:      StatusActive,
+		Schedulable: true,
+		Concurrency: 1,
+		Credentials: map[string]any{"access_token": "tok-sec", "chatgpt_account_id": "acct-sec"},
+		Extra:       map[string]any{codexFingerprintSeedExtraKey: testCodexFingerprintSeed},
+	}
+	wantUA := ResolveAccountCodexUserAgent(account)
+
+	// 1. applyOpenAICodexProbeHeaders emits "<uuidv7>:0" for X-Codex-Window-ID.
+	probeHdr := http.Header{}
+	applyOpenAICodexProbeHeaders(probeHdr)
+	winParts := strings.Split(probeHdr.Get("X-Codex-Window-ID"), ":")
+	require.Len(t, winParts, 2)
+	require.True(t, isCanonicalUUIDv7(winParts[0]), "probe X-Codex-Window-ID prefix must be UUIDv7")
+	require.Equal(t, "0", winParts[1])
+
+	// 2. applyLiveUpstreamIdentityHeaders uses account persona UA and UUIDv7 session-id/thread-id.
+	liveHdr := http.Header{}
+	applyLiveUpstreamIdentityHeaders(liveHdr, account)
+	require.Equal(t, wantUA, liveHdr.Get("User-Agent"))
+	require.True(t, isCanonicalUUIDv7(liveHdr.Get("session-id")))
+	require.True(t, isCanonicalUUIDv7(liveHdr.Get("thread-id")))
+	require.Empty(t, liveHdr.Get("OpenAI-Beta"))
 }

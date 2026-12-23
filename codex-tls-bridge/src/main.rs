@@ -360,23 +360,21 @@ fn redact_credentials(text: &str) -> String {
         out.push_str(&rest[..after_scheme]);
         rest = &rest[after_scheme..];
 
-        let auth_end = rest
-            .find(|c: char| {
-                matches!(
-                    c,
-                    '/' | '?' | '#' | ' ' | '\t' | '\r' | '\n' | ')' | '"' | '\''
-                )
-            })
+        // Scan up to whitespace, double-quote, or URI path/query/fragment delimiters only.
+        // Do NOT stop at `)` or `'` because RFC 3986 allows both literally inside userinfo
+        // passwords; `rfind('@')` still preserves any trailing `)` or `'` after `host:port`.
+        let authority_span_end = rest
+            .find(|c: char| matches!(c, '/' | '?' | '#' | ' ' | '\t' | '\r' | '\n' | '"'))
             .unwrap_or(rest.len());
-        let authority = &rest[..auth_end];
+        let span = &rest[..authority_span_end];
 
-        if let Some(at_pos) = authority.rfind('@') {
+        if let Some(at_pos) = span.rfind('@') {
             out.push_str("[REDACTED]@");
-            out.push_str(&authority[at_pos + 1..]);
+            out.push_str(&span[at_pos + 1..]);
         } else {
-            out.push_str(authority);
+            out.push_str(span);
         }
-        rest = &rest[auth_end..];
+        rest = &rest[authority_span_end..];
     }
     out.push_str(rest);
     out
@@ -411,7 +409,7 @@ fn is_static_hop_by_hop(name_lower: &str) -> bool {
     )
 }
 
-fn filter_request_headers(incoming: &HeaderMap) -> HeaderMap {
+fn filter_request_headers(incoming: &HeaderMap, strip_cookie: bool) -> HeaderMap {
     let connection_tokens = extract_connection_tokens(incoming);
     let has_transfer_encoding = incoming.contains_key(header::TRANSFER_ENCODING);
     let mut out = HeaderMap::with_capacity(incoming.len());
@@ -420,6 +418,7 @@ fn filter_request_headers(incoming: &HeaderMap) -> HeaderMap {
         let lower = name.as_str();
         if lower == "host"
             || lower == "accept-encoding"
+            || (strip_cookie && lower == "cookie")
             || lower.starts_with("x-bridge-")
             || is_static_hop_by_hop(lower)
             || connection_tokens.contains(lower)
@@ -433,7 +432,7 @@ fn filter_request_headers(incoming: &HeaderMap) -> HeaderMap {
     out
 }
 
-fn copy_response_headers(upstream: &HeaderMap, dst: &mut HeaderMap) {
+fn copy_response_headers(upstream: &HeaderMap, dst: &mut HeaderMap, strip_set_cookie: bool) {
     let connection_tokens = extract_connection_tokens(upstream);
     let has_transfer_encoding = upstream.contains_key(header::TRANSFER_ENCODING);
 
@@ -441,6 +440,7 @@ fn copy_response_headers(upstream: &HeaderMap, dst: &mut HeaderMap) {
         let lower = name.as_str();
         if is_static_hop_by_hop(lower)
             || connection_tokens.contains(lower)
+            || (strip_set_cookie && name == header::SET_COOKIE)
             || (has_transfer_encoding && name == header::CONTENT_LENGTH)
         {
             continue;
@@ -526,6 +526,7 @@ async fn bridge_handler(State(state): State<Arc<AppState>>, req: Request<Body>) 
     };
 
     let account_tag = extract_account_pool_tag(&parts.headers);
+    let managed_cookie_jar = account_tag != "anon";
     let log_acct = format_account_tag_for_log(&account_tag);
     let log_host = target_url.host_str().unwrap_or("unknown").to_owned();
     let log_proxy = normalized_proxy
@@ -543,9 +544,10 @@ async fn bridge_handler(State(state): State<Arc<AppState>>, req: Request<Body>) 
         Err(err) => return err.into_response(),
     };
 
-    // 5. Forward headers (strip x-bridge-*, Accept-Encoding, and hop-by-hop so reqwest
-    //    always emits native `accept-encoding: gzip, zstd` and handles decompression cleanly).
-    let forward_headers = filter_request_headers(&parts.headers);
+    // 5. Forward headers (strip x-bridge-*, Accept-Encoding, hop-by-hop, and caller Cookie
+    //    when Rust owns the per-account CookieJar so reqwest always emits native
+    //    `accept-encoding: gzip, zstd` and isolated per-account cookies).
+    let forward_headers = filter_request_headers(&parts.headers, managed_cookie_jar);
 
     let method = parts.method;
     let log_method = method.clone();
@@ -595,10 +597,11 @@ async fn bridge_handler(State(state): State<Arc<AppState>>, req: Request<Body>) 
     );
 
     // 8. Copy upstream status & headers (reqwest already strips Content-Encoding/Content-Length
-    //    on auto-decompressed responses; preserve Set-Cookie, x-codex-*, Content-Type, etc.).
+    //    on auto-decompressed responses; strip Set-Cookie when Rust owns the per-account
+    //    CookieJar so downstream callers cannot store or leak cookies across accounts).
     let mut resp_builder = Response::builder().status(status);
     if let Some(headers_mut) = resp_builder.headers_mut() {
-        copy_response_headers(upstream_resp.headers(), headers_mut);
+        copy_response_headers(upstream_resp.headers(), headers_mut, managed_cookie_jar);
     }
 
     // 9. Stream transparently decompressed upstream response bytes directly back (zero-buffer SSE).
@@ -693,9 +696,18 @@ async fn main() {
         warn!("rustls CryptoProvider was already installed prior to startup");
     }
 
-    let auth_token = match std::env::var("BRIDGE_AUTH_TOKEN") {
-        Ok(val) if !val.trim().is_empty() => val.into_bytes(),
-        _ => {
+    let auth_token = match std::env::var("BRIDGE_AUTH_TOKEN")
+        .ok()
+        .and_then(|val| {
+            let trimmed = val.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.as_bytes().to_vec())
+            }
+        }) {
+        Some(bytes) => bytes,
+        None => {
             error!("BRIDGE_AUTH_TOKEN environment variable is required and must not be empty");
             std::process::exit(1);
         }
@@ -872,6 +884,34 @@ mod tests {
             redact_credentials(raw),
             "connect failed via socks5h://[REDACTED]@1.2.3.4:1080/path (timeout)"
         );
+
+        // Passwords containing `'`, `)`, and `@` inside wrapped error messages must still redact.
+        assert_eq!(
+            redact_credentials("(via socks5h://alice:my'sec)ret@1.2.3.4:1080)"),
+            "(via socks5h://[REDACTED]@1.2.3.4:1080)"
+        );
+        assert_eq!(
+            redact_credentials("(via socks5h://alice:my'secret)pw@1.2.3.4:1080)"),
+            "(via socks5h://[REDACTED]@1.2.3.4:1080)"
+        );
+        assert_eq!(
+            redact_credentials("(via socks5h://alice:my'sec)r@et@1.2.3.4:1080)"),
+            "(via socks5h://[REDACTED]@1.2.3.4:1080)"
+        );
+        assert_eq!(
+            redact_credentials("'socks5h://u:p'w@1.2.3.4:1080'"),
+            "'socks5h://[REDACTED]@1.2.3.4:1080'"
+        );
+        assert_eq!(
+            redact_credentials("https://chatgpt.com/v1 (ok)"),
+            "https://chatgpt.com/v1 (ok)"
+        );
+        assert_eq!(
+            redact_credentials(
+                "proxy \"socks5h://u:my'p)w@1.2.3.4:1080\" failed for https://chatgpt.com/v1"
+            ),
+            "proxy \"socks5h://[REDACTED]@1.2.3.4:1080\" failed for https://chatgpt.com/v1"
+        );
     }
 
     #[test]
@@ -919,25 +959,45 @@ mod tests {
             HeaderValue::from_static("Bearer tok"),
         );
 
-        let filtered = filter_request_headers(&incoming);
-        assert!(!filtered.contains_key(header::HOST));
-        assert!(!filtered.contains_key(HEADER_BRIDGE_AUTH));
-        assert!(!filtered.contains_key(HEADER_BRIDGE_TARGET_URL));
-        assert!(!filtered.contains_key(HEADER_BRIDGE_PROXY_URL));
-        assert!(!filtered.contains_key("x-bridge-extra"));
-        assert!(!filtered.contains_key(header::CONNECTION));
-        assert!(!filtered.contains_key("x-custom-hop"));
+        // Account-scoped mode (strip_cookie = true): strips incoming Cookie AND Accept-Encoding
+        // so callers cannot override or contaminate reqwest's per-account CookieJar.
+        let managed = filter_request_headers(&incoming, true);
+        assert!(!managed.contains_key(header::HOST));
+        assert!(!managed.contains_key(HEADER_BRIDGE_AUTH));
+        assert!(!managed.contains_key(HEADER_BRIDGE_TARGET_URL));
+        assert!(!managed.contains_key(HEADER_BRIDGE_PROXY_URL));
+        assert!(!managed.contains_key("x-bridge-extra"));
+        assert!(!managed.contains_key(header::CONNECTION));
+        assert!(!managed.contains_key("x-custom-hop"));
         // Caller Accept-Encoding must be stripped so reqwest always emits native `gzip, zstd`.
-        assert!(!filtered.contains_key(header::ACCEPT_ENCODING));
+        assert!(!managed.contains_key(header::ACCEPT_ENCODING));
+        assert!(!managed.contains_key(header::COOKIE));
         assert_eq!(
-            filtered.get(header::USER_AGENT).unwrap(),
+            managed.get(header::USER_AGENT).unwrap(),
             "codex_cli_rs/0.114.0"
         );
+        assert_eq!(managed.get(header::AUTHORIZATION).unwrap(), "Bearer tok");
+
+        // Anonymous mode (strip_cookie = false): preserves explicit Cookie pass-through
+        // while still stripping Accept-Encoding, x-bridge-*, and hop-by-hop headers.
+        let anon = filter_request_headers(&incoming, false);
+        assert!(!anon.contains_key(header::HOST));
+        assert!(!anon.contains_key(HEADER_BRIDGE_AUTH));
+        assert!(!anon.contains_key(HEADER_BRIDGE_TARGET_URL));
+        assert!(!anon.contains_key(HEADER_BRIDGE_PROXY_URL));
+        assert!(!anon.contains_key("x-bridge-extra"));
+        assert!(!anon.contains_key(header::CONNECTION));
+        assert!(!anon.contains_key("x-custom-hop"));
+        assert!(!anon.contains_key(header::ACCEPT_ENCODING));
         assert_eq!(
-            filtered.get(header::COOKIE).unwrap(),
+            anon.get(header::COOKIE).unwrap(),
             "__cf_bm=explicit-cookie"
         );
-        assert_eq!(filtered.get(header::AUTHORIZATION).unwrap(), "Bearer tok");
+        assert_eq!(
+            anon.get(header::USER_AGENT).unwrap(),
+            "codex_cli_rs/0.114.0"
+        );
+        assert_eq!(anon.get(header::AUTHORIZATION).unwrap(), "Bearer tok");
     }
 
     #[test]
@@ -959,14 +1019,35 @@ mod tests {
             HeaderValue::from_static("12"),
         );
 
-        let mut dst = HeaderMap::new();
-        copy_response_headers(&upstream, &mut dst);
+        // Anonymous mode (strip_set_cookie = false): preserves multi-value Set-Cookie.
+        let mut anon_dst = HeaderMap::new();
+        copy_response_headers(&upstream, &mut anon_dst, false);
 
-        assert!(!dst.contains_key(header::TRANSFER_ENCODING));
-        assert_eq!(dst.get(header::CONTENT_ENCODING).unwrap(), "zstd");
-        assert_eq!(dst.get(header::CONTENT_TYPE).unwrap(), "text/event-stream");
-        assert_eq!(dst.get_all(header::SET_COOKIE).iter().count(), 2);
-        assert_eq!(dst.get("x-codex-primary-used-percent").unwrap(), "12");
+        assert!(!anon_dst.contains_key(header::TRANSFER_ENCODING));
+        assert_eq!(anon_dst.get(header::CONTENT_ENCODING).unwrap(), "zstd");
+        assert_eq!(
+            anon_dst.get(header::CONTENT_TYPE).unwrap(),
+            "text/event-stream"
+        );
+        assert_eq!(anon_dst.get_all(header::SET_COOKIE).iter().count(), 2);
+        assert_eq!(anon_dst.get("x-codex-primary-used-percent").unwrap(), "12");
+
+        // Account-scoped mode (strip_set_cookie = true): Rust CookieJar already stored
+        // Set-Cookie, so strip it while preserving content-type, x-codex-*, etc.
+        let mut managed_dst = HeaderMap::new();
+        copy_response_headers(&upstream, &mut managed_dst, true);
+
+        assert!(!managed_dst.contains_key(header::TRANSFER_ENCODING));
+        assert!(!managed_dst.contains_key(header::SET_COOKIE));
+        assert_eq!(managed_dst.get(header::CONTENT_ENCODING).unwrap(), "zstd");
+        assert_eq!(
+            managed_dst.get(header::CONTENT_TYPE).unwrap(),
+            "text/event-stream"
+        );
+        assert_eq!(
+            managed_dst.get("x-codex-primary-used-percent").unwrap(),
+            "12"
+        );
     }
 
     #[test]

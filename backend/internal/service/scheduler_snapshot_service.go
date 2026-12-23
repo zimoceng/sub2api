@@ -364,6 +364,9 @@ func (s *SchedulerSnapshotService) hydrateSelectedAccount(ctx context.Context, g
 	if s.cfg.SimpleModeGroupIsolationEnabled() && !hydrated.matchesSchedulingGroup(groupID) {
 		return nil, ErrNoAvailableAccounts
 	}
+	if err := hydrated.ValidateInitialProxy(); err != nil {
+		return nil, err
+	}
 	return hydrated, nil
 }
 

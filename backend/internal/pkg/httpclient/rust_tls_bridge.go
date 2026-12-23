@@ -138,6 +138,11 @@ func parseBridgeCSVList(raw, fallback string, lower bool) []string {
 	return result
 }
 
+func isRustTLSBridgeRequest(req *http.Request) bool {
+	cfg := loadRustTLSBridgeConfig()
+	return cfg != nil && cfg.matches(req)
+}
+
 func (c *rustTLSBridgeConfig) matches(req *http.Request) bool {
 	if c == nil || req == nil || req.URL == nil {
 		return false

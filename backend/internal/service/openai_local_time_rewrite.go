@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
@@ -28,13 +29,38 @@ func (s *OpenAIGatewayService) resolveOpenAIRequestTimezone(ctx context.Context,
 	return NewOpenAIRequestTimezoneResolver(nil, DefaultOpenAIRequestTimezone).Resolve(ctx, account)
 }
 
+// extractOpenAISessionAnchorMs extracts an immutable session creation timestamp
+// (Unix ms) from the request's UUIDv7 session identifier so date-only
+// <environment_context> blocks never mutate mid-session across proxy local
+// midnight (preventing noon-CST Prompt Cache busting).
+func extractOpenAISessionAnchorMs(c *gin.Context, account *Account, body []byte) int64 {
+	if ms := codexUUIDv7Millis(codexClientSessionID(c)); ms > 0 {
+		return ms
+	}
+	if ids := stagedCodexFingerprintIDs(c, account); ids != nil {
+		if ms := codexUUIDv7Millis(ids.originalBodySessionID); ms > 0 {
+			return ms
+		}
+		// Never fall back to converged ids.sessionID (account.CreatedAt); leave
+		// date untouched when no immutable client UUIDv7 anchor is present.
+		return 0
+	}
+	if ms := codexUUIDv7Millis(gjson.GetBytes(body, "client_metadata.session_id").String()); ms > 0 {
+		return ms
+	}
+	if ms := codexUUIDv7Millis(gjson.GetBytes(body, "prompt_cache_key").String()); ms > 0 {
+		return ms
+	}
+	return 0
+}
+
 // rewriteOpenAILocalTimeForAccount rewrites structured client timezone context
 // (standalone <environment_context> XML blocks, structured JSON clock objects,
 // and user_location.timezone fields) to match the account's proxy-exit timezone.
 // Applies to BOTH Codex CLI and non-Codex inbound requests for OpenAI OAuth
 // accounts while strictly skipping assistant/tool/function roles and NEVER
 // touching user prose or code via raw-body regex.
-func (s *OpenAIGatewayService) rewriteOpenAILocalTimeForAccount(ctx context.Context, account *Account, body []byte) []byte {
+func (s *OpenAIGatewayService) rewriteOpenAILocalTimeForAccount(ctx context.Context, c *gin.Context, account *Account, body []byte) []byte {
 	if len(body) == 0 || account == nil || !account.IsOpenAIOAuthLike() {
 		return body
 	}
@@ -48,17 +74,24 @@ func (s *OpenAIGatewayService) rewriteOpenAILocalTimeForAccount(ctx context.Cont
 	if resolution.Timezone == "" {
 		return body
 	}
-	return rewriteOpenAILocalTimeContext(body, resolution.Timezone)
+	anchorMs := extractOpenAISessionAnchorMs(c, account, body)
+	return rewriteOpenAILocalTimeContextWithAnchor(body, resolution.Timezone, anchorMs)
 }
 
 // rewriteOpenAILocalTimeContext rewrites structured client local-time metadata
-// in body to targetTimezone using the current wall clock when date-only blocks
-// need date alignment. Never performs raw-body regex replacement.
+// in body to targetTimezone without mutating date-only <current_date> blocks
+// (cache-stable default when no immutable session UUIDv7 anchor is available).
 func rewriteOpenAILocalTimeContext(body []byte, targetTimezone string) []byte {
-	return rewriteOpenAILocalTimeContextWithNow(body, targetTimezone, time.Now())
+	return rewriteOpenAILocalTimeContextWithAnchor(body, targetTimezone, 0)
 }
 
-func rewriteOpenAILocalTimeContextWithNow(body []byte, targetTimezone string, now time.Time) []byte {
+// rewriteOpenAILocalTimeContextWithAnchor rewrites structured client local-time
+// metadata in body to targetTimezone. When sessionAnchorMs > 0 (from an immutable
+// session UUIDv7), date-only <environment_context> blocks convert <current_date>
+// relative to that fixed session instant; when sessionAnchorMs <= 0, only
+// <timezone> is rewritten so Turn 1 remains 100% Prompt-Cache-stable across
+// local midnight. Never performs raw-body regex replacement.
+func rewriteOpenAILocalTimeContextWithAnchor(body []byte, targetTimezone string, sessionAnchorMs int64) []byte {
 	targetTimezone = NormalizeOpenAIRequestTimezone(targetTimezone)
 	if len(body) == 0 || targetTimezone == "" || !gjson.ValidBytes(body) {
 		return body
@@ -71,8 +104,8 @@ func rewriteOpenAILocalTimeContextWithNow(body []byte, targetTimezone string, no
 	}
 
 	projection := openAIClientClockProjection{
-		targetName: targetTimezone,
-		now:        now,
+		targetName:      targetTimezone,
+		sessionAnchorMs: sessionAnchorMs,
 	}
 	var edits []openAILocalTimeEdit
 	var visit func(gjson.Result, int)
@@ -185,10 +218,10 @@ func openAILocalTimeField(name string) int {
 }
 
 type openAIClientClockProjection struct {
-	targetName string
-	target     *time.Location
-	zones      map[string]*time.Location
-	now        time.Time
+	targetName      string
+	target          *time.Location
+	zones           map[string]*time.Location
+	sessionAnchorMs int64
 }
 
 func (p *openAIClientClockProjection) loadLocations(sourceTimezone string) (*time.Location, *time.Location, bool) {
@@ -337,14 +370,14 @@ func (p *openAIClientClockProjection) environment(block string) string {
 		}
 		replacements[0] = fields[0]
 		replacements[2] = target.String()
-		if fields[0] != "" && len(fields[0]) == len(time.DateOnly) {
+		// Anchor date conversion strictly to the immutable session UUIDv7 timestamp
+		// (never live time.Now(), which would flip Turn 1's <current_date> at proxy
+		// local midnight / noon CST and invalidate 100% of upstream Prompt Cache).
+		if p.sessionAnchorMs > 0 && fields[0] != "" && len(fields[0]) == len(time.DateOnly) {
 			if _, parseErr := time.Parse(time.DateOnly, fields[0]); parseErr == nil {
-				now := p.now
-				if now.IsZero() {
-					now = time.Now()
-				}
-				if fields[0] == now.In(source).Format(time.DateOnly) {
-					replacements[0] = now.In(target).Format(time.DateOnly)
+				anchor := time.UnixMilli(p.sessionAnchorMs)
+				if fields[0] == anchor.In(source).Format(time.DateOnly) {
+					replacements[0] = anchor.In(target).Format(time.DateOnly)
 				}
 			}
 		}
@@ -407,33 +440,44 @@ func rewriteOpenAIUserLocationTimezones(body []byte, tzName string) ([]byte, boo
 	next := body
 	changed := false
 
-	rewritePath := func(path string) {
-		node := gjson.GetBytes(next, path)
+	rewriteObject := func(parentPath string) {
+		tzPath := parentPath + ".timezone"
+		node := gjson.GetBytes(next, tzPath)
 		if !node.Exists() || node.Type != gjson.String {
 			return
 		}
 		if strings.TrimSpace(node.String()) == tzName {
 			return
 		}
-		updated, err := sjson.SetBytes(next, path, tzName)
+		updated, err := sjson.SetBytes(next, tzPath, tzName)
 		if err != nil {
 			return
 		}
 		next = updated
 		changed = true
+		// Remove conflicting geo sibling fields (e.g. country=CN, city=Beijing)
+		// whenever timezone is rewritten so geo and timezone never contradict.
+		for _, geoField := range [...]string{"country", "region", "city"} {
+			geoPath := parentPath + "." + geoField
+			if gjson.GetBytes(next, geoPath).Exists() {
+				if deleted, delErr := sjson.DeleteBytes(next, geoPath); delErr == nil {
+					next = deleted
+				}
+			}
+		}
 	}
 
-	rewritePath("web_search_options.user_location.approximate.timezone")
-	rewritePath("web_search_options.user_location.timezone")
-	rewritePath("user_location.approximate.timezone")
-	rewritePath("user_location.timezone")
+	rewriteObject("web_search_options.user_location.approximate")
+	rewriteObject("web_search_options.user_location")
+	rewriteObject("user_location.approximate")
+	rewriteObject("user_location")
 
 	tools := gjson.GetBytes(next, "tools")
 	if tools.IsArray() {
 		for i := range tools.Array() {
 			prefix := fmt.Sprintf("tools.%d", i)
-			rewritePath(prefix + ".user_location.approximate.timezone")
-			rewritePath(prefix + ".user_location.timezone")
+			rewriteObject(prefix + ".user_location.approximate")
+			rewriteObject(prefix + ".user_location")
 		}
 	}
 	return next, changed

@@ -629,24 +629,32 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		stageCodexFingerprintIDs(c, nil)
 		stageCodexConvergenceBodyIdentity(c, nil, nil)
 		// 指纹收敛：一次性解析收敛 ID，请求体和出站头共享同一份 IDs（保证 turn_id 等随机字段一致）。
-		// fingerprintIDs 在此处解析，后续 buildUpstreamRequest 中使用同一份。
+		// /responses/compact 同样解析并暂存 fpIDs 供出站头收敛，但跳过请求体 client_metadata 注入。
+		var clientHeaders http.Header
+		if c != nil && c.Request != nil {
+			clientHeaders = c.Request.Header
+		}
+		fpIDs := resolveCodexFingerprintIDsFromRequest(account, clientHeaders)
+		if fpIDs != nil && fpIDs.originalHeaderSessionID != "" {
+			fpIDs.scopedHeaderSessionID = scopeCodexAccountIdentityValue(
+				codexAccountIdentitySource(c, account),
+				getAPIKeyIDFromContext(c),
+				"session",
+				fpIDs.originalHeaderSessionID,
+			)
+		}
 		if !isCompactRequest {
-			var clientHeaders http.Header
-			if c != nil && c.Request != nil {
-				clientHeaders = c.Request.Header
-			}
-			fpIDs := resolveCodexFingerprintIDsFromRequest(account, clientHeaders)
 			if fpIDs != nil {
 				if applyCodexFingerprintClientMetadata(decoded, fpIDs) {
 					markDecodedModified()
 				}
 			}
-			// 将 fpIDs 存入 gin context，供 buildUpstreamRequest 中头改写使用。
-			// 无条件覆写（含 nil）：failover 从收敛账号切到 off 账号时，上一
-			// 账号的 IDs 不得残留（stageCodexFingerprintIDs 注释）。
-			stageCodexFingerprintIDs(c, fpIDs)
 			stageCodexConvergenceBodyIdentityMap(c, codexAccountIdentitySource(c, account), decoded)
 		}
+		// 将 fpIDs 存入 gin context，供 buildUpstreamRequest 中头改写使用。
+		// 无条件覆写（含 nil）：failover 从收敛账号切到 off 账号时，上一
+		// 账号的 IDs 不得残留（stageCodexFingerprintIDs 注释）。
+		stageCodexFingerprintIDs(c, fpIDs)
 		if codexResult.NormalizedModel != "" {
 			upstreamModel = codexResult.NormalizedModel
 		}
@@ -838,7 +846,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		reqBody = nil
 	}
 	if account.IsOpenAIOAuthLike() && !isCompactRequest {
-		if rewrittenBody := s.rewriteOpenAILocalTimeForAccount(ctx, account, body); !bytes.Equal(rewrittenBody, body) {
+		if rewrittenBody := s.rewriteOpenAILocalTimeForAccount(ctx, c, account, body); !bytes.Equal(rewrittenBody, body) {
 			body = rewrittenBody
 			requestView = newOpenAIRequestView(body)
 			reqBody = nil

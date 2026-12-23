@@ -412,14 +412,18 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 		if !compatPromptCacheTenantIsolated {
 			sessionKey = isolateOpenAIUpstreamSessionID(apiKeyID, codexAccountIdentitySource(c, account), promptCacheKey)
 		}
-		upstreamReq.Header.Set("session_id", generateSessionUUID(sessionKey))
+		if account.UsesOpenAICodexProtocol() {
+			upstreamReq.Header.Set("session-id", canonicalCodexSessionHeaderValue(sessionKey))
+		} else {
+			upstreamReq.Header.Set("session_id", generateSessionUUID(sessionKey))
+		}
+	}
+	if account.UsesOpenAICodexProtocol() {
+		projectCodexOutboundHeaders(upstreamReq.Header, false)
 	}
 
 	// 7. Send request
-	proxyURL := ""
-	if account.ProxyID != nil && account.Proxy != nil {
-		proxyURL = account.Proxy.URL()
-	}
+	proxyURL := account.BoundProxyURL()
 	resp, err := s.doOpenAIUpstream(upstreamReq, proxyURL, account)
 	if err != nil {
 		return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)

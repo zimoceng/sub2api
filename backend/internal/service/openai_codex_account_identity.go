@@ -121,10 +121,17 @@ func scopeCodexAccountIdentityValue(account *Account, apiKeyID int64, kind, raw 
 	if derived, ok := deriveCodexConvergenceIdentityValue(account, seed, raw); ok {
 		return derived
 	}
-	if codexFingerprintConvergenceEnabled(account) && (seedKind == "thread" || kind == "turn" || kind == "request") {
+	if codexFingerprintConvergenceEnabled(account) && (seedKind == "thread" || kind == "turn" || kind == "request" || kind == "context_window" || kind == "window") {
 		created := codexUUIDv7Millis(raw)
 		if created <= 0 {
-			created = defaultCodexTurnClock.StartedAt(seed)
+			if kind == "turn" || kind == "request" {
+				// Ephemeral turn/request keys use a dedicated bounded short-TTL clock so
+				// body/header turn_id and root_turn_id/parent_turn_id remain consistent
+				// across turns without competing for defaultCodexTurnClock's session/thread slots.
+				created = ephemeralCodexTurnClock.StartedAt(seed)
+			} else {
+				created = defaultCodexTurnClock.StartedAt(seed)
+			}
 		}
 		return deriveStableCodexUUIDv7(seed, created)
 	}

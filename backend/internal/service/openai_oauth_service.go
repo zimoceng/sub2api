@@ -203,7 +203,9 @@ func (s *OpenAIOAuthService) ExchangeCode(ctx context.Context, input *OpenAIExch
 		tokenInfo.PlanType = userInfo.PlanType
 	}
 
-	s.enrichTokenInfo(ctx, tokenInfo, proxyURL)
+	if s.enrichTokenInfo(ctx, tokenInfo, proxyURL) {
+		recordOpenAITokenRefreshEnriched(tokenInfo, time.Now())
+	}
 
 	return tokenInfo, nil
 }
@@ -252,9 +254,13 @@ func (s *OpenAIOAuthService) RefreshTokenWithClientID(ctx context.Context, refre
 
 	// Routine token refreshes should not hammer accounts/check, subscriptions,
 	// and settings every time. Throttle enrichment to at most once per 24h per
-	// ChatGPT account (ExchangeCode always enriches immediately).
-	if shouldEnrichOpenAITokenOnRefresh(tokenInfo, time.Now()) {
-		s.enrichTokenInfo(ctx, tokenInfo, proxyURL)
+	// ChatGPT account (ExchangeCode always enriches immediately), recording the
+	// timestamp only after enrichment succeeds so transient failures can retry.
+	now := time.Now()
+	if shouldEnrichOpenAITokenOnRefresh(tokenInfo, now) {
+		if s.enrichTokenInfo(ctx, tokenInfo, proxyURL) {
+			recordOpenAITokenRefreshEnriched(tokenInfo, now)
+		}
 	}
 
 	return tokenInfo, nil
@@ -266,14 +272,25 @@ const openAIRefreshEnrichInterval = 24 * time.Hour
 
 var openAIRefreshEnrichLast sync.Map // enrich key -> time.Time
 
+func openAIRefreshEnrichKey(tokenInfo *OpenAITokenInfo) string {
+	if tokenInfo == nil {
+		return ""
+	}
+	key := strings.TrimSpace(tokenInfo.ChatGPTAccountID) + "|" + strings.TrimSpace(tokenInfo.ChatGPTUserID)
+	if key == "|" {
+		return ""
+	}
+	return key
+}
+
 // shouldEnrichOpenAITokenOnRefresh reports whether this refresh should run
-// backend-api enrichment calls, recording the attempt per ChatGPT account.
+// backend-api enrichment calls without recording a timestamp prematurely.
 func shouldEnrichOpenAITokenOnRefresh(tokenInfo *OpenAITokenInfo, now time.Time) bool {
 	if tokenInfo == nil {
 		return false
 	}
-	key := strings.TrimSpace(tokenInfo.ChatGPTAccountID) + "|" + strings.TrimSpace(tokenInfo.ChatGPTUserID)
-	if key == "|" {
+	key := openAIRefreshEnrichKey(tokenInfo)
+	if key == "" {
 		return true
 	}
 	if last, ok := openAIRefreshEnrichLast.Load(key); ok {
@@ -281,17 +298,24 @@ func shouldEnrichOpenAITokenOnRefresh(tokenInfo *OpenAITokenInfo, now time.Time)
 			return false
 		}
 	}
-	openAIRefreshEnrichLast.Store(key, now)
 	return true
+}
+
+func recordOpenAITokenRefreshEnriched(tokenInfo *OpenAITokenInfo, now time.Time) {
+	if key := openAIRefreshEnrichKey(tokenInfo); key != "" {
+		openAIRefreshEnrichLast.Store(key, now)
+	}
 }
 
 // enrichTokenInfo 通过 ChatGPT backend-api 补全 tokenInfo 并设置隐私（best-effort）。
 // 从 accounts/check 获取最新 plan_type、subscription_expires_at、email，
 // 然后尝试关闭训练数据共享。适用于所有获取/刷新 token 的路径。
-func (s *OpenAIOAuthService) enrichTokenInfo(ctx context.Context, tokenInfo *OpenAITokenInfo, proxyURL string) {
+// 返回 true 表示至少一项后台补全调用成功，可供调用方记录 24h 节流时间戳。
+func (s *OpenAIOAuthService) enrichTokenInfo(ctx context.Context, tokenInfo *OpenAITokenInfo, proxyURL string) bool {
 	if tokenInfo.AccessToken == "" || s.privacyClientFactory == nil {
-		return
+		return false
 	}
+	succeeded := false
 
 	// 从 access_token JWT 中提取 orgID（poid），用于匹配正确的账号
 	orgID := tokenInfo.OrganizationID
@@ -304,6 +328,7 @@ func (s *OpenAIOAuthService) enrichTokenInfo(ctx context.Context, tokenInfo *Ope
 	// 否则会把 workspace 权益的 expires_at 当成个人订阅到期日展示。
 	forcePersonalSubscriptionLookup := false
 	if info := fetchChatGPTAccountInfo(ctx, s.privacyClientFactory, tokenInfo.AccessToken, proxyURL, orgID); info != nil {
+		succeeded = true
 		// chatgpt_plan_type from the ID token is the canonical personal-plan value.
 		// accounts/check is a multi-account/workspace endpoint; inactive team or
 		// business workspaces can otherwise overwrite Pro/Free with internal
@@ -330,12 +355,17 @@ func (s *OpenAIOAuthService) enrichTokenInfo(ctx context.Context, tokenInfo *Ope
 	}
 	if forcePersonalSubscriptionLookup || strings.TrimSpace(tokenInfo.SubscriptionExpiresAt) == "" {
 		if expiresAt := fetchChatGPTSubscriptionExpiresAt(ctx, s.privacyClientFactory, tokenInfo.AccessToken, proxyURL, resolveChatGPTSubscriptionAccountID(tokenInfo, orgID)); expiresAt != "" {
+			succeeded = true
 			tokenInfo.SubscriptionExpiresAt = expiresAt
 		}
 	}
 
 	// 尝试设置隐私（关闭训练数据共享），best-effort
 	tokenInfo.PrivacyMode = disableOpenAITraining(ctx, s.privacyClientFactory, tokenInfo.AccessToken, proxyURL)
+	if tokenInfo.PrivacyMode == PrivacyModeTrainingOff {
+		succeeded = true
+	}
+	return succeeded
 }
 
 func shouldApplyChatGPTAccountInfoPlanType(current, candidate string) bool {
@@ -409,7 +439,12 @@ func (s *OpenAIOAuthService) RefreshAccountToken(ctx context.Context, account *A
 				tokenInfo.ExpiresAt = expiresAt.Unix()
 				tokenInfo.ExpiresIn = int64(time.Until(*expiresAt).Seconds())
 			}
-			s.enrichTokenInfo(ctx, tokenInfo, proxyURL)
+			now := time.Now()
+			if shouldEnrichOpenAITokenOnRefresh(tokenInfo, now) {
+				if s.enrichTokenInfo(ctx, tokenInfo, proxyURL) {
+					recordOpenAITokenRefreshEnriched(tokenInfo, now)
+				}
+			}
 			return tokenInfo, nil
 		}
 		return nil, infraerrors.New(http.StatusBadRequest, "OPENAI_OAUTH_NO_REFRESH_TOKEN", "no refresh token available")

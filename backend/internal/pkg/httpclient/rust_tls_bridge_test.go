@@ -232,3 +232,57 @@ func TestRustTLSBridge_ContextBridgeAccountIDPropagationAndSpoofSanitization(t *
 
 	require.Equal(t, []string{"sub2api-42"}, gotTags)
 }
+
+func TestRustTLSBridge_SharedHTTPClientDoesNotFollowRedirectsOutOfBridge(t *testing.T) {
+	var outsideHits atomic.Int32
+	outsideSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		outsideHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("leaked-direct"))
+	}))
+	defer outsideSrv.Close()
+
+	bridgeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", outsideSrv.URL+"/escape")
+		w.WriteHeader(http.StatusFound)
+	}))
+	defer bridgeSrv.Close()
+
+	t.Setenv(EnvOpenAIRustTLSBridgeURL, bridgeSrv.URL)
+	t.Setenv(EnvOpenAIRustTLSBridgeAuth, "redir-secret")
+	t.Setenv(EnvOpenAIRustTLSBridgeHosts, "chatgpt.com")
+	t.Setenv(EnvOpenAIRustTLSBridgePathPrefix, "/backend-api/codex")
+
+	client, err := GetClient(Options{Timeout: 5 * time.Second, ResponseHeaderTimeout: 3 * time.Second})
+	require.NoError(t, err)
+
+	// Bridged request MUST NOT follow 3xx out of the bridge.
+	req, err := http.NewRequest(http.MethodGet, "https://chatgpt.com/backend-api/codex/models", nil)
+	require.NoError(t, err)
+	resp, err := client.Do(req)
+	require.NoError(t, err)
+	_ = resp.Body.Close()
+	require.Equal(t, http.StatusFound, resp.StatusCode)
+	require.Zero(t, outsideHits.Load(), "bridged 3xx must never follow redirect out of Rust TLS bridge")
+
+	// Non-bridged plain HTTP request MUST still follow ordinary redirects.
+	plainRedirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/start" {
+			http.Redirect(w, r, "/done", http.StatusFound)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok-followed"))
+	}))
+	defer plainRedirSrv.Close()
+
+	plainReq, err := http.NewRequest(http.MethodGet, plainRedirSrv.URL+"/start", nil)
+	require.NoError(t, err)
+	plainResp, err := client.Do(plainReq)
+	require.NoError(t, err)
+	plainBody, err := io.ReadAll(plainResp.Body)
+	require.NoError(t, err)
+	_ = plainResp.Body.Close()
+	require.Equal(t, http.StatusOK, plainResp.StatusCode)
+	require.Equal(t, "ok-followed", string(plainBody))
+}

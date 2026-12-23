@@ -16,6 +16,7 @@
 package httpclient
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -98,6 +99,17 @@ func buildClient(opts Options) (*http.Client, error) {
 	return &http.Client{
 		Transport: rt,
 		Timeout:   opts.Timeout,
+		CheckRedirect: func(_ *http.Request, via []*http.Request) error {
+			// Never follow upstream 3xx redirects out of the Rust TLS bridge;
+			// otherwise Go's default transport could dial the redirect target directly.
+			if len(via) > 0 && isRustTLSBridgeRequest(via[len(via)-1]) {
+				return http.ErrUseLastResponse
+			}
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			return nil
+		},
 	}, nil
 }
 

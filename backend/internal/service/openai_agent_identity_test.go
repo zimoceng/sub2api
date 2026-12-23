@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/crypto/curve25519"
 	"golang.org/x/crypto/nacl/box"
@@ -125,6 +126,40 @@ func TestRegisterAgentIdentityTaskAcceptsPlaintextAndEncryptedResponses(t *testi
 	taskID, err = registerAgentIdentityTask(context.Background(), account)
 	require.NoError(t, err)
 	require.Equal(t, "task-encrypted", taskID)
+}
+
+func TestRegisterAgentIdentityTaskSendsCodexAuthHeaders(t *testing.T) {
+	key, privateKey := newTestAgentIdentityKey(t)
+	var gotUA, gotOriginator string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotUA = r.Header.Get("User-Agent")
+		gotOriginator = r.Header.Get("originator")
+		_, _ = w.Write([]byte(`{"task_id":"task-headers"}`))
+	}))
+	defer server.Close()
+	oldBase := openAIAgentIdentityAuthAPIBaseURL
+	openAIAgentIdentityAuthAPIBaseURL = server.URL
+	t.Cleanup(func() { openAIAgentIdentityAuthAPIBaseURL = oldBase })
+
+	account := &Account{
+		ID:       77,
+		Type:     AccountTypeOAuth,
+		Platform: PlatformOpenAI,
+		Credentials: map[string]any{
+			"auth_mode":         OpenAIAuthModeAgentIdentity,
+			"agent_runtime_id":  key.runtimeID,
+			"agent_private_key": privateKey,
+		},
+	}
+	wantUA, wantOriginator := ResolveCodexAuthIdentity(ResolveAccountCodexUserAgent(account))
+	taskID, err := registerAgentIdentityTask(context.Background(), account)
+	require.NoError(t, err)
+	require.Equal(t, "task-headers", taskID)
+	require.Equal(t, wantUA, gotUA)
+	require.True(t, strings.HasPrefix(gotUA, openai.CodexCLIOriginator+"/"), "UA must use official codex_cli_rs identity")
+	require.NotContains(t, gotUA, "Go-http-client", "must never leak Go default User-Agent")
+	require.Equal(t, wantOriginator, gotOriginator)
+	require.Equal(t, openai.CodexCLIOriginator, gotOriginator)
 }
 
 func TestEnsureAgentIdentityTaskPersistsAndRedactsCredentials(t *testing.T) {

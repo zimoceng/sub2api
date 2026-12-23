@@ -56,10 +56,7 @@ func (s *OpenAIGatewayService) ForwardAlphaSearch(ctx context.Context, c *gin.Co
 		return nil, err
 	}
 
-	proxyURL := ""
-	if account.ProxyID != nil && account.Proxy != nil {
-		proxyURL = account.Proxy.URL()
-	}
+	proxyURL := account.BoundProxyURL()
 	if err := s.ensureOpenAIAlphaSearchAuthMetadata(ctx, account, token, proxyURL); err != nil {
 		return nil, err
 	}
@@ -271,40 +268,45 @@ func (s *OpenAIGatewayService) buildOpenAIAlphaSearchResponsesWebSearchRequest(c
 
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
-	req.Header.Set("OpenAI-Beta", "responses=experimental")
 	if turnMetadata := openAIAlphaSearchInboundHeader(c, "X-Codex-Turn-Metadata"); turnMetadata != "" {
 		req.Header.Set("X-Codex-Turn-Metadata", turnMetadata)
 	}
-	canonical := resolveCodexOutboundIdentity("")
+	identitySource := codexAccountIdentitySource(c, account)
+	identity := ResolveAccountCodexIdentity(identitySource)
 	if version := openAIAlphaSearchInboundHeader(c, "Version"); version != "" {
 		req.Header.Set("Version", version)
 	} else {
-		req.Header.Set("Version", canonical.version)
+		req.Header.Set("Version", identity.version)
 	}
 	if originator := openAIAlphaSearchInboundHeader(c, "Originator"); originator != "" {
 		req.Header.Set("Originator", originator)
 	} else {
-		req.Header.Set("Originator", canonical.originator)
+		req.Header.Set("Originator", identity.originator)
 	}
 	if customUA := account.GetOpenAIUserAgent(); customUA != "" {
 		req.Header.Set("User-Agent", customUA)
 	} else if userAgent := openAIAlphaSearchInboundHeader(c, "User-Agent"); userAgent != "" {
 		req.Header.Set("User-Agent", userAgent)
 	} else {
-		req.Header.Set("User-Agent", canonical.userAgent)
+		req.Header.Set("User-Agent", identity.userAgent)
 	}
 	if s.cfg != nil && s.cfg.Gateway.ForceCodexCLI {
-		req.Header.Set("User-Agent", canonical.userAgent)
+		forcedUA := s.codexIdentityOverrideUA(identitySource)
+		if forcedUA == "" {
+			forcedUA = identity.userAgent
+		}
+		req.Header.Set("User-Agent", forcedUA)
 	}
 	apiKeyID := getAPIKeyIDFromContext(c)
 	if sessionID := strings.TrimSpace(gjson.GetBytes(alphaBody, "id").String()); sessionID != "" {
-		isolated := isolateOpenAIUpstreamSessionID(apiKeyID, codexAccountIdentitySource(c, account), sessionID)
+		isolated := isolateOpenAIUpstreamSessionID(apiKeyID, identitySource, sessionID)
 		req.Header.Set("Session_ID", isolated)
 		req.Header.Set("Conversation_ID", isolated)
 	}
-	applyCodexAccountIdentityHeaders(req.Header, codexAccountIdentitySource(c, account), apiKeyID)
-	enforceCodexIdentityHeadersWithUA(req.Header, s.codexIdentityOverrideUA(account))
+	applyCodexAccountIdentityHeaders(req.Header, identitySource, apiKeyID)
+	enforceCodexIdentityHeadersWithUA(req.Header, s.codexIdentityOverrideUA(identitySource))
 	account.ApplyHeaderOverrides(req.Context(), req.Header)
+	projectCodexOutboundHeaders(req.Header, false)
 	return req, nil
 }
 
@@ -420,33 +422,41 @@ func (s *OpenAIGatewayService) buildOpenAIAlphaSearchRequest(ctx context.Context
 		if turnMetadata := openAIAlphaSearchInboundHeader(c, "X-Codex-Turn-Metadata"); turnMetadata != "" {
 			req.Header.Set("X-Codex-Turn-Metadata", turnMetadata)
 		}
-		applyCodexAccountIdentityHeaders(req.Header, codexAccountIdentitySource(c, account), getAPIKeyIDFromContext(c))
-		canonical := resolveCodexOutboundIdentity("")
+		identitySource := codexAccountIdentitySource(c, account)
+		applyCodexAccountIdentityHeaders(req.Header, identitySource, getAPIKeyIDFromContext(c))
+		identity := ResolveAccountCodexIdentity(identitySource)
 		if version := openAIAlphaSearchInboundHeader(c, "Version"); version != "" {
 			req.Header.Set("Version", version)
 		} else {
-			req.Header.Set("Version", canonical.version)
+			req.Header.Set("Version", identity.version)
 		}
 		if originator := openAIAlphaSearchInboundHeader(c, "Originator"); originator != "" {
 			req.Header.Set("Originator", originator)
 		} else {
-			req.Header.Set("Originator", canonical.originator)
+			req.Header.Set("Originator", identity.originator)
 		}
 		if customUA := account.GetOpenAIUserAgent(); customUA != "" {
 			req.Header.Set("User-Agent", customUA)
 		} else if userAgent := openAIAlphaSearchInboundHeader(c, "User-Agent"); userAgent != "" {
 			req.Header.Set("User-Agent", userAgent)
 		} else {
-			req.Header.Set("User-Agent", canonical.userAgent)
+			req.Header.Set("User-Agent", identity.userAgent)
 		}
 		if s.cfg != nil && s.cfg.Gateway.ForceCodexCLI {
-			req.Header.Set("User-Agent", canonical.userAgent)
+			forcedUA := s.codexIdentityOverrideUA(identitySource)
+			if forcedUA == "" {
+				forcedUA = identity.userAgent
+			}
+			req.Header.Set("User-Agent", forcedUA)
 		}
-		enforceCodexIdentityHeadersWithUA(req.Header, s.codexIdentityOverrideUA(account))
+		enforceCodexIdentityHeadersWithUA(req.Header, s.codexIdentityOverrideUA(identitySource))
 	}
 
 	account.ApplyHeaderOverrides(req.Context(), req.Header)
 	stripOpenAIAlphaSearchResponsesHeaders(req.Header)
+	if account.Type == AccountTypeOAuth {
+		projectCodexOutboundHeaders(req.Header, false)
+	}
 	return req, nil
 }
 
@@ -530,7 +540,7 @@ func (s *OpenAIGatewayService) ensureOpenAIAlphaSearchAuthMetadata(ctx context.C
 	if oauthService == nil {
 		return nil
 	}
-	tokenInfo, err := oauthService.ValidateCodexPersonalAccessToken(ctx, token, proxyURL)
+	tokenInfo, err := oauthService.ValidateCodexPersonalAccessToken(withOpenAICodexAccountContext(ctx, account), token, proxyURL)
 	if err != nil {
 		return fmt.Errorf("validate Codex PAT metadata for alpha/search: %w", err)
 	}

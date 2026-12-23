@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/gin-gonic/gin"
@@ -299,4 +301,107 @@ func TestCodexForkKeepsParentPromptCacheKeyUpstream(t *testing.T) {
 				"a caller-chosen key keeps its own namespace")
 		})
 	}
+}
+
+func TestCodexEphemeralTurnClockStabilizesTurnAndRequestAcrossWallClockDrift(t *testing.T) {
+	now := time.Date(2026, 12, 23, 5, 0, 0, 0, time.UTC)
+	prevEphemeral := ephemeralCodexTurnClock
+	clock := newCodexTurnClock(ephemeralCodexTurnClockMaxEntries, ephemeralCodexTurnClockTTL)
+	clock.now = func() time.Time { return now }
+	ephemeralCodexTurnClock = clock
+	t.Cleanup(func() { ephemeralCodexTurnClock = prevEphemeral })
+
+	account := &Account{
+		ID:       9111,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeOAuth,
+		Credentials: map[string]any{
+			"chatgpt_account_id": "acct-ephemeral-drift",
+		},
+	}
+
+	beforeDefaultLen := defaultCodexTurnClock.Len()
+
+	// Turn 1: project body turn_id and request_id at t0.
+	turn1Body := map[string]any{
+		"turn_id": "opaque-turn-1",
+	}
+	require.True(t, applyCodexAccountIdentityFields(turn1Body, account, 42))
+	turn1BodyID, _ := turn1Body["turn_id"].(string)
+	require.True(t, isCanonicalUUIDv7(turn1BodyID))
+
+	reqIDAtT0 := scopeCodexAccountIdentityValue(account, 42, "request", "opaque-req-1")
+	require.True(t, isCanonicalUUIDv7(reqIDAtT0))
+
+	// Advance wall clock by 50ms: header turn_id and request_id MUST remain identical
+	// (no body/header turn_id split), and Turn 2 root_turn_id / parent_turn_id
+	// referencing Turn 1 MUST stay linked to Turn 1's UUIDv7.
+	now = now.Add(50 * time.Millisecond)
+
+	turn1HeaderMeta := scopeCodexAccountTurnMetadata(`{"turn_id":"opaque-turn-1"}`, account, 42)
+	require.Equal(t, turn1BodyID, gjson.Get(turn1HeaderMeta, "turn_id").String(),
+		"body and header turn_id must not split when wall clock advances 50ms")
+
+	reqIDAtT50 := scopeCodexAccountIdentityValue(account, 42, "request", "opaque-req-1")
+	require.Equal(t, reqIDAtT0, reqIDAtT50,
+		"request key must return identical UUIDv7 across 50ms wall clock advance")
+
+	turn2Meta := map[string]any{
+		"turn_id":        "opaque-turn-2",
+		"root_turn_id":   "opaque-turn-1",
+		"parent_turn_id": "opaque-turn-1",
+	}
+	require.True(t, applyCodexAccountIdentityFields(turn2Meta, account, 42))
+	require.Equal(t, turn1BodyID, turn2Meta["root_turn_id"], "root_turn_id must stay linked to turn 1")
+	require.Equal(t, turn1BodyID, turn2Meta["parent_turn_id"], "parent_turn_id must stay linked to turn 1")
+	require.NotEqual(t, turn1BodyID, turn2Meta["turn_id"])
+
+	// Strict isolation: defaultCodexTurnClock must receive ZERO turn/request entries.
+	require.Equal(t, beforeDefaultLen, defaultCodexTurnClock.Len(),
+		"defaultCodexTurnClock must receive zero turn/request entries")
+	require.Equal(t, 3, clock.Len(), "ephemeralCodexTurnClock should hold only the 3 turn/request keys")
+}
+
+func TestCodexEphemeralTurnClockEnforcesCapAndTTL(t *testing.T) {
+	require.Equal(t, 16384, defaultCodexTurnClock.maxEntries)
+	require.Equal(t, 6*time.Hour, defaultCodexTurnClock.ttl)
+	require.Equal(t, 4096, ephemeralCodexTurnClock.maxEntries)
+	require.Equal(t, 5*time.Minute, ephemeralCodexTurnClock.ttl)
+
+	now := time.Date(2026, 12, 23, 6, 0, 0, 0, time.UTC)
+	clock := newCodexTurnClock(ephemeralCodexTurnClockMaxEntries, ephemeralCodexTurnClockTTL)
+	clock.now = func() time.Time { return now }
+
+	// 1. Same key within 5m TTL stays pinned to its first-seen unix ms.
+	firstTs := clock.StartedAt("turn-ttl-key")
+	now = now.Add(50 * time.Millisecond)
+	require.Equal(t, firstTs, clock.StartedAt("turn-ttl-key"))
+	now = now.Add(4*time.Minute + 59*time.Second)
+	require.Equal(t, firstTs, clock.StartedAt("turn-ttl-key"), "key seen within 5m TTL must keep startedAtMs")
+
+	// 2. Advancing past 5m TTL expires the entry cleanly on lookup.
+	now = now.Add(5 * time.Minute)
+	refreshedTs := clock.StartedAt("turn-ttl-key")
+	require.Equal(t, now.UnixMilli(), refreshedTs, "key past 5m TTL must expire and issue a fresh timestamp")
+
+	// 3. Hard 4096 max-entry cap is enforced even under continuous unique turn churn.
+	for i := 0; i < 4500; i++ {
+		now = now.Add(time.Millisecond)
+		_ = clock.StartedAt(fmt.Sprintf("turn-burst-%d", i))
+		require.LessOrEqual(t, clock.Len(), 4096, "ephemeralCodexTurnClock must never exceed 4096 entries")
+	}
+
+	// 4. Expired entries are reclaimed cleanly when capacity triggers eviction.
+	freshClock := newCodexTurnClock(ephemeralCodexTurnClockMaxEntries, ephemeralCodexTurnClockTTL)
+	t0 := time.Date(2026, 12, 23, 7, 0, 0, 0, time.UTC)
+	freshClock.now = func() time.Time { return t0 }
+	for i := 0; i < 4096; i++ {
+		_ = freshClock.StartedAt(fmt.Sprintf("expired-%d", i))
+	}
+	require.Equal(t, 4096, freshClock.Len())
+
+	tExpired := t0.Add(5*time.Minute + time.Second)
+	freshClock.now = func() time.Time { return tExpired }
+	require.Equal(t, tExpired.UnixMilli(), freshClock.StartedAt("post-expiry-key"))
+	require.Equal(t, 1, freshClock.Len(), "all expired entries must be swept on capacity eviction")
 }

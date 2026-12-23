@@ -975,7 +975,6 @@ func (s *AccountUsageService) probeOpenAICodexSnapshot(ctx context.Context, acco
 	reqCtx = withOpenAIBridgeAccountID(reqCtx, account)
 	req = req.WithContext(reqCtx)
 	req.Header.Set("Accept", "text/event-stream")
-	req.Header.Set("OpenAI-Beta", "responses=experimental")
 	identity := ResolveAccountCodexIdentity(account)
 	req.Header.Set("Originator", identity.originator)
 	req.Header.Set("Version", identity.version)
@@ -988,11 +987,9 @@ func (s *AccountUsageService) probeOpenAICodexSnapshot(ctx context.Context, acco
 	// 与真实转发一致：账号级自定义 UA 与确定性 persona 同样传入收口，避免探针跨面撕裂。
 	enforceCodexIdentityHeadersWithUA(req.Header, identity.userAgent)
 	setOpenAIChatGPTAccountHeaders(req.Header, account)
+	projectCodexOutboundHeaders(req.Header, false)
 
-	proxyURL := ""
-	if account.ProxyID != nil && account.Proxy != nil {
-		proxyURL = account.Proxy.URL()
-	}
+	proxyURL := account.BoundProxyURL()
 	client, err := httppool.GetClient(httppool.Options{
 		ProxyURL:              proxyURL,
 		Timeout:               15 * time.Second,
