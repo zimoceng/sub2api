@@ -222,6 +222,9 @@ func (a *Account) EffectiveLoadFactor() int {
 }
 
 func (a *Account) IsSchedulable() bool {
+	if a.ValidateInitialProxy() != nil {
+		return false
+	}
 	if !a.IsActive() || !a.Schedulable {
 		return false
 	}

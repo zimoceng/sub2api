@@ -242,6 +242,7 @@ func (s *adminServiceImpl) TestProxy(ctx context.Context, id int64) (*ProxyTestR
 		CountryCode: exitInfo.CountryCode,
 		Region:      exitInfo.Region,
 		City:        exitInfo.City,
+		Timezone:    exitInfo.Timezone,
 		UpdatedAt:   time.Now(),
 	})
 	return &ProxyTestResult{
@@ -519,6 +520,7 @@ func (s *adminServiceImpl) saveProxyQualitySnapshot(ctx context.Context, proxyID
 		info.CountryCode = exitInfo.CountryCode
 		info.Region = exitInfo.Region
 		info.City = exitInfo.City
+		info.Timezone = exitInfo.Timezone
 	}
 	s.saveProxyLatency(ctx, proxyID, info)
 }
@@ -547,6 +549,7 @@ func (s *adminServiceImpl) probeProxyLatency(ctx context.Context, proxy *Proxy) 
 		CountryCode: exitInfo.CountryCode,
 		Region:      exitInfo.Region,
 		City:        exitInfo.City,
+		Timezone:    exitInfo.Timezone,
 		UpdatedAt:   time.Now(),
 	})
 }
@@ -616,6 +619,9 @@ func (s *adminServiceImpl) saveProxyLatency(ctx context.Context, proxyID int64, 
 				merged.QualitySummary = existing.QualitySummary
 				merged.QualityCheckedAt = existing.QualityCheckedAt
 				merged.QualityCFRay = existing.QualityCFRay
+			}
+			if merged.Timezone == "" && existing.Timezone != "" {
+				merged.Timezone = existing.Timezone
 			}
 		}
 	}

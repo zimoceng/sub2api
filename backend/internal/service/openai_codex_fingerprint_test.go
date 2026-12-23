@@ -108,19 +108,19 @@ func TestResolveConvergedInstallationID_DifferentSeeds(t *testing.T) {
 // --- resolveConvergedThreadID ---
 
 func TestResolveConvergedThreadID_PerClientSession(t *testing.T) {
-	a := resolveConvergedThreadID(testCodexFingerprintSeed, "session-aaa")
-	b := resolveConvergedThreadID(testCodexFingerprintSeed, "session-bbb")
+	a := resolveConvergedThreadID(nil, testCodexFingerprintSeed, "session-aaa")
+	b := resolveConvergedThreadID(nil, testCodexFingerprintSeed, "session-bbb")
 	assert.NotEqual(t, a, b, "不同客户端 session 应得到不同 thread_id")
 }
 
 func TestResolveConvergedThreadID_Deterministic(t *testing.T) {
-	a := resolveConvergedThreadID(testCodexFingerprintSeed, "session-aaa")
-	b := resolveConvergedThreadID(testCodexFingerprintSeed, "session-aaa")
+	a := resolveConvergedThreadID(nil, testCodexFingerprintSeed, "session-aaa")
+	b := resolveConvergedThreadID(nil, testCodexFingerprintSeed, "session-aaa")
 	assert.Equal(t, a, b, "同一客户端 session 应得到相同 thread_id")
 }
 
 func TestResolveConvergedThreadID_EmptySession(t *testing.T) {
-	assert.Equal(t, "", resolveConvergedThreadID(testCodexFingerprintSeed, ""))
+	assert.Equal(t, "", resolveConvergedThreadID(nil, testCodexFingerprintSeed, ""))
 }
 
 // --- off 模式：resolveCodexFingerprintIDsFromRequest 返回 nil ---
@@ -231,8 +231,23 @@ func TestApplyCodexFingerprintHeaders_SessionMode(t *testing.T) {
 	seed, ok := codexFingerprintSeed(account.Extra)
 	require.True(t, ok)
 	convergedInstall := resolveConvergedInstallationID(account, seed)
-	convergedSession := resolveConvergedSessionID(seed)
-	convergedThread := resolveConvergedThreadID(seed, "client-session-aaa")
+	convergedSession := resolveConvergedSessionID(account, seed)
+	convergedThread := resolveConvergedThreadID(account, seed, "client-session-aaa")
+
+	parsedInstall, err := uuid.Parse(convergedInstall)
+	require.NoError(t, err)
+	assert.Equal(t, uuid.Version(4), parsedInstall.Version(), "installation_id 应为 UUIDv4")
+	parsedSession, err := uuid.Parse(convergedSession)
+	require.NoError(t, err)
+	assert.Equal(t, uuid.Version(7), parsedSession.Version(), "session_id 应为 UUIDv7")
+	assert.Positive(t, codexUUIDv7Millis(convergedSession), "session_id 应携带有效 48-bit Unix ms")
+	parsedThread, err := uuid.Parse(convergedThread)
+	require.NoError(t, err)
+	assert.Equal(t, uuid.Version(7), parsedThread.Version(), "thread_id 应为 UUIDv7")
+	assert.Positive(t, codexUUIDv7Millis(convergedThread), "thread_id 应携带有效 48-bit Unix ms")
+	parsedTurn, err := uuid.Parse(ids.turnID)
+	require.NoError(t, err)
+	assert.Equal(t, uuid.Version(7), parsedTurn.Version(), "turn_id 应为 UUIDv7")
 
 	assert.Equal(t, convergedInstall, h.Get("x-codex-installation-id"))
 	assert.Equal(t, convergedSession, h.Get("session-id"))
@@ -290,7 +305,11 @@ func TestApplyCodexFingerprintHeaders_FullMode(t *testing.T) {
 	})
 	seed, ok := codexFingerprintSeed(account.Extra)
 	require.True(t, ok)
-	convergedSession := resolveConvergedSessionID(seed)
+	convergedSession := resolveConvergedSessionID(account, seed)
+	parsedFullSession, err := uuid.Parse(convergedSession)
+	require.NoError(t, err)
+	assert.Equal(t, uuid.Version(7), parsedFullSession.Version(), "full 模式 session_id 应为 UUIDv7")
+	assert.Positive(t, codexUUIDv7Millis(convergedSession))
 
 	clientA := http.Header{}
 	clientA.Set("session-id", "client-A")
@@ -471,8 +490,8 @@ func TestApplyCodexFingerprintClientMetadata_SessionMode(t *testing.T) {
 	seed, ok := codexFingerprintSeed(account.Extra)
 	require.True(t, ok)
 	convergedInstall := resolveConvergedInstallationID(account, seed)
-	convergedSession := resolveConvergedSessionID(seed)
-	convergedThread := resolveConvergedThreadID(seed, "client-session-aaa")
+	convergedSession := resolveConvergedSessionID(account, seed)
+	convergedThread := resolveConvergedThreadID(account, seed, "client-session-aaa")
 
 	assert.Equal(t, convergedInstall, cm["x-codex-installation-id"])
 	assert.Equal(t, convergedSession, cm["session_id"])
@@ -513,7 +532,7 @@ func TestApplyCodexFingerprintClientMetadata_FullMode(t *testing.T) {
 	require.True(t, ok)
 	seed, ok := codexFingerprintSeed(account.Extra)
 	require.True(t, ok)
-	convergedSession := resolveConvergedSessionID(seed)
+	convergedSession := resolveConvergedSessionID(account, seed)
 
 	assert.Equal(t, convergedSession, cm["session_id"])
 	assert.Equal(t, convergedSession, cm["thread_id"], "full 模式 thread_id 应等于 session_id")
@@ -882,12 +901,14 @@ func TestBuildUpstreamRequestOpenAIPassthrough_AppliesStagedFingerprint(t *testi
 	req, err := svc.buildUpstreamRequestOpenAIPassthrough(context.Background(), c, account, body, "test-token")
 	require.NoError(t, err)
 
-	assert.Equal(t, ids.sessionID, req.Header.Get("session_id"), "session 模式下出站 session_id 应为账号级收敛值")
-	assert.Equal(t, ids.installationID, req.Header.Get("x-codex-installation-id"))
+	assert.Equal(t, ids.sessionID, req.Header.Get("session-id"), "session 模式下出站 session-id 应为账号级收敛值")
+	assert.Empty(t, req.Header.Get("session_id"), "HTTP 出站不应携带下划线 session_id")
+	assert.Empty(t, req.Header.Get("x-codex-installation-id"), "HTTP 出站不应携带 x-codex-installation-id 头（改由 body/turn-metadata 携带）")
 	assert.Equal(t, ids.windowID, req.Header.Get("x-codex-window-id"))
 	assert.Equal(t, ids.threadID, req.Header.Get("x-client-request-id"))
 	turnMetadata := req.Header.Get("x-codex-turn-metadata")
 	require.NotEmpty(t, turnMetadata)
+	assert.Contains(t, turnMetadata, ids.installationID, "turn-metadata JSON 中的 installation_id 应被收敛")
 	assert.Contains(t, turnMetadata, ids.sessionID, "turn-metadata JSON 中的 session_id 应被收敛")
 	assert.Contains(t, turnMetadata, `"sandbox":"seatbelt"`, "turn-metadata 未指定字段应原样保留")
 }
@@ -911,8 +932,10 @@ func TestBuildUpstreamRequestOpenAIPassthrough_OffModeKeepsIsolatedSession(t *te
 	req, err := svc.buildUpstreamRequestOpenAIPassthrough(context.Background(), c, account, body, "test-token")
 	require.NoError(t, err)
 
-	assert.NotEmpty(t, req.Header.Get("session_id"))
-	assert.NotEqual(t, resolveConvergedSessionID(testCodexFingerprintSeed), req.Header.Get("session_id"), "off 模式不得收敛 session_id")
+	assert.Empty(t, req.Header.Get("session_id"))
+	assert.NotEmpty(t, req.Header.Get("session-id"))
+	assert.True(t, isCanonicalUUIDv7(req.Header.Get("session-id")), "off 模式也必须投射为合法 UUIDv7 而非 16-hex")
+	assert.NotEqual(t, resolveConvergedSessionID(account, testCodexFingerprintSeed), req.Header.Get("session-id"), "off 模式不得收敛 session-id")
 	assert.Empty(t, req.Header.Get("x-codex-window-id"))
 }
 

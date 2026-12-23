@@ -1059,6 +1059,18 @@ func (s *RateLimitService) handle403(ctx context.Context, account *Account, upst
 }
 
 func (s *RateLimitService) handleOpenAI403(ctx context.Context, account *Account, upstreamMsg string, responseBody []byte) (shouldDisable bool) {
+	// Cloudflare / edge anti-bot challenge 403 is scoped to the egress IP / TLS
+	// fingerprint, not the account credentials. Return false so the caller never
+	// increments the 403 strike counter, cools down the account, or invokes
+	// BlockAccountScheduling (v0.2.30 fastpath checks shouldDisable == true).
+	if isOpenAIEdgeChallenge403(responseBody) {
+		slog.Warn(
+			"openai_403_edge_challenge_skips_account_penalty",
+			"account_id", account.ID,
+			"upstream_message", upstreamMsg,
+		)
+		return false
+	}
 	// 上游代理 / CDN 在请求到达 OpenAI API 之前就拦下时，回的是 HTML 403 页面而不是
 	// {"error":{...}} 结构化错误。这类响应描述的是「这条链路 / 这个端点被挡了」，
 	// 不构成账号凭据或权限失效的证据——例如无效的 /v1/responses 子路径（#5334）。

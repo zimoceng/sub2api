@@ -1,24 +1,37 @@
 package repository
 
 import (
+	"compress/gzip"
 	"fmt"
+	"io"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/httpclient"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/proxyurl"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/servertiming"
 
 	"github.com/imroc/req/v3"
 )
 
+// EnvOpenAIPrivacyKeepFirefox keeps Firefox browser impersonation on non-wham
+// ChatGPT privacy/account endpoints even when GATEWAY_OPENAI_RUST_TLS_BRIDGE_URL
+// is configured. /backend-api/wham/* calls still route cleanly through the Rust
+// TLS bridge without Firefox headers.
+const EnvOpenAIPrivacyKeepFirefox = "GATEWAY_OPENAI_PRIVACY_KEEP_FIREFOX"
+
 // reqClientOptions 定义 req 客户端的构建参数
 type reqClientOptions struct {
-	ProxyURL    string        // 代理 URL（支持 http/https/socks5）
-	Timeout     time.Duration // 请求超时时间
-	Impersonate bool          // 是否模拟浏览器指纹（当前为 Firefox，Chrome 伪装会被 chatgpt.com 的 Cloudflare 质询）
-	ForceHTTP2  bool          // 是否强制使用 HTTP/2
+	ProxyURL             string        // 代理 URL（支持 http/https/socks5）
+	Timeout              time.Duration // 请求超时时间
+	Impersonate          bool          // 是否模拟浏览器指纹（当前为 Firefox，Chrome 伪装会被 chatgpt.com 的 Cloudflare 质询）
+	ForceHTTP2           bool          // 是否强制使用 HTTP/2
+	RustTLSBridge        bool          // 是否按 Rust TLS Bridge 规则路由匹配请求
+	KeepFirefoxNonWham   bool          // 开启 RustTLSBridge 且保留 Firefox 伪装时，仅 /backend-api/wham/* 走桥接
+	OmitDefaultUserAgent bool          // 禁止 req/v3 与 Go http.Transport 注入默认 User-Agent
 }
 
 // sharedReqClients 存储按配置参数缓存的 req 客户端实例
@@ -57,12 +70,62 @@ func getSharedReqClient(opts reqClientOptions) (*req.Client, error) {
 		// 在同一出口 IP 下稳定通过，故改用 Firefox 指纹。
 		client = client.ImpersonateFirefox()
 	}
+	if opts.OmitDefaultUserAgent {
+		client = client.SetUserAgent("")
+	}
 	trimmed, _, err := proxyurl.Parse(opts.ProxyURL)
 	if err != nil {
 		return nil, err
 	}
 	if trimmed != "" {
 		client.SetProxyURL(trimmed)
+	}
+	if opts.OmitDefaultUserAgent {
+		client.GetTransport().WrapRoundTripFunc(func(rt http.RoundTripper) req.HttpRoundTripFunc {
+			return func(r *http.Request) (*http.Response, error) {
+				if r != nil && r.Header != nil {
+					ua := strings.TrimSpace(r.Header.Get("User-Agent"))
+					if ua == "" || strings.HasPrefix(ua, "req/v3") {
+						for k := range r.Header {
+							if strings.EqualFold(k, "User-Agent") {
+								delete(r.Header, k)
+							}
+						}
+						r.Header["User-Agent"] = []string{""}
+					}
+				}
+				return rt.RoundTrip(r)
+			}
+		})
+	}
+	if opts.RustTLSBridge {
+		proxyForBridge := trimmed
+		timeout := opts.Timeout
+		keepFirefoxNonWham := opts.KeepFirefoxNonWham
+		client.GetTransport().WrapRoundTripFunc(func(rt http.RoundTripper) req.HttpRoundTripFunc {
+			return func(r *http.Request) (*http.Response, error) {
+				if keepFirefoxNonWham && (r == nil || r.URL == nil || !strings.HasPrefix(r.URL.Path, "/backend-api/wham")) {
+					return rt.RoundTrip(r)
+				}
+				bridgeReq, handled, bridgeErr := httpclient.PrepareRustTLSBridgeRequest(r, proxyForBridge)
+				if !handled {
+					return rt.RoundTrip(r)
+				}
+				if bridgeErr != nil {
+					return nil, bridgeErr
+				}
+				sanitizePrivacyBridgeRequestHeaders(bridgeReq.Header, keepFirefoxNonWham)
+				resp, rtErr := httpclient.GetRustTLSBridgeTransport(timeout).RoundTrip(bridgeReq)
+				if rtErr != nil || resp == nil {
+					return resp, rtErr
+				}
+				if err := unwrapGzipResponseBody(resp); err != nil {
+					_ = resp.Body.Close()
+					return nil, err
+				}
+				return resp, nil
+			}
+		})
 	}
 	client = instrumentReqClient(client)
 
@@ -71,6 +134,80 @@ func getSharedReqClient(opts reqClientOptions) (*req.Client, error) {
 		return c, nil
 	}
 	return client, nil
+}
+
+type gzipReadCloser struct {
+	reader *gzip.Reader
+	body   io.ReadCloser
+}
+
+func (g *gzipReadCloser) Read(p []byte) (int, error) {
+	return g.reader.Read(p)
+}
+
+func (g *gzipReadCloser) Close() error {
+	rErr := g.reader.Close()
+	bErr := g.body.Close()
+	if rErr != nil {
+		return rErr
+	}
+	return bErr
+}
+
+func unwrapGzipResponseBody(resp *http.Response) error {
+	if resp == nil || resp.Body == nil {
+		return nil
+	}
+	ce := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
+	if ce != "gzip" && ce != "x-gzip" {
+		return nil
+	}
+	gr, err := gzip.NewReader(resp.Body)
+	if err != nil {
+		return err
+	}
+	resp.Body = &gzipReadCloser{reader: gr, body: resp.Body}
+	resp.Header.Del("Content-Encoding")
+	resp.Header.Del("Content-Length")
+	resp.ContentLength = -1
+	resp.Uncompressed = true
+	return nil
+}
+
+func sanitizePrivacyBridgeRequestHeaders(h http.Header, stripFirefoxHeaders bool) {
+	if h == nil {
+		return
+	}
+	deleteHeaderCaseInsensitive := func(name string) {
+		for k := range h {
+			if strings.EqualFold(k, name) {
+				delete(h, k)
+			}
+		}
+	}
+	deleteHeaderCaseInsensitive("Accept-Encoding")
+	if ua := strings.TrimSpace(h.Get("User-Agent")); ua == "" || strings.HasPrefix(ua, "req/v3") || (stripFirefoxHeaders && strings.HasPrefix(ua, "Mozilla/")) {
+		deleteHeaderCaseInsensitive("User-Agent")
+		h["User-Agent"] = []string{""}
+	}
+	if stripFirefoxHeaders {
+		for _, name := range []string{
+			"Accept",
+			"Accept-Language",
+			"Sec-Fetch-Site",
+			"Sec-Fetch-Mode",
+			"Sec-Fetch-Dest",
+			"Sec-Fetch-User",
+			"Upgrade-Insecure-Requests",
+			"Priority",
+			"Te",
+			"Origin",
+			"Referer",
+			"Dnt",
+		} {
+			deleteHeaderCaseInsensitive(name)
+		}
+	}
 }
 
 func instrumentReqClient(client *req.Client) *req.Client {
@@ -85,18 +222,40 @@ func instrumentReqClient(client *req.Client) *req.Client {
 }
 
 func buildReqClientKey(opts reqClientOptions) string {
-	return fmt.Sprintf("%s|%s|%t|%t",
+	base := fmt.Sprintf("%s|%s|%t|%t",
 		strings.TrimSpace(opts.ProxyURL),
 		opts.Timeout.String(),
 		opts.Impersonate,
 		opts.ForceHTTP2,
 	)
+	if !opts.RustTLSBridge && !opts.KeepFirefoxNonWham && !opts.OmitDefaultUserAgent {
+		return base
+	}
+	return fmt.Sprintf("%s|bridge=%t|keepff=%t|noua=%t",
+		base,
+		opts.RustTLSBridge,
+		opts.KeepFirefoxNonWham,
+		opts.OmitDefaultUserAgent,
+	)
 }
 
-// CreatePrivacyReqClient creates an HTTP client for OpenAI privacy settings API
-// This is exported for use by OpenAIPrivacyService
-// Uses Chrome TLS fingerprint impersonation to bypass Cloudflare checks
+// CreatePrivacyReqClient creates an HTTP client for OpenAI privacy/account/wham API calls.
+// When GATEWAY_OPENAI_RUST_TLS_BRIDGE_URL is configured (and GATEWAY_OPENAI_PRIVACY_KEEP_FIREFOX
+// is not "true"), builds a clean client without Firefox impersonation and dispatches matching
+// requests through the local Rust TLS bridge so wham/accounts/subscriptions/settings share the
+// exact Codex CLI TLS and header fingerprint.
 func CreatePrivacyReqClient(proxyURL string) (*req.Client, error) {
+	bridgeEnabled := strings.TrimSpace(os.Getenv(httpclient.EnvOpenAIRustTLSBridgeURL)) != ""
+	keepFirefox := strings.EqualFold(strings.TrimSpace(os.Getenv(EnvOpenAIPrivacyKeepFirefox)), "true")
+	if bridgeEnabled {
+		return getSharedReqClient(reqClientOptions{
+			ProxyURL:           proxyURL,
+			Timeout:            30 * time.Second,
+			Impersonate:        keepFirefox,
+			RustTLSBridge:      true,
+			KeepFirefoxNonWham: keepFirefox,
+		})
+	}
 	return getSharedReqClient(reqClientOptions{
 		ProxyURL:    proxyURL,
 		Timeout:     30 * time.Second,

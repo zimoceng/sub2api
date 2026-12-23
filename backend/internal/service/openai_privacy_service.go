@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/imroc/req/v3"
 )
 
@@ -15,12 +16,19 @@ import (
 type PrivacyClientFactory func(proxyURL string) (*req.Client, error)
 
 const (
-	openAISettingsURL = "https://chatgpt.com/backend-api/settings/account_user_setting"
-
 	PrivacyModeTrainingOff = "training_off"
 	PrivacyModeFailed      = "training_set_failed"
 	PrivacyModeCFBlocked   = "training_set_cf_blocked"
 )
+
+var openAISettingsURL = "https://chatgpt.com/backend-api/settings/account_user_setting"
+
+func resolvePrivacyCodexUserAgent(ctx context.Context) string {
+	if ctxUA := openai.CodexUserAgentFromContext(ctx); ctxUA != "" {
+		return resolveCodexOutboundIdentity(ctxUA).userAgent
+	}
+	return CodexCanonicalUserAgent()
+}
 
 func shouldSkipOpenAIPrivacyEnsure(extra map[string]any) bool {
 	if extra == nil {
@@ -53,13 +61,9 @@ func disableOpenAITraining(ctx context.Context, clientFactory PrivacyClientFacto
 
 	resp, err := client.R().
 		SetContext(ctx).
+		SetHeader("User-Agent", resolvePrivacyCodexUserAgent(ctx)).
 		SetHeader("Authorization", "Bearer "+accessToken).
-		SetHeader("Origin", "https://chatgpt.com").
-		SetHeader("Referer", "https://chatgpt.com/").
-		SetHeader("Accept", "application/json").
-		SetHeader("sec-fetch-mode", "cors").
-		SetHeader("sec-fetch-site", "same-origin").
-		SetHeader("sec-fetch-dest", "empty").
+		SetHeader("Content-Type", "application/json").
 		SetQueryParam("feature", "training_allowed").
 		SetQueryParam("value", "false").
 		Patch(openAISettingsURL)
@@ -132,10 +136,8 @@ func fetchChatGPTAccountInfo(ctx context.Context, clientFactory PrivacyClientFac
 	var result map[string]any
 	resp, err := client.R().
 		SetContext(ctx).
+		SetHeader("User-Agent", resolvePrivacyCodexUserAgent(ctx)).
 		SetHeader("Authorization", "Bearer "+accessToken).
-		SetHeader("Origin", "https://chatgpt.com").
-		SetHeader("Referer", "https://chatgpt.com/").
-		SetHeader("Accept", "application/json").
 		SetSuccessResult(&result).
 		Get(chatGPTAccountsCheckURL)
 
@@ -248,10 +250,8 @@ func fetchChatGPTSubscriptionExpiresAt(ctx context.Context, clientFactory Privac
 	}
 	resp, err := client.R().
 		SetContext(ctx).
+		SetHeader("User-Agent", resolvePrivacyCodexUserAgent(ctx)).
 		SetHeader("Authorization", "Bearer "+accessToken).
-		SetHeader("Origin", "https://chatgpt.com").
-		SetHeader("Referer", "https://chatgpt.com/").
-		SetHeader("Accept", "application/json").
 		SetSuccessResult(&result).
 		SetQueryParam("account_id", accountID).
 		Get(chatGPTSubscriptionsURL)

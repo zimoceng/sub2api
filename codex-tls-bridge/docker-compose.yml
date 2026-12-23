@@ -1,0 +1,39 @@
+# Standalone sidecar compose for attaching codex-tls-bridge to an existing sub2api network.
+# Builds cleanly from Rust source on both linux/amd64 and linux/arm64.
+# For full-stack deployment, use the root overlay:
+#   docker compose -f deploy/docker-compose.yml -f docker-compose.rust-gateway.yml up -d --build
+
+services:
+  codex-tls-bridge:
+    image: codex-tls-bridge:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        CARGO_BUILD_JOBS: ${CARGO_BUILD_JOBS:-1}
+    container_name: codex-tls-bridge
+    restart: unless-stopped
+    env_file:
+      - .env
+    mem_limit: 192m
+    read_only: true
+    tmpfs:
+      - /tmp:size=8m,noexec,nosuid
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "${BRIDGE_BIND_HOST:-127.0.0.1}:${BRIDGE_PORT:-65218}:8090"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - sub2api_ext
+
+networks:
+  sub2api_ext:
+    external: true
+    name: ${SUB2API_DOCKER_NETWORK:-sub2api_sub2api-network}

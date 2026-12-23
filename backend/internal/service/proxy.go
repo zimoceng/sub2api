@@ -28,6 +28,7 @@ type Proxy struct {
 	FallbackMode   string
 	BackupProxyID  *int64
 	ExpiryWarnDays int
+	RequireValid   bool
 }
 
 func (p *Proxy) IsActive() bool {
@@ -40,6 +41,12 @@ func (p *Proxy) IsExpired(now time.Time) bool {
 }
 
 func (p *Proxy) URL() string {
+	if p == nil {
+		return ""
+	}
+	if p.RequireValid && !IsValidBoundOAuthProxy(p, time.Now()) {
+		return blockedInitialProxyURL
+	}
 	u := &url.URL{
 		Scheme: p.Protocol,
 		Host:   net.JoinHostPort(p.Host, strconv.Itoa(p.Port)),

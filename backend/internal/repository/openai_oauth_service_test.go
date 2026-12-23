@@ -1,14 +1,20 @@
 package repository
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/httpclient"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
@@ -48,44 +54,40 @@ func (s *OpenAIOAuthServiceSuite) TestExchangeCode_DefaultRedirectURI() {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		if err := r.ParseForm(); err != nil {
-			errCh <- "ParseForm failed"
+		if got := r.Header.Get("Content-Type"); got != "application/x-www-form-urlencoded" {
+			errCh <- "content-type mismatch: " + got
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		if got := r.PostForm.Get("grant_type"); got != "authorization_code" {
-			errCh <- "grant_type mismatch"
+		if _, hasUA := r.Header["User-Agent"]; hasUA {
+			errCh <- "unexpected user-agent: " + r.Header.Get("User-Agent")
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		if got := r.PostForm.Get("client_id"); got != openai.ClientID {
-			errCh <- "client_id mismatch"
+		if got := r.Header.Get("originator"); got != "" {
+			errCh <- "unexpected originator: " + got
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		if got := r.PostForm.Get("code"); got != "code" {
-			errCh <- "code mismatch"
+		if got := r.Header.Get("Accept"); got != "" {
+			errCh <- "unexpected accept: " + got
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		if got := r.PostForm.Get("redirect_uri"); got != openai.DefaultRedirectURI {
-			errCh <- "redirect_uri mismatch"
+		rawBody, err := io.ReadAll(r.Body)
+		if err != nil {
+			errCh <- "read body failed"
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		if got := r.PostForm.Get("code_verifier"); got != "ver" {
-			errCh <- "code_verifier mismatch"
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		wantUA, wantOriginator := service.CodexCanonicalAuthIdentity()
-		if got := r.Header.Get("User-Agent"); got != wantUA {
-			errCh <- "user-agent mismatch"
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		if got := r.Header.Get("originator"); got != wantOriginator {
-			errCh <- "originator mismatch"
+		wantBody := "grant_type=authorization_code" +
+			"&client_id=" + url.QueryEscape(openai.ClientID) +
+			"&code=code~1*2" +
+			"&redirect_uri=" + url.QueryEscape(openai.DefaultRedirectURI) +
+			"&code_verifier=ver~3*4"
+		wantBody = strings.ReplaceAll(wantBody, "~", "%7E")
+		if string(rawBody) != wantBody {
+			errCh <- "form body mismatch: got=" + string(rawBody) + " want=" + wantBody
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
@@ -94,7 +96,7 @@ func (s *OpenAIOAuthServiceSuite) TestExchangeCode_DefaultRedirectURI() {
 		_, _ = io.WriteString(w, `{"access_token":"at","refresh_token":"rt","token_type":"bearer","expires_in":3600}`)
 	}))
 
-	resp, err := s.svc.ExchangeCode(s.ctx, "code", "ver", "", "", "")
+	resp, err := s.svc.ExchangeCode(s.ctx, "code~1*2", "ver~3*4", "", "", "")
 	require.NoError(s.T(), err, "ExchangeCode")
 	select {
 	case msg := <-errCh:
@@ -105,31 +107,16 @@ func (s *OpenAIOAuthServiceSuite) TestExchangeCode_DefaultRedirectURI() {
 	require.Equal(s.T(), "rt", resp.RefreshToken)
 }
 
-func (s *OpenAIOAuthServiceSuite) TestRefreshToken_FormFields() {
+func (s *OpenAIOAuthServiceSuite) TestRefreshToken_JSONFormatAndReason() {
 	errCh := make(chan string, 1)
 	s.setupServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if err := r.ParseForm(); err != nil {
-			errCh <- "ParseForm failed"
+		if got := r.Header.Get("Content-Type"); got != "application/json" {
+			errCh <- "content-type mismatch: " + got
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		if got := r.PostForm.Get("grant_type"); got != "refresh_token" {
-			errCh <- "grant_type mismatch"
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		if got := r.PostForm.Get("refresh_token"); got != "rt" {
-			errCh <- "refresh_token mismatch"
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		if got := r.PostForm.Get("client_id"); got != openai.ClientID {
-			errCh <- "client_id mismatch"
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		if got := r.PostForm.Get("scope"); got != openai.RefreshScopes {
-			errCh <- "scope mismatch"
+		if got := r.Header.Get("Accept"); got != "" {
+			errCh <- "unexpected accept header: " + got
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
@@ -144,12 +131,25 @@ func (s *OpenAIOAuthServiceSuite) TestRefreshToken_FormFields() {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
+		rawBody, err := io.ReadAll(r.Body)
+		if err != nil {
+			errCh <- "read body failed"
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		wantBody := `{"client_id":"` + openai.ClientID + `","grant_type":"refresh_token","refresh_reason":"proactive_expiry","refresh_token":"rt"}`
+		if string(rawBody) != wantBody {
+			errCh <- "json body mismatch: got=" + string(rawBody) + " want=" + wantBody
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
 
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"access_token":"at2","refresh_token":"rt2","token_type":"bearer","expires_in":3600}`)
 	}))
 
-	resp, err := s.svc.RefreshToken(s.ctx, "rt", "")
+	ctx := openai.WithCodexRefreshReason(s.ctx, "proactive_expiry")
+	resp, err := s.svc.RefreshToken(ctx, "rt", "")
 	require.NoError(s.T(), err, "RefreshToken")
 	select {
 	case msg := <-errCh:
@@ -164,13 +164,21 @@ func (s *OpenAIOAuthServiceSuite) TestRefreshToken_FormFields() {
 // 且只发送一次请求（不再盲猜多个 client_id）。
 func (s *OpenAIOAuthServiceSuite) TestRefreshToken_DefaultsToOpenAIClientID() {
 	var seenClientIDs []string
+	var seenReasons []string
 	s.setupServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if err := r.ParseForm(); err != nil {
+		var payload map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		clientID := r.PostForm.Get("client_id")
+		if _, hasScope := payload["scope"]; hasScope {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		clientID, _ := payload["client_id"].(string)
+		reason, _ := payload["refresh_reason"].(string)
 		seenClientIDs = append(seenClientIDs, clientID)
+		seenReasons = append(seenReasons, reason)
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"access_token":"at","refresh_token":"rt","token_type":"bearer","expires_in":3600}`)
 	}))
@@ -178,21 +186,27 @@ func (s *OpenAIOAuthServiceSuite) TestRefreshToken_DefaultsToOpenAIClientID() {
 	resp, err := s.svc.RefreshToken(s.ctx, "rt", "")
 	require.NoError(s.T(), err, "RefreshToken")
 	require.Equal(s.T(), "at", resp.AccessToken)
-	// 只发送了一次请求，使用默认的 OpenAI ClientID
+	// 只发送了一次请求，使用默认的 OpenAI ClientID 与默认 refresh_reason="forced"
 	require.Equal(s.T(), []string{openai.ClientID}, seenClientIDs)
+	require.Equal(s.T(), []string{"forced"}, seenReasons)
 }
 
 func (s *OpenAIOAuthServiceSuite) TestRefreshToken_UseProvidedClientID() {
 	const customClientID = "custom-client-id"
 	var seenClientIDs []string
 	s.setupServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if err := r.ParseForm(); err != nil {
+		var payload struct {
+			ClientID      string `json:"client_id"`
+			GrantType     string `json:"grant_type"`
+			RefreshReason string `json:"refresh_reason"`
+			RefreshToken  string `json:"refresh_token"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		clientID := r.PostForm.Get("client_id")
-		seenClientIDs = append(seenClientIDs, clientID)
-		if clientID != customClientID {
+		seenClientIDs = append(seenClientIDs, payload.ClientID)
+		if payload.ClientID != customClientID || payload.GrantType != "refresh_token" || payload.RefreshToken != "rt" {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
@@ -358,4 +372,302 @@ func TestNewOpenAIOAuthClient_DefaultTokenURL(t *testing.T) {
 
 func TestOpenAIOAuthServiceSuite(t *testing.T) {
 	suite.Run(t, new(OpenAIOAuthServiceSuite))
+}
+
+func gzipBytesForTest(t *testing.T, plain []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gw := gzip.NewWriter(&buf)
+	_, err := gw.Write(plain)
+	require.NoError(t, err)
+	require.NoError(t, gw.Close())
+	return buf.Bytes()
+}
+
+func TestOpenAIOAuthService_RustTLSBridge_ExchangeCode(t *testing.T) {
+	const (
+		rawCode      = "secret-auth-code~987*654321"
+		rawVerifier  = "pkce-verifier~xyz*123"
+		redirectURI  = "http://localhost:1455/auth/callback"
+		customClient = "custom-exchange-client"
+		bridgeSecret = "oauth-bridge-secret"
+	)
+
+	var hits atomic.Int32
+	var gotAccountTag string
+
+	bridgeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		require.Equal(t, http.MethodPost, r.Method)
+		require.Equal(t, "/oauth/token", r.URL.Path)
+		require.Equal(t, openai.TokenURL, r.Header.Get(httpclient.HeaderBridgeTargetURL))
+		require.Equal(t, bridgeSecret, r.Header.Get(httpclient.HeaderBridgeAuth))
+		require.Equal(t, "socks5h://u:p@198.51.100.21:1080", r.Header.Get(httpclient.HeaderBridgeProxyURL))
+		_, hasUA := r.Header["User-Agent"]
+		require.False(t, hasUA, "ExchangeCode must omit User-Agent completely on the wire")
+		require.Empty(t, r.Header.Get("originator"), "ExchangeCode must omit originator")
+		require.Equal(t, "application/x-www-form-urlencoded", r.Header.Get("Content-Type"))
+		require.Empty(t, r.Header.Get("Accept"), "ExchangeCode must omit hardcoded Accept header")
+		require.Empty(t, r.Header.Get("Accept-Encoding"))
+
+		gotAccountTag = r.Header.Get(httpclient.HeaderBridgeAccountID)
+		require.True(t, strings.HasPrefix(gotAccountTag, "oauth-code-"))
+		require.Len(t, gotAccountTag, len("oauth-code-")+16)
+		require.NotContains(t, gotAccountTag, rawCode)
+
+		rawBody, err := io.ReadAll(r.Body)
+		require.NoError(t, err)
+		wantBody := "grant_type=authorization_code" +
+			"&client_id=custom-exchange-client" +
+			"&code=secret-auth-code%7E987*654321" +
+			"&redirect_uri=" + url.QueryEscape(redirectURI) +
+			"&code_verifier=pkce-verifier%7Exyz*123"
+		require.Equal(t, wantBody, string(rawBody))
+
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"access_token":"at-bridged","refresh_token":"rt-bridged","token_type":"Bearer","expires_in":3600}`)
+	}))
+	defer bridgeSrv.Close()
+
+	t.Setenv(httpclient.EnvOpenAIRustTLSBridgeURL, bridgeSrv.URL)
+	t.Setenv(httpclient.EnvOpenAIRustTLSBridgeAuth, bridgeSecret)
+	t.Setenv(httpclient.EnvOpenAIRustTLSBridgeHosts, "chatgpt.com,auth.openai.com")
+	t.Setenv(httpclient.EnvOpenAIRustTLSBridgePathPrefix, "/backend-api/codex,/oauth/token")
+
+	svc := NewOpenAIOAuthClient()
+	resp, err := svc.ExchangeCode(
+		context.Background(),
+		rawCode,
+		rawVerifier,
+		redirectURI,
+		"socks5://u:p@198.51.100.21:1080",
+		customClient,
+	)
+	require.NoError(t, err)
+	require.Equal(t, int32(1), hits.Load())
+	require.Equal(t, "at-bridged", resp.AccessToken)
+	require.Equal(t, "rt-bridged", resp.RefreshToken)
+	require.Equal(t, int64(3600), resp.ExpiresIn)
+	require.NotEmpty(t, gotAccountTag)
+}
+
+func TestOpenAIOAuthService_RustTLSBridge_RefreshTokenPerAccountIsolation(t *testing.T) {
+	const (
+		rtOne        = "rt-secret-account-alpha-111111"
+		rtTwo        = "rt-secret-account-beta-222222"
+		customClient = "custom-refresh-client"
+		bridgeSecret = "refresh-bridge-secret"
+		sharedProxy  = "socks5://proxyu:proxyp@198.51.100.22:1080"
+	)
+
+	var seenTags []string
+	var seenBodies []string
+	wantUA, wantOriginator := service.CodexCanonicalAuthIdentity()
+
+	bridgeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, http.MethodPost, r.Method)
+		require.Equal(t, "/oauth/token", r.URL.Path)
+		require.Equal(t, openai.TokenURL, r.Header.Get(httpclient.HeaderBridgeTargetURL))
+		require.Equal(t, bridgeSecret, r.Header.Get(httpclient.HeaderBridgeAuth))
+		require.Equal(t, "socks5h://proxyu:proxyp@198.51.100.22:1080", r.Header.Get(httpclient.HeaderBridgeProxyURL))
+		require.Equal(t, wantUA, r.Header.Get("User-Agent"))
+		require.Equal(t, wantOriginator, r.Header.Get("originator"))
+		require.Equal(t, "application/json", r.Header.Get("Content-Type"))
+		require.Empty(t, r.Header.Get("Accept"), "RefreshToken must omit hardcoded Accept header")
+		require.Empty(t, r.Header.Get("Accept-Encoding"))
+
+		tag := r.Header.Get(httpclient.HeaderBridgeAccountID)
+		require.True(t, strings.HasPrefix(tag, "oauth-rt-"))
+		require.Len(t, tag, len("oauth-rt-")+16)
+		require.NotContains(t, tag, rtOne)
+		require.NotContains(t, tag, rtTwo)
+		seenTags = append(seenTags, tag)
+
+		rawBody, err := io.ReadAll(r.Body)
+		require.NoError(t, err)
+		seenBodies = append(seenBodies, string(rawBody))
+
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"access_token":"at-refreshed","refresh_token":"rt-next","token_type":"Bearer","expires_in":7200}`)
+	}))
+	defer bridgeSrv.Close()
+
+	t.Setenv(httpclient.EnvOpenAIRustTLSBridgeURL, bridgeSrv.URL)
+	t.Setenv(httpclient.EnvOpenAIRustTLSBridgeAuth, bridgeSecret)
+	t.Setenv(httpclient.EnvOpenAIRustTLSBridgeHosts, "chatgpt.com,auth.openai.com")
+	t.Setenv(httpclient.EnvOpenAIRustTLSBridgePathPrefix, "/backend-api/codex,/oauth/token")
+
+	svc := NewOpenAIOAuthClient()
+	resp1, err := svc.RefreshTokenWithClientID(
+		openai.WithCodexRefreshReason(context.Background(), "scheduled"),
+		rtOne,
+		sharedProxy,
+		customClient,
+	)
+	require.NoError(t, err)
+	require.Equal(t, "at-refreshed", resp1.AccessToken)
+	require.Equal(t, "rt-next", resp1.RefreshToken)
+
+	resp2, err := svc.RefreshTokenWithClientID(context.Background(), rtTwo, sharedProxy, customClient)
+	require.NoError(t, err)
+	require.Equal(t, "at-refreshed", resp2.AccessToken)
+
+	require.Equal(t, []string{
+		`{"client_id":"custom-refresh-client","grant_type":"refresh_token","refresh_reason":"scheduled","refresh_token":"` + rtOne + `"}`,
+		`{"client_id":"custom-refresh-client","grant_type":"refresh_token","refresh_reason":"forced","refresh_token":"` + rtTwo + `"}`,
+	}, seenBodies)
+	require.Len(t, seenTags, 2)
+	require.NotEqual(t, seenTags[0], seenTags[1], "different refresh tokens must isolate into distinct bridge account pools")
+}
+
+func TestOpenAIOAuthService_RustTLSBridge_GzipNon2xxAndFailFastProxy(t *testing.T) {
+	var hits atomic.Int32
+	var mode atomic.Int32
+
+	bridgeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		switch mode.Load() {
+		case 1:
+			// Gzip-encoded 200 JSON response.
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Content-Encoding", "gzip")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(gzipBytesForTest(t, []byte(`{"access_token":"at-gzip","refresh_token":"rt-gzip","token_type":"Bearer","expires_in":1800}`)))
+		case 2:
+			// Non-2xx gzip-encoded error response on RefreshToken.
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Content-Encoding", "gzip")
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write(gzipBytesForTest(t, []byte(`{"error":"invalid_grant","error_description":"refresh_token_reused"}`)))
+		case 3:
+			// Non-2xx plain error response on ExchangeCode.
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"error":"invalid_grant"}`)
+		case 4:
+			// 200 OK with invalid JSON.
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "not-valid-json")
+		}
+	}))
+	defer bridgeSrv.Close()
+
+	t.Setenv(httpclient.EnvOpenAIRustTLSBridgeURL, bridgeSrv.URL)
+	t.Setenv(httpclient.EnvOpenAIRustTLSBridgeAuth, "gzip-test-secret")
+	t.Setenv(httpclient.EnvOpenAIRustTLSBridgeHosts, "chatgpt.com,auth.openai.com")
+	t.Setenv(httpclient.EnvOpenAIRustTLSBridgePathPrefix, "/backend-api/codex,/oauth/token")
+
+	svc := NewOpenAIOAuthClient()
+
+	// 1. Gzip-encoded 200 JSON response decodes cleanly.
+	mode.Store(1)
+	resp, err := svc.RefreshTokenWithClientID(context.Background(), "rt-gzip-in", "http://u:p@198.51.100.23:8080", "")
+	require.NoError(t, err)
+	require.Equal(t, "at-gzip", resp.AccessToken)
+	require.Equal(t, "rt-gzip", resp.RefreshToken)
+	require.Equal(t, int64(1800), resp.ExpiresIn)
+
+	// 2. Non-2xx gzip error response on refresh returns OPENAI_OAUTH_TOKEN_REFRESH_FAILED with decoded body.
+	mode.Store(2)
+	_, err = svc.RefreshTokenWithClientID(context.Background(), "rt-expired", "http://u:p@198.51.100.23:8080", "")
+	require.Error(t, err)
+	require.Equal(t, "OPENAI_OAUTH_TOKEN_REFRESH_FAILED", infraerrors.Reason(err))
+	require.ErrorContains(t, err, "status 401")
+	require.ErrorContains(t, err, "refresh_token_reused")
+
+	// 3. Non-2xx plain error response on exchange returns OPENAI_OAUTH_TOKEN_EXCHANGE_FAILED with body.
+	mode.Store(3)
+	_, err = svc.ExchangeCode(context.Background(), "bad-code", "ver", "", "http://u:p@198.51.100.23:8080", "")
+	require.Error(t, err)
+	require.Equal(t, "OPENAI_OAUTH_TOKEN_EXCHANGE_FAILED", infraerrors.Reason(err))
+	require.ErrorContains(t, err, "status 400")
+	require.ErrorContains(t, err, "invalid_grant")
+
+	// 4. 200 OK invalid JSON returns OPENAI_OAUTH_REQUEST_FAILED (not OPENAI_OAUTH_PROXY_REQUIRED).
+	mode.Store(4)
+	_, err = svc.ExchangeCode(context.Background(), "code-bad-json", "ver", "", "", "")
+	require.Error(t, err)
+	require.Equal(t, "OPENAI_OAUTH_REQUEST_FAILED", infraerrors.Reason(err))
+
+	// 5. Invalid proxy fails fast with OPENAI_OAUTH_CLIENT_INIT_FAILED without calling the bridge.
+	hitsBefore := hits.Load()
+	_, err = svc.ExchangeCode(context.Background(), "code-bad-proxy", "ver", "", "ftp://invalid-proxy:21", "")
+	require.Error(t, err)
+	require.Equal(t, "OPENAI_OAUTH_CLIENT_INIT_FAILED", infraerrors.Reason(err))
+	_, err = svc.RefreshTokenWithClientID(context.Background(), "rt-bad-proxy", "ftp://invalid-proxy:21", "")
+	require.Error(t, err)
+	require.Equal(t, "OPENAI_OAUTH_CLIENT_INIT_FAILED", infraerrors.Reason(err))
+	require.Equal(t, hitsBefore, hits.Load(), "invalid proxy must fail fast and never fall back to direct")
+
+	// 6. Unreachable bridge preserves no-proxy hint vs OPENAI_OAUTH_REQUEST_FAILED semantics.
+	bridgeSrv.Close()
+	_, err = svc.RefreshTokenWithClientID(context.Background(), "rt-down", "", "")
+	require.Error(t, err)
+	require.Equal(t, "OPENAI_OAUTH_PROXY_REQUIRED", infraerrors.Reason(err))
+
+	_, err = svc.RefreshTokenWithClientID(context.Background(), "rt-down", "http://u:p@198.51.100.23:8080", "")
+	require.Error(t, err)
+	require.Equal(t, "OPENAI_OAUTH_REQUEST_FAILED", infraerrors.Reason(err))
+}
+
+func TestOpenAIOAuthService_RustTLSBridge_RefreshTokenUnifiedAccountPoolAndContextUA(t *testing.T) {
+	const (
+		bridgeSecret = "unified-pool-secret"
+		sharedProxy  = "socks5://u:p@198.51.100.55:1080"
+		customMacUA  = "codex_cli_rs/0.125.0 (Mac OS 15.3.1; arm64) iTerm.app"
+	)
+	wantUA, wantOrig := service.ResolveCodexAuthIdentity(customMacUA)
+
+	var seen []struct {
+		tag        string
+		userAgent  string
+		hasUA      bool
+		originator string
+	}
+	bridgeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, hasUA := r.Header["User-Agent"]
+		seen = append(seen, struct {
+			tag        string
+			userAgent  string
+			hasUA      bool
+			originator string
+		}{
+			tag:        r.Header.Get(httpclient.HeaderBridgeAccountID),
+			userAgent:  r.Header.Get("User-Agent"),
+			hasUA:      hasUA,
+			originator: r.Header.Get("originator"),
+		})
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"access_token":"at-unified","refresh_token":"rt-unified","token_type":"Bearer","expires_in":3600}`)
+	}))
+	defer bridgeSrv.Close()
+
+	t.Setenv(httpclient.EnvOpenAIRustTLSBridgeURL, bridgeSrv.URL)
+	t.Setenv(httpclient.EnvOpenAIRustTLSBridgeAuth, bridgeSecret)
+	t.Setenv(httpclient.EnvOpenAIRustTLSBridgeHosts, "chatgpt.com,auth.openai.com")
+	t.Setenv(httpclient.EnvOpenAIRustTLSBridgePathPrefix, "/backend-api/codex,/oauth/token")
+
+	svc := NewOpenAIOAuthClient()
+	ctx := httpclient.WithBridgeAccountID(context.Background(), "sub2api-77")
+	ctx = openai.WithCodexUserAgent(ctx, customMacUA)
+	ctx = openai.WithCodexRefreshReason(ctx, "scheduled")
+
+	// 1. RefreshToken uses unified sub2api-77 pool tag AND account persona/custom UA.
+	resp, err := svc.RefreshTokenWithClientID(ctx, "rt-account-77", sharedProxy, "")
+	require.NoError(t, err)
+	require.Equal(t, "at-unified", resp.AccessToken)
+
+	// 2. ExchangeCode keeps oauth-code-<hash> and omits User-Agent/originator completely.
+	resp, err = svc.ExchangeCode(ctx, "auth-code-77", "pkce-ver", "", sharedProxy, "")
+	require.NoError(t, err)
+	require.Equal(t, "at-unified", resp.AccessToken)
+
+	require.Len(t, seen, 2)
+	require.Equal(t, "sub2api-77", seen[0].tag)
+	require.Equal(t, wantUA, seen[0].userAgent)
+	require.Equal(t, wantOrig, seen[0].originator)
+	require.True(t, strings.HasPrefix(seen[1].tag, "oauth-code-"))
+	require.False(t, seen[1].hasUA, "ExchangeCode must omit User-Agent even when ctx carries Codex UA")
+	require.Empty(t, seen[1].originator, "ExchangeCode must omit originator")
 }

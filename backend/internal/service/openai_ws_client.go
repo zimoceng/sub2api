@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -112,12 +113,35 @@ type openAIWSProxyClientEntry struct {
 	lastUsedUnixNano int64
 }
 
+const (
+	// EnvOpenAIWSForceHTTP hard-blocks all outbound Go coder/websocket dials
+	// when set to a truthy value ("true", "1", "yes"), preventing any code path
+	// or misconfigured account from emitting a raw Go TLS handshake to chatgpt.com.
+	EnvOpenAIWSForceHTTP = "GATEWAY_OPENAI_WS_FORCE_HTTP"
+)
+
+// ErrOpenAIWSForceHTTPBlocked is returned by coderOpenAIWSClientDialer.Dial
+// when GATEWAY_OPENAI_WS_FORCE_HTTP is enabled (fail-closed transport guard).
+var ErrOpenAIWSForceHTTPBlocked = errors.New("openai upstream websocket dial blocked by GATEWAY_OPENAI_WS_FORCE_HTTP")
+
+func isOpenAIWSForceHTTPEnvEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(EnvOpenAIWSForceHTTP))) {
+	case "1", "true", "yes":
+		return true
+	default:
+		return false
+	}
+}
+
 func (d *coderOpenAIWSClientDialer) Dial(
 	ctx context.Context,
 	wsURL string,
 	headers http.Header,
 	proxyURL string,
 ) (openAIWSClientConn, int, http.Header, error) {
+	if isOpenAIWSForceHTTPEnvEnabled() {
+		return nil, 0, nil, ErrOpenAIWSForceHTTPBlocked
+	}
 	targetURL := strings.TrimSpace(wsURL)
 	if targetURL == "" {
 		return nil, 0, nil, errors.New("ws url is empty")

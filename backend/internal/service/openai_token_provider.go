@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 )
 
 const (
@@ -173,7 +175,11 @@ func (p *OpenAITokenProvider) GetAccessToken(ctx context.Context, account *Accou
 		p.metrics.refreshRequests.Add(1)
 		p.metrics.touchNow()
 
-		result, err := p.refreshAPI.RefreshIfNeeded(ctx, account, p.executor, openAITokenRefreshSkew)
+		refreshCtx := ctx
+		if openai.CodexRefreshReasonFromContext(refreshCtx) == "" {
+			refreshCtx = openai.WithCodexRefreshReason(refreshCtx, "proactive_expiry")
+		}
+		result, err := p.refreshAPI.RefreshIfNeeded(refreshCtx, account, p.executor, openAITokenRefreshSkew)
 		if err != nil {
 			if p.refreshPolicy.OnRefreshError == ProviderRefreshErrorReturn {
 				return "", err

@@ -1,0 +1,181 @@
+# Sub2API Native Rust TLS Gateway & Codex v3 Disguise Edition
+
+[English Overview](#overview) · [架构与核心特性](#architecture--v3-tier-1-features) · [一键部署](#quick-start-docker-compose) · [防封运营规范](#security--anti-ban-operations) · [同步上游更新](#rebasing-with-upstream-wei-shawsub2api)
+
+---
+
+## Overview / 项目说明与 LGPL-3.0 声明
+
+This branch (`feat/rust-tls-gateway`) is a clean, open-source fork built directly on top of upstream **[`Wei-Shaw/sub2api@v0.2.30`](https://github.com/Wei-Shaw/sub2api/tree/v0.2.30)** (commit `bbdd6de`), licensed under the **GNU Lesser General Public License v3.0 (LGPL-3.0)**.
+
+- **Full LGPL-3.0 Compliance & Attribution**: Upstream [`LICENSE`](./LICENSE) (LGPL-3.0) and upstream [`README.md`](./README.md) are preserved verbatim. All Go backend modifications and the standalone Rust TLS sidecar (`codex-tls-bridge/`) are provided in full source form for audit, universal `amd64`/`arm64` builds, and clean future upstream rebases.
+- **Zero-Schema-Change Overlay**: No database migrations or schema modifications are introduced; existing `sub2api` databases and account records remain 100% compatible with upstream `v0.2.30`.
+
+本分支基于上游开源项目 **[`Wei-Shaw/sub2api@v0.2.30`](https://github.com/Wei-Shaw/sub2api/tree/v0.2.30)**（Commit `bbdd6de`，遵循 **LGPL-3.0** 协议），以零数据库改动、零破坏性的方式集成 **原生 Rust TLS 桥接侧车（`codex-tls-bridge` v3）** 与 **Codex v3 Tier-1 全链路深度伪装补丁**，使所有 OpenAI / ChatGPT OAuth 出站流量在 TLS/HTTP2 指纹、压缩协商、Cookie 隔离、会话 UUIDv7、Persona 与时区一致性上与官方 `codex_cli_rs` 高度对齐。
+
+---
+
+## Architecture & v3 Tier-1 Features / 架构与核心特性
+
+```text
+Downstream Client / CLI
+        │
+        ▼
+┌─────────────────────────────────────────────────────────────┐
+│  sub2api (Wei-Shaw/sub2api@v0.2.30 + Codex v3 Tier-1 Patch) │
+│  · True RFC 9562 UUIDv7 in session / full fingerprint modes │
+│  · 10-Persona deterministic OS / arch / terminal pool       │
+│  · /compact outbound header projection & serde turn_metadata│
+│  · GATEWAY_OPENAI_WS_FORCE_HTTP=true fail-closed WS guard   │
+│  · Proxy IANA timezone auto-alignment & local time rewrite  │
+│  · Bound-proxy full-path Fail-Closed guard (never direct)   │
+└──────────────────────────┬──────────────────────────────────┘
+                           │ Internal Docker HTTP (X-Bridge-Auth + X-Bridge-Account-Id)
+                           ▼
+┌─────────────────────────────────────────────────────────────┐
+│  codex-tls-bridge v3 (Rust: reqwest 0.12 + rustls 0.23)     │
+│  · Genuine aws-lc-rs TLS + HTTP/2 (steady RAM ~20-35 MiB)   │
+│  · Verified JA4: t13d1011h2_61a7ad8aa9b6_0d308c48d2a3       │
+│  · Native accept-encoding: zstd,gzip + streaming decompress │
+│  · Per-account isolated Cloudflare Cookie Jar in memory     │
+│  · True 1-Account-1-Pool across all 5 OAuth surfaces        │
+│  · Enforced socks5:// -> socks5h:// remote proxy DNS        │
+└──────────────────────────┬──────────────────────────────────┘
+                           │ Isolated TCP/TLS/H2 + Cookie Jar per account (via proxy)
+                           ▼
+            chatgpt.com / auth.openai.com
+```
+
+### Core Tier-1 Capabilities / 核心能力清单
+
+1. **Genuine Rust TLS + HTTP/2 Fingerprint (`codex-tls-bridge/`)**
+   - Built on `reqwest 0.12 + rustls 0.23 + aws-lc-rs` (matching official `codex_cli_rs`, not Go `uTLS` emulation).
+   - Verified live JA4: `t13d1011h2_61a7ad8aa9b6_0d308c48d2a3`.
+2. **Native `accept-encoding: zstd,gzip` & Streaming Decompression**
+   - Enables exclusively `gzip` + `zstd` (no `brotli` / `deflate`), emitting `accept-encoding: zstd,gzip` on the HTTP/2 wire (`/health` reports `"accept_encoding":"gzip, zstd"`) with transparent streaming decompression including zero-buffer SSE.
+3. **Per-Account Isolated Cloudflare Cookie Jar**
+   - Every identified account receives its own isolated in-memory Cookie Jar (`__cf_bm`, `_cfuvid`, `cf_clearance`, `__oailb`) with zero cross-account leakage; anonymous (`anon`) calls disable cookies (`/health` reports `"cookie_jar":"per-account"`).
+4. **True 1-Account-1-Pool Isolation Across All 5 OAuth Surfaces**
+   - Routes all 5 surfaces through `codex-tls-bridge` with `X-Bridge-Account-Id: sub2api-<id>`:
+     1. Inference & compact (`/backend-api/codex`)
+     2. Quota & usage (`/backend-api/wham`)
+     3. Accounts & subscriptions (`/backend-api/accounts`, `/backend-api/subscriptions`)
+     4. Privacy & settings (`/backend-api/settings`)
+     5. OAuth token refresh & whoami (`/oauth/token`, `/api/accounts/v1/user-auth-credential/whoami`)
+   - Keys connection pools by `(account_tag, normalized_proxy_url)` so sibling accounts sharing a residential proxy IP never coalesce onto a shared TCP/TLS/H2 socket.
+5. **True RFC 9562 UUIDv7 in `session` & `full` Modes**
+   - Preserves 48-bit Unix millisecond timestamps and RFC 9562 v7 version/variant bits when deriving scoped `session-id`, `thread-id`, `prompt_cache_key`, `window_id`, and `x-client-request-id`.
+6. **`/compact` Outbound Header Projection & Rust `serde` `turn_metadata`**
+   - Projects `/backend-api/codex/responses/compact` headers to official CLI parity and serializes `turn_metadata` / `workspaces` in strict Rust struct field order without HTML escaping.
+7. **Fail-Closed `GATEWAY_OPENAI_WS_FORCE_HTTP=true` Dial Guard**
+   - Hard-blocks outbound Go `coder/websocket` dials at the dialer layer so no misconfigured account or fallback path can leak a raw Go TLS handshake to `chatgpt.com`.
+8. **10-Persona Deterministic OS / Arch / Terminal Pool**
+   - Deterministically binds each account (via SHA-256) to one of 10 realistic Linux/macOS terminal personas and reuses it consistently across both inference (`chatgpt.com`) and auth (`auth.openai.com`) surfaces.
+9. **Production Hardening & P0/P1 Guards**
+   - Bound-proxy full-path **Fail-Closed** protection (refuses requests rather than falling back to direct VPS IP if a bound proxy is disabled/missing/expired).
+   - Automatic proxy **IANA timezone alignment** & instant-preserving `<environment_context>` / `user_location` local time rewriting.
+   - **Cloudflare 403 edge-challenge exemption** (avoids false account strikes/cooldowns on CF interstitials while permitting failover).
+   - **24h refresh throttling** on non-essential supplementary OAuth refresh queries, constant-time `X-Bridge-Auth` verification, strict HTTPS:443 host allowlist SSRF guard, credential redaction in logs, and `socks5://` -> `socks5h://` remote DNS enforcement.
+
+---
+
+## Quick Start (Docker Compose) / 一键部署
+
+Both `linux/amd64` and `linux/arm64` are supported natively from source via [`docker-compose.rust-gateway.yml`](./docker-compose.rust-gateway.yml) overlaid on upstream [`deploy/docker-compose.yml`](./deploy/docker-compose.yml).
+
+### 1. Prepare Environment Variables / 准备环境变量
+
+```bash
+cp deploy/.env.example deploy/.env
+
+# Set POSTGRES_PASSWORD in deploy/.env, then append a strong 64-char hex bridge secret:
+echo "BRIDGE_AUTH_TOKEN=$(openssl rand -hex 32)" >> deploy/.env
+chmod 600 deploy/.env
+```
+
+> Tip: `docker-compose.rust-gateway.yml` automatically wires `BRIDGE_AUTH_TOKEN` into both `codex-tls-bridge` and `sub2api` (`GATEWAY_OPENAI_RUST_TLS_BRIDGE_AUTH`), so both services always stay in sync.
+
+### 2. Build & Launch in One Command / 一键构建并启动
+
+Run from the repository root:
+
+```bash
+DOCKER_BUILDKIT=1 docker compose \
+  -f deploy/docker-compose.yml \
+  -f docker-compose.rust-gateway.yml \
+  up -d --build
+```
+
+> Low-RAM VPS tip (2C2G): `CARGO_BUILD_JOBS=1` is already the default in `docker-compose.rust-gateway.yml` to keep Rust compilation safe within 2 GB RAM (~4–6 min first build; steady-state runtime memory is `~20–35 MiB` under `mem_limit: 192m`).
+
+### 3. Verify Deployment / 验收核查
+
+```bash
+# 1. Verify v3 bridge health & capabilities
+curl -fsS http://127.0.0.1:65218/health && echo
+# Expected:
+# {"status":"ok","engine":"reqwest-rustls-aws-lc-rs","accept_encoding":"gzip, zstd","cookie_jar":"per-account","isolated_pools":0,"max_pools":256}
+
+# 2. Verify unauthenticated requests are rejected (expected: 401)
+curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:65218/
+
+# 3. Verify SSRF allowlist rejects non-whitelisted hosts (expected: 403)
+TOKEN=$(grep '^BRIDGE_AUTH_TOKEN=' deploy/.env | cut -d= -f2-)
+curl -s -o /dev/null -w "%{http_code}\n" \
+  -H "X-Bridge-Auth: ${TOKEN}" \
+  -H "X-Bridge-Target-URL: https://example.com/" \
+  http://127.0.0.1:65218/
+```
+
+### Standalone Sidecar Mode / 独立侧车模式
+
+If you already operate an external `sub2api` Compose stack and want to run only `codex-tls-bridge` separately:
+
+```bash
+cd codex-tls-bridge
+cp .env.example .env
+# Edit BRIDGE_AUTH_TOKEN and SUB2API_DOCKER_NETWORK in .env
+DOCKER_BUILDKIT=1 docker compose up -d --build
+```
+
+Then set the matching `GATEWAY_OPENAI_RUST_TLS_BRIDGE_*` and `GATEWAY_OPENAI_WS_FORCE_HTTP=true` variables on your `sub2api` container.
+
+---
+
+## Security & Anti-Ban Operations / 安全与防封运营规范
+
+1. **Keep WSv2 Disabled (`ws_mode=off`)** on all OpenAI OAuth accounts alongside `GATEWAY_OPENAI_WS_FORCE_HTTP=true` so every request uses HTTP/2 via `codex-tls-bridge`.
+2. **Enable Session Fingerprint Convergence (`codex_fingerprint_mode=session`)** per OpenAI OAuth account for stable RFC 9562 UUIDv7 session/thread/prompt-cache alignment.
+3. **Probe Every Proxy Once in Admin UI** so its exit IANA timezone is cached in Redis and automatically applied to `<environment_context>` and `user_location` (fallback: `America/New_York`).
+4. **Enforce Conservative Pool Hygiene**:
+   - Per-account concurrency lock: **`2`**
+   - Soft quota pause thresholds: **5h window `65%`**, **7d window `85%`**
+   - Clean static residential proxies with **`≤ 3` accounts per exit IP**
+5. **Never Expose `codex-tls-bridge` Publicly**: Keep `BRIDGE_BIND_HOST=127.0.0.1` and rely on Docker internal DNS (`http://codex-tls-bridge:8090`). The container runs read-only, non-root (`uid 10001`), with `cap_drop: [ALL]` and `no-new-privileges:true`.
+
+---
+
+## Rebasing with Upstream `Wei-Shaw/sub2api` / 同步上游更新
+
+Because `codex-tls-bridge/`, `docker-compose.rust-gateway.yml`, and `README.rust-gateway.md` live in isolated paths and upstream `LICENSE` / `README.md` / `deploy/docker-compose.yml` are untouched, syncing with new upstream releases stays clean:
+
+```bash
+# 1. Add upstream remote once (if not already configured)
+git remote add upstream https://github.com/Wei-Shaw/sub2api.git
+git fetch upstream --tags
+
+# 2. Rebase (or merge) onto a newer upstream release tag, e.g. v0.2.31
+git checkout feat/rust-tls-gateway
+git rebase upstream/v0.2.31
+
+# 3. Run backend unit tests covering Rust bridge, identity, timezone, and guards
+cd backend
+go test ./internal/pkg/httpclient/... ./internal/pkg/openai/... ./internal/repository/... ./internal/service/...
+```
+
+---
+
+## License / 开源许可
+
+- Upstream `sub2api` and all modifications under `backend/` are licensed under **GNU LGPL-3.0** — see [`LICENSE`](./LICENSE).
+- Original project & copyright belong to **[`Wei-Shaw/sub2api`](https://github.com/Wei-Shaw/sub2api)** and its contributors.

@@ -239,22 +239,39 @@ func resolveConvergedInstallationID(account *Account, seed string) string {
 	return deriveStableUUIDv4("sub2api:codex-install-id:v2:" + seed)
 }
 
-// resolveConvergedSessionID 返回账号级恒定的 session_id。
-func resolveConvergedSessionID(seed string) string {
+// resolveConvergedSessionID 返回账号级恒定的 session_id（RFC 9562 UUIDv7）。
+// 48-bit Unix ms 时间戳优先取账号真实 CreatedAt（> 2023-11-14），否则按 seed
+// 确定性派生到稳定的 2026 年时间窗口内，确保符合官方 codex-rs ThreadId(UUIDv7) 语义。
+func resolveConvergedSessionID(account *Account, seed string) string {
 	if seed == "" {
 		return ""
 	}
-	return deriveStableUUIDv4("sub2api:codex-session-id:v2:" + seed)
+	var tsMs int64
+	if account != nil && !account.CreatedAt.IsZero() && account.CreatedAt.UnixMilli() > 1700000000000 {
+		tsMs = account.CreatedAt.UnixMilli()
+	} else {
+		const (
+			fallbackBaseMs   int64  = 1767225600000 // 2026-01-01T00:00:00Z
+			fallbackWindowMs uint64 = 30 * 24 * 3600 * 1000
+		)
+		h := sha256.Sum256([]byte("sub2api:codex-session-ts:v1:" + seed))
+		tsMs = fallbackBaseMs + int64(binary.BigEndian.Uint64(h[:8])%fallbackWindowMs)
+	}
+	return deriveStableCodexUUIDv7("sub2api:codex-session-id:v3:"+seed, tsMs)
 }
 
-// resolveConvergedThreadID 按客户端原始 session-id 确定性派生 thread_id。
-// 每个真实 Codex 会话（不同客户端启动实例）获得一个独立线程，
-// 模拟正常用户 spawn 子代理或开多窗口的模式。
-func resolveConvergedThreadID(seed, clientSessionID string) string {
+// resolveConvergedThreadID 按客户端原始 session-id 确定性派生 thread_id（RFC 9562 UUIDv7）。
+// 每个真实 Codex 会话（不同客户端启动实例）获得一个独立线程，模拟正常用户 spawn 子代理或开多窗口的模式。
+// 若客户端原始 session-id 本身已是合法 UUIDv7，保留其真实 48-bit 毫秒时间戳；否则复用本会话首次出现时间。
+func resolveConvergedThreadID(_ *Account, seed, clientSessionID string) string {
 	if seed == "" || clientSessionID == "" {
 		return ""
 	}
-	return deriveStableUUIDv4("sub2api:codex-thread-id:v2:" + seed + ":" + clientSessionID)
+	tsMs := codexUUIDv7Millis(clientSessionID)
+	if tsMs <= 0 {
+		tsMs = defaultCodexTurnClock.StartedAt("converged-thread:" + seed + ":" + clientSessionID)
+	}
+	return deriveStableCodexUUIDv7("sub2api:codex-thread-id:v3:"+seed+":"+clientSessionID, tsMs)
 }
 
 // codexFingerprintIDs 收敛后的完整 ID 集合。
@@ -304,8 +321,8 @@ func resolveCodexFingerprintIDs(account *Account, clientSessionID string, mode c
 		return ids
 
 	case codexFingerprintSession:
-		ids.sessionID = resolveConvergedSessionID(seed)
-		ids.threadID = resolveConvergedThreadID(seed, clientSessionID)
+		ids.sessionID = resolveConvergedSessionID(account, seed)
+		ids.threadID = resolveConvergedThreadID(account, seed, clientSessionID)
 		if ids.threadID == "" {
 			ids.threadID = ids.sessionID
 		}
@@ -314,7 +331,7 @@ func resolveCodexFingerprintIDs(account *Account, clientSessionID string, mode c
 		return ids
 
 	case codexFingerprintFull:
-		ids.sessionID = resolveConvergedSessionID(seed)
+		ids.sessionID = resolveConvergedSessionID(account, seed)
 		ids.threadID = ids.sessionID
 		ids.turnID = uuid.Must(uuid.NewV7()).String()
 		ids.windowID = ids.threadID + ":0"
@@ -388,25 +405,17 @@ func applyCodexFingerprintHeaders(h http.Header, ids *codexFingerprintIDs) {
 }
 
 // rewriteCodexTurnMetadataFields 解析 x-codex-turn-metadata 头中的 JSON，
-// 替换指定字段后回写。合法对象保留未指定字段（如 sandbox、thread_source）；
-// 非法/非对象值重建为最小合法 metadata，避免 flat 与 embedded identity 分裂。
+// 替换指定字段后回写。合法对象保留未指定字段、原始键序与 int64 精度且不做 HTML 转义；
+// 非法/非对象值按官方 Rust serde 字段顺序重建，避免 flat 与 embedded identity 分裂。
 func rewriteCodexTurnMetadataFields(h http.Header, fields map[string]any) {
 	raw := strings.TrimSpace(h.Get("x-codex-turn-metadata"))
 	if raw == "" {
 		return
 	}
-	var metadata map[string]any
-	if err := json.Unmarshal([]byte(raw), &metadata); err != nil || metadata == nil {
-		metadata = make(map[string]any, len(fields))
-	}
-	for k, v := range fields {
-		metadata[k] = v
-	}
-	rebuilt, err := marshalCodexTurnMetadata(metadata)
-	if err != nil {
-		return
-	}
-	h.Set("x-codex-turn-metadata", string(rebuilt))
+	rebuilt := rewriteCodexTurnMetadataJSON(raw, true, func(_ map[string]any) map[string]any {
+		return fields
+	})
+	h.Set("x-codex-turn-metadata", rebuilt)
 }
 
 // applyCodexFingerprintClientMetadata 按预计算的收敛 ID 改写请求体中的 client_metadata。
@@ -547,7 +556,7 @@ func applyCodexFingerprintClientMetadataRaw(body []byte, ids *codexFingerprintID
 	existing := map[string]any{}
 	if cm := gjson.GetBytes(body, "client_metadata"); cm.IsObject() {
 		captureCodexFingerprintOriginalBodySessionIDRaw(ids, gjson.GetBytes(body, "client_metadata.session_id"))
-		if err := json.Unmarshal([]byte(cm.Raw), &existing); err != nil {
+		if err := decodeCodexMetadataObject(cm.Raw, &existing); err != nil {
 			return body, false, fmt.Errorf("decode client_metadata for fingerprint: %w", err)
 		}
 	} else {
@@ -581,21 +590,14 @@ func applyCodexFingerprintClientMetadataRaw(body []byte, ids *codexFingerprintID
 }
 
 // rewriteClientMetadataEmbeddedTurnMetadata 改写 client_metadata 中内嵌的
-// x-codex-turn-metadata JSON 字符串里的指定字段。非法/非对象值会重建，
-// 避免 flat client_metadata 与 embedded metadata 暴露两套身份。
+// x-codex-turn-metadata JSON 字符串里的指定字段。合法对象保留原始键序与 int64 精度；
+// 非法/非对象值按官方 Rust serde 字段顺序重建，避免暴露两套身份。
 func rewriteClientMetadataEmbeddedTurnMetadata(clientMetadata map[string]any, fields map[string]any) {
 	raw, ok := clientMetadata["x-codex-turn-metadata"].(string)
 	if !ok || raw == "" {
 		return
 	}
-	var metadata map[string]any
-	if err := json.Unmarshal([]byte(raw), &metadata); err != nil || metadata == nil {
-		metadata = make(map[string]any, len(fields))
-	}
-	for k, v := range fields {
-		metadata[k] = v
-	}
-	if rebuilt, err := marshalCodexTurnMetadata(metadata); err == nil {
-		clientMetadata["x-codex-turn-metadata"] = string(rebuilt)
-	}
+	clientMetadata["x-codex-turn-metadata"] = rewriteCodexTurnMetadataJSON(raw, true, func(_ map[string]any) map[string]any {
+		return fields
+	})
 }

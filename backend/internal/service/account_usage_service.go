@@ -972,21 +972,21 @@ func (s *AccountUsageService) probeOpenAICodexSnapshot(ctx context.Context, acco
 	} else {
 		req.Header.Set("Authorization", "Bearer "+accessToken)
 	}
+	reqCtx = withOpenAIBridgeAccountID(reqCtx, account)
+	req = req.WithContext(reqCtx)
 	req.Header.Set("Accept", "text/event-stream")
 	req.Header.Set("OpenAI-Beta", "responses=experimental")
-	canonical := resolveCodexOutboundIdentity("")
-	req.Header.Set("Originator", canonical.originator)
-	req.Header.Set("Version", canonical.version)
-	req.Header.Set("User-Agent", canonical.userAgent)
+	identity := ResolveAccountCodexIdentity(account)
+	req.Header.Set("Originator", identity.originator)
+	req.Header.Set("Version", identity.version)
+	req.Header.Set("User-Agent", identity.userAgent)
 	if s.identityCache != nil {
 		if fp, fpErr := s.identityCache.GetFingerprint(reqCtx, account.ID); fpErr == nil && fp != nil && strings.TrimSpace(fp.UserAgent) != "" {
 			req.Header.Set("User-Agent", strings.TrimSpace(fp.UserAgent))
 		}
 	}
-	// 与真实转发一致：账号级自定义 UA 同样作为管理员显式配置传入。
-	// 上面写进 header 的指纹缓存 UA 只在强制统一被关闭时才参与配对（保持回滚后的历史语义）；
-	// 强制统一开启时客户端身份不参与构造，探针与真实转发用同一套规范身份出站。
-	enforceCodexIdentityHeadersWithUA(req.Header, account.GetOpenAIUserAgent())
+	// 与真实转发一致：账号级自定义 UA 与确定性 persona 同样传入收口，避免探针跨面撕裂。
+	enforceCodexIdentityHeadersWithUA(req.Header, identity.userAgent)
 	setOpenAIChatGPTAccountHeaders(req.Header, account)
 
 	proxyURL := ""

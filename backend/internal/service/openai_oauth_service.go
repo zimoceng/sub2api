@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
@@ -249,9 +250,39 @@ func (s *OpenAIOAuthService) RefreshTokenWithClientID(ctx context.Context, refre
 		tokenInfo.PlanType = userInfo.PlanType
 	}
 
-	s.enrichTokenInfo(ctx, tokenInfo, proxyURL)
+	// Routine token refreshes should not hammer accounts/check, subscriptions,
+	// and settings every time. Throttle enrichment to at most once per 24h per
+	// ChatGPT account (ExchangeCode always enriches immediately).
+	if shouldEnrichOpenAITokenOnRefresh(tokenInfo, time.Now()) {
+		s.enrichTokenInfo(ctx, tokenInfo, proxyURL)
+	}
 
 	return tokenInfo, nil
+}
+
+// openAIRefreshEnrichInterval bounds how often a routine token refresh also runs
+// the ChatGPT backend-api enrichment calls in enrichTokenInfo.
+const openAIRefreshEnrichInterval = 24 * time.Hour
+
+var openAIRefreshEnrichLast sync.Map // enrich key -> time.Time
+
+// shouldEnrichOpenAITokenOnRefresh reports whether this refresh should run
+// backend-api enrichment calls, recording the attempt per ChatGPT account.
+func shouldEnrichOpenAITokenOnRefresh(tokenInfo *OpenAITokenInfo, now time.Time) bool {
+	if tokenInfo == nil {
+		return false
+	}
+	key := strings.TrimSpace(tokenInfo.ChatGPTAccountID) + "|" + strings.TrimSpace(tokenInfo.ChatGPTUserID)
+	if key == "|" {
+		return true
+	}
+	if last, ok := openAIRefreshEnrichLast.Load(key); ok {
+		if t, ok := last.(time.Time); ok && now.Sub(t) < openAIRefreshEnrichInterval {
+			return false
+		}
+	}
+	openAIRefreshEnrichLast.Store(key, now)
+	return true
 }
 
 // enrichTokenInfo 通过 ChatGPT backend-api 补全 tokenInfo 并设置隐私（best-effort）。
@@ -344,12 +375,11 @@ func (s *OpenAIOAuthService) RefreshAccountToken(ctx context.Context, account *A
 		return nil, infraerrors.New(http.StatusBadRequest, "OPENAI_OAUTH_INVALID_ACCOUNT_TYPE", "account is not an OAuth account")
 	}
 
-	var proxyURL string
-	if account.ProxyID != nil && s.proxyRepo != nil {
-		proxy, err := s.proxyRepo.GetByID(ctx, *account.ProxyID)
-		if err == nil && proxy != nil {
-			proxyURL = proxy.URL()
-		}
+	ctx = withOpenAICodexAccountContext(ctx, account)
+
+	proxyURL, proxyErr := resolveAccountBoundProxyURL(ctx, account, s.proxyRepo)
+	if proxyErr != nil {
+		return nil, proxyErr
 	}
 
 	accessToken := account.GetCredential("access_token")

@@ -1467,14 +1467,17 @@ func (s *TokenRefreshService) ensureOpenAIPrivacy(ctx context.Context, account *
 		return
 	}
 
-	var proxyURL string
-	if account.ProxyID != nil && s.proxyRepo != nil {
-		if p, err := s.proxyRepo.GetByID(ctx, *account.ProxyID); err == nil && p != nil {
-			proxyURL = p.URL()
-		}
+	proxyURL, proxyErr := resolveAccountBoundProxyURL(ctx, account, s.proxyRepo)
+	if proxyErr != nil {
+		slog.Warn("token_refresh.openai_privacy_proxy_unavailable",
+			"account_id", account.ID,
+			"error", proxyErr,
+		)
+		return
 	}
 
-	mode := disableOpenAITraining(ctx, s.privacyClientFactory, token, proxyURL)
+	privacyCtx := withOpenAICodexAccountContext(ctx, account)
+	mode := disableOpenAITraining(privacyCtx, s.privacyClientFactory, token, proxyURL)
 	if mode == "" {
 		return
 	}

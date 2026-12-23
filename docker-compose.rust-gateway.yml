@@ -1,0 +1,88 @@
+# =============================================================================
+# Sub2API + Native Rust TLS Gateway (v3) Docker Compose Overlay
+# =============================================================================
+# Overlays upstream deploy/docker-compose.yml without modifying it, enabling:
+#   1. From-source build of patched sub2api (amd64 / arm64) from repo root Dockerfile
+#   2. Hardened codex-tls-bridge Rust sidecar (reqwest 0.12 + rustls 0.23 aws-lc-rs)
+#   3. Automatic internal bridge wiring across all 5 OpenAI/ChatGPT OAuth surfaces
+#   4. Fail-closed Go WebSocket dial guard (GATEWAY_OPENAI_WS_FORCE_HTTP=true)
+#
+# Quick Start (from repository root):
+#   1. cp deploy/.env.example deploy/.env
+#   2. Set POSTGRES_PASSWORD and append:
+#        BRIDGE_AUTH_TOKEN=$(openssl rand -hex 32)
+#   3. DOCKER_BUILDKIT=1 docker compose \
+#        -f deploy/docker-compose.yml \
+#        -f docker-compose.rust-gateway.yml \
+#        up -d --build
+# =============================================================================
+
+services:
+  sub2api:
+    image: sub2api-rust-gateway:v0.2.30
+    build:
+      # Relative to the first -f file (deploy/docker-compose.yml) per Docker Compose spec
+      context: ..
+      dockerfile: Dockerfile
+      args:
+        VERSION: ${SUB2API_VERSION:-0.2.30}
+        COMMIT: ${SUB2API_COMMIT:-v0.2.30-rust-gateway}
+    environment:
+      # Native Rust TLS bridge routing (covers all 5 OpenAI/ChatGPT OAuth surfaces)
+      GATEWAY_OPENAI_RUST_TLS_BRIDGE_URL: ${GATEWAY_OPENAI_RUST_TLS_BRIDGE_URL:-http://codex-tls-bridge:8090}
+      GATEWAY_OPENAI_RUST_TLS_BRIDGE_AUTH: ${GATEWAY_OPENAI_RUST_TLS_BRIDGE_AUTH:-${BRIDGE_AUTH_TOKEN:?BRIDGE_AUTH_TOKEN is required}}
+      GATEWAY_OPENAI_RUST_TLS_BRIDGE_HOSTS: ${GATEWAY_OPENAI_RUST_TLS_BRIDGE_HOSTS:-chatgpt.com,auth.openai.com}
+      GATEWAY_OPENAI_RUST_TLS_BRIDGE_PATH_PREFIX: ${GATEWAY_OPENAI_RUST_TLS_BRIDGE_PATH_PREFIX:-/backend-api/codex,/backend-api/wham,/backend-api/accounts,/backend-api/subscriptions,/backend-api/settings,/oauth/token,/api/accounts/v1/user-auth-credential/whoami}
+      # Fail-closed guard: hard-block outbound Go coder/websocket dials to chatgpt.com
+      GATEWAY_OPENAI_WS_FORCE_HTTP: ${GATEWAY_OPENAI_WS_FORCE_HTTP:-true}
+      # Optional fallback if specific proxies hit CF 403 on accounts/check or settings only
+      GATEWAY_OPENAI_PRIVACY_KEEP_FIREFOX: ${GATEWAY_OPENAI_PRIVACY_KEEP_FIREFOX:-false}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      codex-tls-bridge:
+        condition: service_healthy
+
+  codex-tls-bridge:
+    image: codex-tls-bridge:latest
+    build:
+      # Relative to the first -f file (deploy/docker-compose.yml) per Docker Compose spec
+      context: ../codex-tls-bridge
+      dockerfile: Dockerfile
+      args:
+        CARGO_BUILD_JOBS: ${CARGO_BUILD_JOBS:-1}
+    container_name: codex-tls-bridge
+    restart: unless-stopped
+    environment:
+      BRIDGE_AUTH_TOKEN: ${BRIDGE_AUTH_TOKEN:?BRIDGE_AUTH_TOKEN is required}
+      BRIDGE_LISTEN_ADDR: 0.0.0.0:8090
+      BRIDGE_ALLOWED_HOSTS: ${BRIDGE_ALLOWED_HOSTS:-chatgpt.com,api.openai.com,auth.openai.com}
+      BRIDGE_MAX_CACHED_CLIENTS: ${BRIDGE_MAX_CACHED_CLIENTS:-256}
+      BRIDGE_CLIENT_IDLE_TTL_SECS: ${BRIDGE_CLIENT_IDLE_TTL_SECS:-1800}
+      BRIDGE_CLEANUP_INTERVAL_SECS: ${BRIDGE_CLEANUP_INTERVAL_SECS:-300}
+      RUST_LOG: ${RUST_LOG:-codex_tls_bridge=info}
+    mem_limit: 192m
+    read_only: true
+    tmpfs:
+      - /tmp:size=8m,noexec,nosuid
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "${BRIDGE_BIND_HOST:-127.0.0.1}:${BRIDGE_PORT:-65218}:8090"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - sub2api-network
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8090/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s

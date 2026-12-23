@@ -1,12 +1,17 @@
 package service
 
 import (
+	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"fmt"
 	"net/http"
 	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/httpclient"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/google/uuid"
 )
@@ -89,8 +94,105 @@ func CodexCanonicalUserAgent() string {
 // （codex-rs login/default_client.rs 的 default_headers()），version 门槛
 // （issue #3901）只存在于 /backend-api/codex 推理面。
 func CodexCanonicalAuthIdentity() (userAgent, originator string) {
-	identity := resolveCodexOutboundIdentity("")
+	return ResolveCodexAuthIdentity("")
+}
+
+// ResolveCodexAuthIdentity 按候选 User-Agent（空值则退回规范身份）推导凭据面
+// （auth.openai.com）的 User-Agent 与配套 originator，供 OAuth 刷新与 PAT 校验
+// 复用账号级 OS/终端 persona 或管理员覆写 UA，避免跨面撕裂。
+func ResolveCodexAuthIdentity(candidateUA string) (userAgent, originator string) {
+	identity := resolveCodexOutboundIdentity(candidateUA)
 	return identity.userAgent, identity.originator
+}
+
+// codexAccountPersonaSuffixes 是跨服务共享的确定性 10 项 OS/架构/终端指纹池。
+// 禁止私自调整顺序或字面量：account-checker/backend/app/prober.py 复用同一列表与 SHA-256 公式。
+var codexAccountPersonaSuffixes = []string{
+	" (Ubuntu 24.04.2; x86_64) xterm-256color",
+	" (Ubuntu 22.04.5; x86_64) tmux-256color",
+	" (Ubuntu 24.04.1; x86_64) ghostty",
+	" (Debian 12; x86_64) xterm-256color",
+	" (Debian 12; x86_64) screen-256color",
+	" (Mac OS 15.3.1; arm64) iTerm.app",
+	" (Mac OS 15.2.0; arm64) Apple_Terminal",
+	" (Mac OS 14.7.2; arm64) ghostty",
+	" (Ubuntu 24.04.2; arm64) xterm-256color",
+	" (Fedora 41; x86_64) xterm-256color",
+}
+
+func codexAccountPersonaKey(account *Account) string {
+	if account == nil || !account.IsOpenAIOAuthLike() {
+		return ""
+	}
+	if seed, ok := codexFingerprintSeed(account.Extra); ok {
+		return "seed:" + seed
+	}
+	if account.ID > 0 {
+		return fmt.Sprintf("id:%d", account.ID)
+	}
+	return ""
+}
+
+func codexAccountPersonaIndex(key string) int {
+	h := sha256.Sum256([]byte("sub2api:codex-persona:v1:" + key))
+	return int(binary.BigEndian.Uint64(h[:8]) % uint64(len(codexAccountPersonaSuffixes)))
+}
+
+func resolveAccountCodexPersonaUserAgent(account *Account) string {
+	key := codexAccountPersonaKey(account)
+	if key == "" {
+		return ""
+	}
+	idx := codexAccountPersonaIndex(key)
+	return openai.CodexCLIOriginator + "/" + CodexCanonicalClientVersion() + codexAccountPersonaSuffixes[idx]
+}
+
+// ResolveAccountCodexIdentity 解析账号级自洽的 Codex 出站身份三元组，确保
+// Responses/Compact、/codex/models、/wham/*、/accounts/check|/subscriptions|/settings
+// 以及 /oauth/token refresh 五大出站面发出完全一致的 OS/终端指纹。
+//
+// 优先级：
+//  1. 管理员显式配置的合法账号级 Codex UA（account.GetOpenAIUserAgent()）
+//  2. OpenAI OAuth-like 账号的确定性 persona（优先 codex_fingerprint_seed，次选 id:<account.ID>）
+//  3. 全局规范 CLI 身份（CodexCanonicalUserAgent()）
+func ResolveAccountCodexIdentity(account *Account) codexOutboundIdentity {
+	if account != nil {
+		if customUA := account.GetOpenAIUserAgent(); strings.TrimSpace(customUA) != "" {
+			if _, _, ok := openai.PairCodexClientIdentity(customUA); ok {
+				return resolveCodexOutboundIdentity(customUA)
+			}
+		}
+	}
+	if personaUA := resolveAccountCodexPersonaUserAgent(account); personaUA != "" {
+		return resolveCodexOutboundIdentity(personaUA)
+	}
+	return resolveCodexOutboundIdentity("")
+}
+
+// ResolveAccountCodexUserAgent 返回账号级一致的 Codex 出站 User-Agent。
+// 当 account 为 nil 或无 seed/ID 的匿名账号时，回退为 CodexCanonicalUserAgent()。
+func ResolveAccountCodexUserAgent(account *Account) string {
+	return ResolveAccountCodexIdentity(account).userAgent
+}
+
+// withOpenAIBridgeAccountID attaches the canonical per-account Rust TLS bridge
+// pool tag ("sub2api-<id>") to ctx when account has a positive ID.
+func withOpenAIBridgeAccountID(ctx context.Context, account *Account) context.Context {
+	if account == nil || account.ID <= 0 {
+		return ctx
+	}
+	return httpclient.WithBridgeAccountID(ctx, fmt.Sprintf("sub2api-%d", account.ID))
+}
+
+// withOpenAICodexAccountContext attaches both the canonical per-account Rust
+// TLS bridge pool tag ("sub2api-<id>") and the account's deterministic Codex
+// User-Agent to ctx for downstream OAuth refresh, privacy, and account endpoints.
+func withOpenAICodexAccountContext(ctx context.Context, account *Account) context.Context {
+	if account == nil {
+		return ctx
+	}
+	ctx = withOpenAIBridgeAccountID(ctx, account)
+	return openai.WithCodexUserAgent(ctx, ResolveAccountCodexUserAgent(account))
 }
 
 // ApplyCodexCanonicalAuthIdentity 为凭据面出站请求写入身份对（不含 version）。
@@ -249,5 +351,83 @@ func pairCodexIdentityHeaders(h http.Header) {
 	h.Set("originator", originator)
 	if v := strings.TrimSpace(h.Get("version")); v != "" && CompareVersions(v, codexUpstreamMinVersion) < 0 {
 		h.Set("version", resolveCodexOutboundIdentity("").version)
+	}
+}
+
+// codexHTTPNonOfficialHeaders are headers that official Codex CLI never sends
+// on HTTP POST /backend-api/codex/responses (verified against codex-rs).
+var codexHTTPNonOfficialHeaders = [...]string{
+	"OpenAI-Beta",
+	"session_id",
+	"conversation_id",
+	"x-codex-installation-id",
+	"accept-language",
+}
+
+// codexWSNonOfficialHeaders is the WS handshake subset: OpenAI-Beta IS sent by
+// official Codex CLI on WebSocket handshakes and must be preserved there.
+var codexWSNonOfficialHeaders = [...]string{
+	"session_id",
+	"conversation_id",
+	"x-codex-installation-id",
+	"accept-language",
+}
+
+func getHeaderAllForms(h http.Header, name string) string {
+	if h == nil {
+		return ""
+	}
+	if v := strings.TrimSpace(h.Get(name)); v != "" {
+		return v
+	}
+	for k, vals := range h {
+		if strings.EqualFold(k, name) {
+			for _, v := range vals {
+				if trimmed := strings.TrimSpace(v); trimmed != "" {
+					return trimmed
+				}
+			}
+		}
+	}
+	return ""
+}
+
+// projectCodexOutboundHeaders projects outbound Codex headers onto the official
+// wire header set: migrates underscored session_id/conversation_id into hyphenated
+// session-id/thread-id, canonicalizes session/thread/client-request IDs to UUIDv7
+// (never emitting raw 16-hex), aligns x-client-request-id == thread-id, and strips
+// non-official headers for the selected transport.
+func projectCodexOutboundHeaders(h http.Header, isWebSocket bool) {
+	if h == nil || !codexIdentityEnforcement.Load() {
+		return
+	}
+	if getHeaderAllForms(h, "session-id") == "" {
+		if isolated := getHeaderAllForms(h, "session_id"); isolated != "" {
+			h.Set("session-id", isolated)
+		}
+	}
+	if getHeaderAllForms(h, "thread-id") == "" {
+		if isolated := getHeaderAllForms(h, "conversation_id"); isolated != "" {
+			h.Set("thread-id", isolated)
+		}
+	}
+	for _, name := range [...]string{"session-id", "thread-id", "x-client-request-id"} {
+		if v := getHeaderAllForms(h, name); v != "" {
+			deleteHeaderAllForms(h, name)
+			h.Set(name, canonicalCodexSessionHeaderValue(v))
+		}
+	}
+	if threadID := getHeaderAllForms(h, "thread-id"); threadID != "" {
+		deleteHeaderAllForms(h, "x-client-request-id")
+		h.Set("x-client-request-id", threadID)
+	}
+	var nonOfficial []string
+	if isWebSocket {
+		nonOfficial = codexWSNonOfficialHeaders[:]
+	} else {
+		nonOfficial = codexHTTPNonOfficialHeaders[:]
+	}
+	for _, name := range nonOfficial {
+		deleteHeaderAllForms(h, name)
 	}
 }

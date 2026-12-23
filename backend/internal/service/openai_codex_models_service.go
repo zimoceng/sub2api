@@ -1936,11 +1936,12 @@ func (s *OpenAIGatewayService) FetchCodexModelsManifest(ctx context.Context, acc
 		setOpenAIChatGPTAccountHeaders(headers, credAccount)
 	}
 	headers.Set("Accept", "application/json")
-	overrideUA := ""
+	var identity codexOutboundIdentity
 	if !useAPIKeyUpstream {
-		overrideUA = credAccount.GetOpenAIUserAgent()
+		identity = ResolveAccountCodexIdentity(credAccount)
+	} else {
+		identity = resolveCodexOutboundIdentity("")
 	}
-	identity := resolveCodexOutboundIdentity(overrideUA)
 	headers.Set("Originator", identity.originator)
 	headers.Set("User-Agent", identity.userAgent)
 	// Version 头优先与 client_version 查询参数同源：客户端自报版本合法且不低于上游
@@ -2102,6 +2103,15 @@ func (s *OpenAIGatewayService) fetchCodexModelsManifestUpstreamForRequest(reques
 func (s *OpenAIGatewayService) fetchOpenAIModelsUpstream(ctx context.Context, request openAIModelsRequest, ifNoneMatch string) (*OpenAIModelsResponse, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, codexModelsManifestRequestTimeout)
 	defer cancel()
+	if !request.useAPIKeyUpstream {
+		bridgeAccountID := request.credentialAccountID
+		if bridgeAccountID <= 0 {
+			bridgeAccountID = request.accountID
+		}
+		if bridgeAccountID > 0 {
+			reqCtx = httpclient.WithBridgeAccountID(reqCtx, fmt.Sprintf("sub2api-%d", bridgeAccountID))
+		}
+	}
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, request.url, nil)
 	if err != nil {
 		return nil, infraerrors.Newf(http.StatusInternalServerError, "OPENAI_CODEX_MODELS_REQUEST_FAILED", "create codex models request: %v", err)

@@ -10,6 +10,7 @@ import (
 
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/httpclient"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 )
 
 const openAICodexPATWhoamiURLDefault = "https://auth.openai.com/api/accounts/v1/user-auth-credential/whoami"
@@ -58,7 +59,13 @@ func (s *OpenAIOAuthService) ValidateCodexPersonalAccessToken(ctx context.Contex
 	}
 	req.Header.Set("authorization", "Bearer "+accessToken)
 	req.Header.Set("accept", "application/json")
-	ApplyCodexCanonicalAuthIdentity(req.Header)
+	if ctxUA := openai.CodexUserAgentFromContext(ctx); ctxUA != "" {
+		authUA, authOriginator := ResolveCodexAuthIdentity(ctxUA)
+		req.Header.Set("user-agent", authUA)
+		req.Header.Set("originator", authOriginator)
+	} else {
+		ApplyCodexCanonicalAuthIdentity(req.Header)
+	}
 
 	resp, err := client.Do(req)
 	if err != nil {

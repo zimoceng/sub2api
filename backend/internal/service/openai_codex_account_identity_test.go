@@ -118,7 +118,8 @@ func TestCodexAccountIdentitySourceResolvesShadowAndOverwritesFailoverContext(t 
 		"token", true, "client-session", true,
 	)
 	require.NoError(t, err)
-	require.Equal(t, isolateOpenAIUpstreamSessionID(0, parent, "client-session"), req.Header.Get("session_id"))
+	require.Empty(t, req.Header.Get("session_id"))
+	require.Equal(t, canonicalCodexSessionHeaderValue(isolateOpenAIUpstreamSessionID(0, parent, "client-session")), req.Header.Get("session-id"))
 
 	next := &Account{ID: 19, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: map[string]any{
 		"chatgpt_account_id": "other-account",
@@ -169,7 +170,8 @@ func TestBuildOpenAIWSHeadersNamespacesCodexIdentityByOAuthAccount(t *testing.T)
 		"token", true, "client-session", true,
 	)
 	require.NoError(t, err)
-	require.Equal(t, httpRequest.Header.Get("session_id"), first.Get("session_id"), "HTTP and WS must derive the same identity from the raw client key")
+	require.Empty(t, httpRequest.Header.Get("session_id"))
+	require.Equal(t, canonicalCodexSessionHeaderValue(first.Get("session_id")), httpRequest.Header.Get("session-id"), "HTTP must project the same isolated identity to canonical UUIDv7")
 }
 
 func TestBuildUpstreamRequestNamespacesCodexIdentityByOAuthAccount(t *testing.T) {
@@ -283,7 +285,9 @@ func TestCodexForkKeepsParentPromptCacheKeyUpstream(t *testing.T) {
 			forkHeader, forkBody := forward("parent-session", "fork-session")
 			require.Equal(t, parentKey, gjson.GetBytes(forkBody, "prompt_cache_key").String(),
 				"a fork keeps its parent's upstream cache key")
-			require.Equal(t, parentHeader.Get("session_id"), forkHeader.Get("session_id"))
+			require.Equal(t, parentHeader.Get("session-id"), forkHeader.Get("session-id"))
+			require.NotEmpty(t, parentHeader.Get("session-id"))
+			require.Empty(t, parentHeader.Get("session_id"))
 			require.NotEqual(t,
 				gjson.GetBytes(parentBody, "client_metadata.session_id").String(),
 				gjson.GetBytes(forkBody, "client_metadata.session_id").String(),

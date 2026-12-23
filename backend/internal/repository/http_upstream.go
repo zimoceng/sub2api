@@ -208,6 +208,9 @@ func (s *httpUpstreamService) Do(req *http.Request, proxyURL string, accountID i
 	if req != nil {
 		profile = service.HTTPUpstreamProfileFromContext(req.Context())
 	}
+	if resp, handled, err := s.tryDoRustTLSBridge(req, proxyURL, accountID, accountConcurrency, profile); handled {
+		return resp, err
+	}
 
 	// 获取或创建对应的客户端，并标记请求占用
 	entry, err := s.acquireClientWithProfile(proxyURL, accountID, accountConcurrency, profile)
@@ -270,6 +273,9 @@ func (s *httpUpstreamService) DoWithTLS(req *http.Request, proxyURL string, acco
 
 	if err := s.validateRequestHost(req); err != nil {
 		return nil, err
+	}
+	if resp, handled, err := s.tryDoRustTLSBridge(req, proxyURL, accountID, accountConcurrency, upstreamProfile); handled {
+		return resp, err
 	}
 
 	entry, err := s.acquireClientWithTLS(proxyURL, accountID, accountConcurrency, profile, upstreamProfile)

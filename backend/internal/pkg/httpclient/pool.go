@@ -90,8 +90,9 @@ func buildClient(opts Options) (*http.Client, error) {
 	}
 
 	var rt http.RoundTripper = transport
+	rt = wrapRustTLSBridgeRoundTripper(rt, opts.ProxyURL, opts.ResponseHeaderTimeout)
 	if opts.ValidateResolvedIP && !opts.AllowPrivateHosts {
-		rt = newValidatedTransport(transport)
+		rt = newValidatedTransport(rt)
 	}
 	rt = servertiming.WrapRoundTripper(rt)
 	return &http.Client{
