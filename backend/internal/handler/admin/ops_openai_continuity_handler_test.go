@@ -1,15 +1,33 @@
 package admin
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
+
+type stubDistributedHeavySessionGatewayCache struct {
+	service.GatewayCache
+}
+
+func (*stubDistributedHeavySessionGatewayCache) TouchActiveHeavySession(context.Context, int64, string, time.Duration, time.Time) error {
+	return nil
+}
+
+func (*stubDistributedHeavySessionGatewayCache) ReleaseActiveHeavySession(context.Context, int64, string) error {
+	return nil
+}
+
+func (*stubDistributedHeavySessionGatewayCache) BatchCountActiveHeavySessionsExcluding(context.Context, []int64, string, time.Time) (map[int64]int, error) {
+	return map[int64]int{}, nil
+}
 
 func TestOpsHandler_GetOpenAISessionContinuityMetrics_JSONAndPrometheus(t *testing.T) {
 	gin.SetMode(gin.TestMode)
@@ -50,6 +68,7 @@ func TestOpsHandler_GetOpenAISessionContinuityMetrics_JSONAndPrometheus(t *testi
 		require.Equal(t, int64(3), envelope.Data.ReactiveEncryptedStripItemsTotal)
 		require.Equal(t, int64(999), envelope.Data.DrainCompletedTokens)
 		require.Equal(t, int64(1), envelope.Data.FailoverSwitchTotal)
+		require.Equal(t, "memory", envelope.Data.HeavySessionStoreBackend)
 	})
 
 	t.Run("prometheus exposition format", func(t *testing.T) {
@@ -72,6 +91,37 @@ func TestOpsHandler_GetOpenAISessionContinuityMetrics_JSONAndPrometheus(t *testi
 		require.Contains(t, body, "sub2api_openai_session_continuity_reactive_encrypted_strip_items_total 3")
 		require.Contains(t, body, "sub2api_openai_session_continuity_drain_completed_tokens_total 999")
 		require.Contains(t, body, "sub2api_openai_session_continuity_failover_switch_total 1")
+		require.Contains(t, body, "sub2api_openai_session_continuity_heavy_session_store_redis 0")
+	})
+
+	t.Run("distributed redis heavy session store reports redis backend and gauge 1", func(t *testing.T) {
+		redisOpenAISvc := service.NewOpenAIGatewayService(
+			nil, nil, nil, nil, nil, nil,
+			&stubDistributedHeavySessionGatewayCache{},
+			nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil,
+		)
+		redisOpsSvc := service.NewOpsService(nil, nil, nil, nil, nil, nil, nil, redisOpenAISvc, nil, nil, nil)
+		redisHandler := NewOpsHandler(redisOpsSvc)
+
+		recJSON := httptest.NewRecorder()
+		cJSON, _ := gin.CreateTestContext(recJSON)
+		cJSON.Request = httptest.NewRequest(http.MethodGet, "/api/v1/admin/ops/openai-scheduler/continuity", nil)
+		redisHandler.GetOpenAISessionContinuityMetrics(cJSON)
+		require.Equal(t, http.StatusOK, recJSON.Code)
+
+		var envelope struct {
+			Code int                                            `json:"code"`
+			Data service.OpenAISessionContinuityMetricsSnapshot `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal(recJSON.Body.Bytes(), &envelope))
+		require.Equal(t, "redis", envelope.Data.HeavySessionStoreBackend)
+
+		recProm := httptest.NewRecorder()
+		cProm, _ := gin.CreateTestContext(recProm)
+		cProm.Request = httptest.NewRequest(http.MethodGet, "/api/v1/admin/ops/openai-scheduler/continuity?format=prometheus", nil)
+		redisHandler.GetOpenAISessionContinuityMetrics(cProm)
+		require.Equal(t, http.StatusOK, recProm.Code)
+		require.Contains(t, recProm.Body.String(), "sub2api_openai_session_continuity_heavy_session_store_redis 1")
 	})
 
 	t.Run("nil opsService returns 503", func(t *testing.T) {

@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"strings"
@@ -1238,4 +1239,533 @@ func TestSessionContinuity_Milestone2_ProactiveVsReactiveEncryptedStripSplit(t *
 	require.Contains(t, prom, "sub2api_openai_session_continuity_proactive_encrypted_strip_items_total 5\n")
 	require.Contains(t, prom, "sub2api_openai_session_continuity_reactive_encrypted_strip_events_total 1\n")
 	require.Contains(t, prom, "sub2api_openai_session_continuity_reactive_encrypted_strip_items_total 4\n")
+}
+
+// mockDistributedHeavySessionGatewayCache simulates a shared Redis ZSET + reverse-owner
+// GatewayCache implementing GatewayActiveHeavySessionStore for multi-replica tests.
+type mockDistributedHeavySessionGatewayCache struct {
+	mu sync.Mutex
+
+	sessionBindings map[string]int64
+	deletedSessions map[string]int
+
+	zsets  map[int64]map[string]int64 // accountID -> sessionHash -> expireUnixMs
+	owners map[string]int64           // sessionHash -> accountID
+
+	touchCalls   int
+	releaseCalls int
+	batchCalls   int
+	lastBatchIDs []int64
+
+	touchErr     error
+	releaseErr   error
+	batchErr     error
+	touchDelay   time.Duration
+	releaseDelay time.Duration
+	batchDelay   time.Duration
+	touchGate    <-chan struct{}
+}
+
+func newMockDistributedHeavySessionGatewayCache() *mockDistributedHeavySessionGatewayCache {
+	return &mockDistributedHeavySessionGatewayCache{
+		sessionBindings: make(map[string]int64),
+		deletedSessions: make(map[string]int),
+		zsets:           make(map[int64]map[string]int64),
+		owners:          make(map[string]int64),
+	}
+}
+
+func (c *mockDistributedHeavySessionGatewayCache) GetSessionAccountID(_ context.Context, _ int64, sessionHash string) (int64, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if id, ok := c.sessionBindings[sessionHash]; ok {
+		return id, nil
+	}
+	return 0, ErrStickySessionNotFound
+}
+
+func (c *mockDistributedHeavySessionGatewayCache) SetSessionAccountID(_ context.Context, _ int64, sessionHash string, accountID int64, _ time.Duration) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.sessionBindings[sessionHash] = accountID
+	return nil
+}
+
+func (c *mockDistributedHeavySessionGatewayCache) RefreshSessionTTL(_ context.Context, _ int64, _ string, _ time.Duration) error {
+	return nil
+}
+
+func (c *mockDistributedHeavySessionGatewayCache) DeleteSessionAccountID(_ context.Context, _ int64, sessionHash string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.deletedSessions[sessionHash]++
+	delete(c.sessionBindings, sessionHash)
+	return nil
+}
+
+func (c *mockDistributedHeavySessionGatewayCache) SetGrokVideoPendingBilling(_ context.Context, _ string, _ []byte, _ time.Duration) error {
+	return nil
+}
+
+func (c *mockDistributedHeavySessionGatewayCache) GetGrokVideoPendingBilling(_ context.Context, _ string) ([]byte, error) {
+	return nil, nil
+}
+
+func (c *mockDistributedHeavySessionGatewayCache) ClaimGrokVideoBilled(_ context.Context, _ string, _ time.Duration) (bool, error) {
+	return true, nil
+}
+
+func (c *mockDistributedHeavySessionGatewayCache) ReleaseGrokVideoBilled(_ context.Context, _ string) error {
+	return nil
+}
+
+func (c *mockDistributedHeavySessionGatewayCache) SetReasoningContent(_ context.Context, _ string, _ string, _ time.Duration) error {
+	return nil
+}
+
+func (c *mockDistributedHeavySessionGatewayCache) GetReasoningContent(_ context.Context, _ string) (string, error) {
+	return "", ErrReasoningContentNotFound
+}
+
+func waitMockDelay(ctx context.Context, delay time.Duration, gate <-chan struct{}) error {
+	if gate != nil {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-gate:
+		}
+	}
+	if delay > 0 {
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+	return nil
+}
+
+func (c *mockDistributedHeavySessionGatewayCache) TouchActiveHeavySession(
+	ctx context.Context,
+	accountID int64,
+	sessionHash string,
+	ttl time.Duration,
+	now time.Time,
+) error {
+	c.mu.Lock()
+	delay := c.touchDelay
+	gate := c.touchGate
+	c.mu.Unlock()
+	if err := waitMockDelay(ctx, delay, gate); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.touchCalls++
+	if c.touchErr != nil {
+		return c.touchErr
+	}
+	if prevAcc, ok := c.owners[sessionHash]; ok && prevAcc != accountID {
+		if prevSet := c.zsets[prevAcc]; prevSet != nil {
+			delete(prevSet, sessionHash)
+		}
+	}
+	nowMs := now.UnixMilli()
+	expireMs := now.Add(ttl).UnixMilli()
+	set := c.zsets[accountID]
+	if set == nil {
+		set = make(map[string]int64)
+		c.zsets[accountID] = set
+	}
+	for h, exp := range set {
+		if exp <= nowMs {
+			delete(set, h)
+		}
+	}
+	set[sessionHash] = expireMs
+	c.owners[sessionHash] = accountID
+	return nil
+}
+
+func (c *mockDistributedHeavySessionGatewayCache) ReleaseActiveHeavySession(
+	ctx context.Context,
+	accountID int64,
+	sessionHash string,
+) error {
+	c.mu.Lock()
+	delay := c.releaseDelay
+	c.mu.Unlock()
+	if err := waitMockDelay(ctx, delay, nil); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.releaseCalls++
+	if c.releaseErr != nil {
+		return c.releaseErr
+	}
+	if set := c.zsets[accountID]; set != nil {
+		delete(set, sessionHash)
+	}
+	if owner, ok := c.owners[sessionHash]; ok && owner == accountID {
+		delete(c.owners, sessionHash)
+	}
+	return nil
+}
+
+func (c *mockDistributedHeavySessionGatewayCache) BatchCountActiveHeavySessionsExcluding(
+	ctx context.Context,
+	accountIDs []int64,
+	selfSessionHash string,
+	now time.Time,
+) (map[int64]int, error) {
+	c.mu.Lock()
+	delay := c.batchDelay
+	c.mu.Unlock()
+	if err := waitMockDelay(ctx, delay, nil); err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.batchCalls++
+	c.lastBatchIDs = append([]int64(nil), accountIDs...)
+	if c.batchErr != nil {
+		return nil, c.batchErr
+	}
+	nowMs := now.UnixMilli()
+	out := make(map[int64]int, len(accountIDs))
+	for _, accID := range accountIDs {
+		cnt := 0
+		for h, exp := range c.zsets[accID] {
+			if exp > nowMs && (selfSessionHash == "" || h != selfSessionHash) {
+				cnt++
+			}
+		}
+		out[accID] = cnt
+	}
+	return out, nil
+}
+
+var _ GatewayCache = (*mockDistributedHeavySessionGatewayCache)(nil)
+var _ GatewayActiveHeavySessionStore = (*mockDistributedHeavySessionGatewayCache)(nil)
+
+func newContinuityAdvancedTestServiceWithCache(
+	accounts []Account,
+	cache GatewayCache,
+	continuityCfg config.GatewayOpenAISessionContinuityConfig,
+) *OpenAIGatewayService {
+	svc := newContinuityAdvancedTestService(accounts, nil, continuityCfg, false)
+	svc.cache = cache
+	return svc
+}
+
+func newContinuityLegacyTestServiceWithCache(
+	accounts []Account,
+	cache GatewayCache,
+	continuityCfg config.GatewayOpenAISessionContinuityConfig,
+	loadBatchEnabled bool,
+) *OpenAIGatewayService {
+	svc := newContinuityLegacyTestService(accounts, nil, continuityCfg, loadBatchEnabled)
+	svc.cache = cache
+	return svc
+}
+
+func TestSessionContinuity_Milestone3A_CrossReplicaHeavySessionSpread(t *testing.T) {
+	now := time.Now().UTC()
+	ctxBase := withOpenAIQuotaAutoPauseSettings(context.Background(), OpsOpenAIAccountQuotaAutoPauseSettings{
+		DefaultThreshold5h: 0.65,
+		DefaultThreshold7d: 0.85,
+	})
+	heavyCtx := WithOpenAIWorkloadClassification(ctxBase, OpenAIWorkloadProfile{Class: OpenAIWorkloadHeavy, Reason: "tools"})
+	lightCtx := WithOpenAIWorkloadClassification(ctxBase, OpenAIWorkloadProfile{Class: OpenAIWorkloadLight, Reason: "light"})
+
+	cfg := DefaultOpenAISessionContinuityConfig()
+	cfg.Enabled = true
+	cfg.MaxActiveHeavySessions = 1
+
+	t.Run("advanced scheduler: Pod 1 picks A for S1 -> Pod 2 sees A busy via Redis and picks Fresh B for S2 with single batch lookup", func(t *testing.T) {
+		sharedCache := newMockDistributedHeavySessionGatewayCache()
+		freshA := continuityTestOAuthAccount(901, 50, 10, now)
+		freshB := continuityTestOAuthAccount(902, 50, 12, now)
+		drainingC := continuityTestOAuthAccount(903, 50, 50, now)
+		accounts := []Account{freshA, freshB, drainingC}
+
+		pod1 := newContinuityAdvancedTestServiceWithCache(accounts, sharedCache, cfg)
+		pod2 := newContinuityAdvancedTestServiceWithCache(accounts, sharedCache, cfg)
+
+		// Pod 1 handles Heavy session S1 -> lands on one of the Fresh accounts (901 or 902).
+		sel1, _, err := pod1.SelectAccountWithScheduler(heavyCtx, nil, "", "sess-pod1-s1", "gpt-5.4", nil, OpenAIUpstreamTransportAny, false)
+		require.NoError(t, err)
+		require.Contains(t, []int64{901, 902}, sel1.Account.ID)
+		pod1.waitHeavySessionPersistForTest()
+
+		pickedOnPod1 := sel1.Account.ID
+		otherFreshID := int64(902)
+		if pickedOnPod1 == 902 {
+			otherFreshID = 901
+		}
+
+		// Confirm Pod 2's local L1 has ZERO entries before selection.
+		require.Equal(t, 0, pod2.continuityCoordinator().tracker.CountExcluding(pickedOnPod1, "", time.Now()))
+
+		sharedCache.mu.Lock()
+		sharedCache.batchCalls = 0
+		sharedCache.mu.Unlock()
+
+		// Pod 2 handles new Heavy session S2 -> MUST issue exactly 1 batch Redis call,
+		// see pickedOnPod1 has 1 active heavy session, and select otherFreshID!
+		sel2, _, err := pod2.SelectAccountWithScheduler(heavyCtx, nil, "", "sess-pod2-s2", "gpt-5.4", nil, OpenAIUpstreamTransportAny, false)
+		require.NoError(t, err)
+		require.Equal(t, otherFreshID, sel2.Account.ID, "Pod 2 must avoid account occupied on Pod 1 and select idle Fresh account")
+		pod2.waitHeavySessionPersistForTest()
+
+		sharedCache.mu.Lock()
+		require.Equal(t, 1, sharedCache.batchCalls, "Heavy selection must query distributed store in a single batch call")
+		require.Len(t, sharedCache.lastBatchIDs, 3)
+		sharedCache.batchCalls = 0
+		sharedCache.mu.Unlock()
+
+		// Light request on Pod 2 harvests drainingC with ZERO Redis heavy-session queries!
+		selLight, _, err := pod2.SelectAccountWithScheduler(lightCtx, nil, "", "sess-pod2-light", "gpt-5.4", nil, OpenAIUpstreamTransportAny, false)
+		require.NoError(t, err)
+		require.Equal(t, int64(903), selLight.Account.ID)
+		sharedCache.mu.Lock()
+		require.Equal(t, 0, sharedCache.batchCalls, "Light selection must not query heavy session Redis store")
+		sharedCache.mu.Unlock()
+	})
+
+	for _, loadBatch := range []bool{true, false} {
+		t.Run(fmt.Sprintf("legacy scheduler load_batch=%v: Pod 2 sees Pod 1 heavy slot and selects idle Fresh B", loadBatch), func(t *testing.T) {
+			sharedCache := newMockDistributedHeavySessionGatewayCache()
+			recent := now.Add(-1 * time.Minute)
+			freshA := continuityTestOAuthAccount(911, 50, 10, now) // LastUsedAt == nil -> preferred by LRU
+			freshB := continuityTestOAuthAccount(912, 50, 15, now)
+			freshB.LastUsedAt = &recent // Would lose under plain LRU if A were not busy!
+			accounts := []Account{freshA, freshB}
+
+			pod1 := newContinuityLegacyTestServiceWithCache(accounts, sharedCache, cfg, loadBatch)
+			pod2 := newContinuityLegacyTestServiceWithCache(accounts, sharedCache, cfg, loadBatch)
+
+			sel1, err := pod1.SelectAccountWithLoadAwareness(heavyCtx, nil, "sess-leg-pod1", "gpt-5.4", nil)
+			require.NoError(t, err)
+			require.Equal(t, int64(911), sel1.Account.ID)
+			pod1.waitHeavySessionPersistForTest()
+
+			sharedCache.mu.Lock()
+			sharedCache.batchCalls = 0
+			sharedCache.mu.Unlock()
+
+			sel2, err := pod2.SelectAccountWithLoadAwareness(heavyCtx, nil, "sess-leg-pod2", "gpt-5.4", nil)
+			require.NoError(t, err)
+			require.Equal(t, int64(912), sel2.Account.ID, "Pod 2 legacy scheduler must see 911 busy via Redis and pick 912")
+			pod2.waitHeavySessionPersistForTest()
+
+			sharedCache.mu.Lock()
+			require.Equal(t, 1, sharedCache.batchCalls, "legacy continuity reorder must do a single batch lookup")
+			sharedCache.mu.Unlock()
+		})
+	}
+}
+
+func TestSessionContinuity_Milestone3A_LocalOverlayBurstAndCrossReplicaMigration(t *testing.T) {
+	now := time.Unix(1700000000, 0).UTC()
+	ttl := 15 * time.Minute
+
+	t.Run("same-pod burst before async persist settles sees local overlay without double-counting after persist", func(t *testing.T) {
+		sharedCache := newMockDistributedHeavySessionGatewayCache()
+		gate := make(chan struct{})
+		sharedCache.touchGate = gate
+
+		tracker := newOpenAIActiveHeavySessionTracker(32, 16)
+		tracker.attachDistributedStore(sharedCache)
+
+		started := time.Now()
+		tracker.Touch(10, "sess-burst-1", ttl, now)
+		require.Less(t, time.Since(started), 20*time.Millisecond)
+
+		// While Touch(10, sess-burst-1) is still blocked on gate (Redis has 0),
+		// same-pod BatchCountExcluding sees count=1 for other sessions and 0 for self!
+		countsOther := tracker.BatchCountExcluding(context.Background(), []int64{10, 20}, "sess-burst-2", now)
+		require.Equal(t, map[int64]int{10: 1, 20: 0}, countsOther)
+		countsSelf := tracker.BatchCountExcluding(context.Background(), []int64{10, 20}, "sess-burst-1", now)
+		require.Equal(t, map[int64]int{10: 0, 20: 0}, countsSelf)
+
+		// Unblock persist and wait until Redis has the record.
+		close(gate)
+		tracker.waitHeavySessionPersistForTest()
+
+		// Once persisted, overlay is cleared -> NO double counting!
+		countsAfter := tracker.BatchCountExcluding(context.Background(), []int64{10, 20}, "sess-burst-2", now)
+		require.Equal(t, map[int64]int{10: 1, 20: 0}, countsAfter)
+
+		// Same-account RefreshIfTracked extends Redis score without causing double count.
+		require.True(t, tracker.RefreshIfTracked(10, "sess-burst-1", ttl, now.Add(5*time.Minute)))
+		tracker.waitHeavySessionPersistForTest()
+		countsRefreshed := tracker.BatchCountExcluding(context.Background(), []int64{10, 20}, "sess-burst-2", now.Add(18*time.Minute))
+		require.Equal(t, map[int64]int{10: 1, 20: 0}, countsRefreshed)
+	})
+
+	t.Run("cross-replica atomic migration immediately frees old account slot on Pod 1", func(t *testing.T) {
+		sharedCache := newMockDistributedHeavySessionGatewayCache()
+		pod1 := newOpenAIActiveHeavySessionTracker(32, 16)
+		pod2 := newOpenAIActiveHeavySessionTracker(32, 16)
+		pod1.attachDistributedStore(sharedCache)
+		pod2.attachDistributedStore(sharedCache)
+
+		// Pod 1 occupies Account 10 with S1 and persists to Redis.
+		pod1.Touch(10, "sess-migrate", ttl, now)
+		pod1.waitHeavySessionPersistForTest()
+		require.Equal(t, map[int64]int{10: 1, 20: 0}, pod2.BatchCountExcluding(context.Background(), []int64{10, 20}, "other", now))
+
+		// Pod 2 migrates S1 from Account 10 -> Account 20.
+		pod2.Touch(20, "sess-migrate", ttl, now.Add(time.Second))
+		pod2.waitHeavySessionPersistForTest()
+
+		// Pod 1's L1 still holds stale (10, sess-migrate), yet BatchCountExcluding reads Redis
+		// (overlay cleared after persist) and immediately sees Account 10 is FREE (0) and 20 is BUSY (1)!
+		require.Equal(t, 1, pod1.CountExcluding(10, "other", now.Add(2*time.Second)), "Pod 1 L1 still has stale entry")
+		countsOnPod1 := pod1.BatchCountExcluding(context.Background(), []int64{10, 20}, "other", now.Add(2*time.Second))
+		require.Equal(t, map[int64]int{10: 0, 20: 1}, countsOnPod1, "Pod 1 must observe cross-replica atomic release of Account 10")
+
+		// Pod 2 releasing via ReleaseOtherAccount(30, sess-migrate) removes slot from Account 20 in Redis.
+		pod2.ReleaseOtherAccount(30, "sess-migrate")
+		pod2.waitHeavySessionPersistForTest()
+		require.Equal(t, map[int64]int{10: 0, 20: 0}, pod1.BatchCountExcluding(context.Background(), []int64{10, 20}, "other", now.Add(3*time.Second)))
+	})
+
+	t.Run("same-pod rapid multi-hop coalesces in-flight persists in order without stale overwrite", func(t *testing.T) {
+		sharedCache := newMockDistributedHeavySessionGatewayCache()
+		gate := make(chan struct{})
+		sharedCache.touchGate = gate
+
+		tracker := newOpenAIActiveHeavySessionTracker(32, 16)
+		tracker.attachDistributedStore(sharedCache)
+
+		// First Touch(10, S1) blocks on gate; rapid failover Touch(20, S1) and Touch(30, S1) coalesce!
+		tracker.Touch(10, "sess-hop", ttl, now)
+		tracker.Touch(20, "sess-hop", ttl, now.Add(time.Second))
+		tracker.Touch(30, "sess-hop", ttl, now.Add(2*time.Second))
+
+		// Before persist completes, local overlay reflects latest target 30 (not 10 or 20).
+		require.Equal(t, map[int64]int{10: 0, 20: 0, 30: 1}, tracker.BatchCountExcluding(context.Background(), []int64{10, 20, 30}, "other", now.Add(2*time.Second)))
+
+		close(gate)
+		tracker.waitHeavySessionPersistForTest()
+
+		// After persist completes, Redis MUST have final owner = 30 (10 and 20 both 0).
+		require.Equal(t, map[int64]int{10: 0, 20: 0, 30: 1}, tracker.BatchCountExcluding(context.Background(), []int64{10, 20, 30}, "other", now.Add(3*time.Second)))
+	})
+
+	t.Run("semaphore saturation degrades gracefully to L1 without blocking or leaking goroutines", func(t *testing.T) {
+		sharedCache := newMockDistributedHeavySessionGatewayCache()
+		gate := make(chan struct{})
+		sharedCache.touchGate = gate
+
+		tracker := newOpenAIActiveHeavySessionTracker(64, 16)
+		tracker.attachDistributedStore(sharedCache)
+
+		// Dispatch 48 distinct sessions (>32 async sem cap) while Redis is blocked on gate.
+		started := time.Now()
+		for i := 0; i < 48; i++ {
+			tracker.Touch(int64(i%4+1), fmt.Sprintf("sat-sess-%02d", i), ttl, now)
+		}
+		require.Less(t, time.Since(started), 30*time.Millisecond, "saturating 32 async slots must never block caller")
+
+		// All 48 sessions are immediately visible via L1/localOverlays.
+		counts := tracker.BatchCountExcluding(context.Background(), []int64{1, 2, 3, 4}, "other", now)
+		require.Equal(t, 48, counts[1]+counts[2]+counts[3]+counts[4])
+
+		close(gate)
+		tracker.waitHeavySessionPersistForTest()
+
+		sharedCache.mu.Lock()
+		require.Equal(t, openAIHeavySessionMaxAsyncPersist, sharedCache.touchCalls, "at most 32 concurrent async workers should run when saturated")
+		sharedCache.mu.Unlock()
+	})
+}
+
+func TestSessionContinuity_Milestone3A_SlowOrErrorRedisFailOpenAndNonBlocking(t *testing.T) {
+	now := time.Now().UTC()
+	ctxBase := withOpenAIQuotaAutoPauseSettings(context.Background(), OpsOpenAIAccountQuotaAutoPauseSettings{
+		DefaultThreshold5h: 0.65,
+		DefaultThreshold7d: 0.85,
+	})
+	heavyCtx := WithOpenAIWorkloadClassification(ctxBase, OpenAIWorkloadProfile{Class: OpenAIWorkloadHeavy, Reason: "tools"})
+
+	cfg := DefaultOpenAISessionContinuityConfig()
+	cfg.Enabled = true
+	cfg.MaxActiveHeavySessions = 1
+
+	t.Run("300ms slow Redis: Touch returns <20ms and BatchCountExcluding caps at 150ms and fails open to L1", func(t *testing.T) {
+		slowCache := newMockDistributedHeavySessionGatewayCache()
+		slowCache.touchDelay = 300 * time.Millisecond
+		slowCache.batchDelay = 300 * time.Millisecond
+
+		freshA := continuityTestOAuthAccount(921, 50, 10, now)
+		freshB := continuityTestOAuthAccount(922, 50, 12, now)
+		svc := newContinuityAdvancedTestServiceWithCache([]Account{freshA, freshB}, slowCache, cfg)
+
+		// Touch must be strictly non-blocking (<20ms) despite 300ms Redis stall.
+		touchStart := time.Now()
+		svc.TouchOpenAIActiveHeavySession(921, "sess-slow-1")
+		require.Less(t, time.Since(touchStart), 20*time.Millisecond, "Touch must not block on slow Redis")
+
+		// BatchCountExcluding must hit 150ms read timeout and Fail-Open to L1 (returning 921: 1, 922: 0).
+		readStart := time.Now()
+		counts := svc.continuityCoordinator().tracker.BatchCountExcluding(context.Background(), []int64{921, 922}, "sess-slow-2", time.Now())
+		readElapsed := time.Since(readStart)
+		require.Less(t, readElapsed, 280*time.Millisecond, "BatchCountExcluding must enforce 150ms read timeout instead of waiting 300ms")
+		require.Equal(t, map[int64]int{921: 1, 922: 0}, counts)
+
+		// Full scheduler selection under 300ms slow Redis fails open to L1 and picks idle Fresh B (922).
+		sel, _, err := svc.SelectAccountWithScheduler(heavyCtx, nil, "", "sess-slow-2", "gpt-5.4", nil, OpenAIUpstreamTransportAny, false)
+		require.NoError(t, err)
+		require.Equal(t, int64(922), sel.Account.ID)
+
+		svc.waitHeavySessionPersistForTest()
+	})
+
+	t.Run("Redis errors fail open cleanly to L1 memory", func(t *testing.T) {
+		errCache := newMockDistributedHeavySessionGatewayCache()
+		errCache.touchErr = errors.New("redis write down")
+		errCache.releaseErr = errors.New("redis release down")
+		errCache.batchErr = errors.New("redis read down")
+
+		freshA := continuityTestOAuthAccount(931, 50, 10, now)
+		freshB := continuityTestOAuthAccount(932, 50, 12, now)
+		svc := newContinuityAdvancedTestServiceWithCache([]Account{freshA, freshB}, errCache, cfg)
+
+		svc.TouchOpenAIActiveHeavySession(931, "sess-err-1")
+		svc.waitHeavySessionPersistForTest()
+
+		sel, _, err := svc.SelectAccountWithScheduler(heavyCtx, nil, "", "sess-err-2", "gpt-5.4", nil, OpenAIUpstreamTransportAny, false)
+		require.NoError(t, err)
+		require.Equal(t, int64(932), sel.Account.ID, "fail-open to L1 must still avoid 931 and select 932")
+	})
+}
+
+func TestSessionContinuity_Milestone3A_MetricsBackendAndPrometheusGauge(t *testing.T) {
+	// Default snapshot reports "memory" and gauge 0.
+	defSnap := DefaultOpenAISessionContinuityMetricsSnapshot()
+	require.Equal(t, "memory", defSnap.HeavySessionStoreBackend)
+	require.Contains(t, defSnap.RenderPrometheus(), "sub2api_openai_session_continuity_heavy_session_store_redis 0\n")
+
+	// Service without distributed store (nil cache and plain GatewayCache).
+	nilCacheSvc := &OpenAIGatewayService{}
+	nilSnap := nilCacheSvc.SnapshotOpenAISessionContinuityMetrics()
+	require.Equal(t, "memory", nilSnap.HeavySessionStoreBackend)
+	require.Contains(t, nilSnap.RenderPrometheus(), "sub2api_openai_session_continuity_heavy_session_store_redis 0\n")
+
+	plainCacheSvc := &OpenAIGatewayService{cache: &schedulerTestGatewayCache{}}
+	plainSnap := plainCacheSvc.SnapshotOpenAISessionContinuityMetrics()
+	require.Equal(t, "memory", plainSnap.HeavySessionStoreBackend)
+	require.Contains(t, plainSnap.RenderPrometheus(), "sub2api_openai_session_continuity_heavy_session_store_redis 0\n")
+
+	// Service with distributed store reports "redis" and gauge 1.
+	distSvc := &OpenAIGatewayService{cache: newMockDistributedHeavySessionGatewayCache()}
+	distSnap := distSvc.SnapshotOpenAISessionContinuityMetrics()
+	require.Equal(t, "redis", distSnap.HeavySessionStoreBackend)
+	require.Contains(t, distSnap.RenderPrometheus(), "sub2api_openai_session_continuity_heavy_session_store_redis 1\n")
 }

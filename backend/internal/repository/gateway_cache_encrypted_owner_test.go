@@ -86,10 +86,11 @@ func TestGatewayCacheEncryptedContentOwners_RoundTripAndFiltering(t *testing.T) 
 	require.True(t, mr.Exists(openAIEncryptedContentOwnerPrefix+"digest_b"))
 	require.Greater(t, mr.TTL(openAIEncryptedContentOwnerPrefix+"digest_a"), 4*time.Minute)
 
-	// Default TTL fallback when ttl <= 0.
+	// Default TTL fallback when ttl <= 0 must be 24h (Milestone 3A).
+	require.Equal(t, 24*time.Hour, openAIEncryptedContentOwnerDefaultTTL)
 	require.NoError(t, cache.BindEncryptedContentOwners(ctx, []string{"digest_default_ttl"}, 99, 0))
 	ttl := mr.TTL(openAIEncryptedContentOwnerPrefix + "digest_default_ttl")
-	require.Greater(t, ttl, time.Hour)
+	require.Greater(t, ttl, 23*time.Hour)
 	require.LessOrEqual(t, ttl, openAIEncryptedContentOwnerDefaultTTL)
 
 	// Inject invalid / non-positive values directly into Redis to verify defensive parsing.

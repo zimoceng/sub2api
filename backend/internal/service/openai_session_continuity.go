@@ -27,6 +27,15 @@ const (
 	defaultOpenAIHeavyTrackerMaxSessionsPerAccount = 64
 	defaultOpenAIMaxDeepScanBodyBytes              = 256 * 1024
 
+	openAIHeavySessionWriteTimeout        = 1 * time.Second
+	openAIHeavySessionReadTimeout         = 150 * time.Millisecond
+	openAIHeavySessionMaxAsyncPersist     = 32
+	openAIHeavySessionLocalOverlayWindow  = 2 * time.Second
+	openAIHeavySessionMaxLocalOverlaySize = 1024
+
+	openAIHeavySessionStoreBackendMemory = "memory"
+	openAIHeavySessionStoreBackendRedis  = "redis"
+
 	openAIContinuityTierHeavyFreshRunway = 0
 	openAIContinuityTierHeavyFreshBusy   = 1
 	openAIContinuityTierHeavyDraining    = 2
@@ -274,16 +283,16 @@ func ClassifyOpenAIWorkload(
 	}
 
 	type topLevelFields struct {
-		eventType        string
-		responseObj      gjson.Result
-		prevResponseID   gjson.Result
-		tools            gjson.Result
-		thinking         gjson.Result
-		reasoning        gjson.Result
-		reasoningEffort  gjson.Result
-		outputConfig     gjson.Result
-		input            gjson.Result
-		messages         gjson.Result
+		eventType       string
+		responseObj     gjson.Result
+		prevResponseID  gjson.Result
+		tools           gjson.Result
+		thinking        gjson.Result
+		reasoning       gjson.Result
+		reasoningEffort gjson.Result
+		outputConfig    gjson.Result
+		input           gjson.Result
+		messages        gjson.Result
 	}
 	scanTopLevel := func(obj gjson.Result) topLevelFields {
 		var f topLevelFields
@@ -454,22 +463,67 @@ func openAIQuotaDrainStatus(
 	return util5h >= softDrain5h, util5h, true
 }
 
-// GatewayActiveHeavySessionStore reserves an optional multi-replica extension hook
-// (e.g. Redis ZSET backing in Milestone 2) without changing GatewayCache.
+// GatewayActiveHeavySessionStore is an optional GatewayCache sub-interface backed
+// by Redis ZSET for cross-replica active heavy session slot tracking without
+// modifying the core GatewayCache interface.
 type GatewayActiveHeavySessionStore interface {
 	TouchActiveHeavySession(ctx context.Context, accountID int64, sessionHash string, ttl time.Duration, now time.Time) error
-	CountActiveHeavySessionsExcluding(ctx context.Context, accountID int64, selfSessionHash string, now time.Time) (int, error)
+	ReleaseActiveHeavySession(ctx context.Context, accountID int64, sessionHash string) error
+	BatchCountActiveHeavySessionsExcluding(ctx context.Context, accountIDs []int64, selfSessionHash string, now time.Time) (map[int64]int, error)
+}
+
+type distributedHeavySessionStoreHolder struct {
+	store GatewayActiveHeavySessionStore
+}
+
+type heavySessionPersistOpKind uint8
+
+const (
+	heavySessionPersistTouch heavySessionPersistOpKind = iota + 1
+	heavySessionPersistRelease
+)
+
+type heavySessionPersistOp struct {
+	kind        heavySessionPersistOpKind
+	accountID   int64
+	sessionHash string
+	ttl         time.Duration
+	now         time.Time
+	seq         uint64
+}
+
+// heavySessionLocalOverlay tracks an unsettled local Touch/Release mutation for
+// a short bounded window (<=2s) so same-pod bursts immediately observe local
+// updates while Redis async persistence is in flight, without double-counting
+// once persisted and without holding stale L1 counts after cross-replica moves.
+type heavySessionLocalOverlay struct {
+	addedAccountID   int64
+	removedAccountID int64
+	sessionExpiresAt int64
+	removedExpiresAt int64
+	overlayExpiresAt int64
+	seq              uint64
 }
 
 // openAIActiveHeavySessionTracker tracks distinct active heavy sticky sessions per
-// account with bounded memory, sliding TTL expiry, and a reverse index so moving a
-// session to a new account immediately releases its prior account slot.
+// account with bounded memory, sliding TTL expiry, a reverse index so moving a
+// session to a new account immediately releases its prior account slot, and an
+// optional distributed Redis ZSET backing store.
 type openAIActiveHeavySessionTracker struct {
 	mu                    sync.RWMutex
 	maxAccounts           int
 	maxSessionsPerAccount int
 	accounts              map[int64]map[string]int64 // accountID -> sessionHash -> expiresAtUnixNano
 	sessionAccount        map[string]int64           // reverse index: sessionHash -> current accountID
+
+	distStore       atomic.Pointer[distributedHeavySessionStoreHolder]
+	persistSemOnce  sync.Once
+	persistSem      chan struct{}
+	persistWG       sync.WaitGroup
+	persistSeq      uint64
+	inFlightPersist map[string]struct{}
+	pendingPersist  map[string]heavySessionPersistOp
+	localOverlays   map[string]heavySessionLocalOverlay
 }
 
 func newOpenAIActiveHeavySessionTracker(maxAccounts, maxSessionsPerAccount int) *openAIActiveHeavySessionTracker {
@@ -484,6 +538,150 @@ func newOpenAIActiveHeavySessionTracker(maxAccounts, maxSessionsPerAccount int) 
 		maxSessionsPerAccount: maxSessionsPerAccount,
 		accounts:              make(map[int64]map[string]int64),
 		sessionAccount:        make(map[string]int64),
+		persistSem:            make(chan struct{}, openAIHeavySessionMaxAsyncPersist),
+		inFlightPersist:       make(map[string]struct{}),
+		pendingPersist:        make(map[string]heavySessionPersistOp),
+		localOverlays:         make(map[string]heavySessionLocalOverlay),
+	}
+}
+
+// attachDistributedStore idempotently and thread-safely attaches an optional
+// distributed Redis ZSET heavy session store to the tracker.
+func (t *openAIActiveHeavySessionTracker) attachDistributedStore(store GatewayActiveHeavySessionStore) {
+	if t == nil || store == nil {
+		return
+	}
+	if cur := t.distStore.Load(); cur != nil && cur.store != nil {
+		return
+	}
+	t.distStore.CompareAndSwap(nil, &distributedHeavySessionStoreHolder{store: store})
+}
+
+func (t *openAIActiveHeavySessionTracker) distributedStore() GatewayActiveHeavySessionStore {
+	if t == nil {
+		return nil
+	}
+	if h := t.distStore.Load(); h != nil {
+		return h.store
+	}
+	return nil
+}
+
+func (t *openAIActiveHeavySessionTracker) hasDistributedStore() bool {
+	return t.distributedStore() != nil
+}
+
+func (t *openAIActiveHeavySessionTracker) heavySessionPersistSem() chan struct{} {
+	t.persistSemOnce.Do(func() {
+		if t.persistSem == nil {
+			t.persistSem = make(chan struct{}, openAIHeavySessionMaxAsyncPersist)
+		}
+	})
+	return t.persistSem
+}
+
+// waitHeavySessionPersistForTest blocks until all dispatched async heavy-session
+// persistence tasks have completed. Used by unit tests for deterministic assertions.
+func (t *openAIActiveHeavySessionTracker) waitHeavySessionPersistForTest() {
+	if t == nil {
+		return
+	}
+	t.persistWG.Wait()
+}
+
+func (t *openAIActiveHeavySessionTracker) setLocalOverlayLocked(sessionHash string, ov heavySessionLocalOverlay, wallNowNano int64) {
+	if t.localOverlays == nil {
+		t.localOverlays = make(map[string]heavySessionLocalOverlay, 8)
+	}
+	if _, exists := t.localOverlays[sessionHash]; !exists && len(t.localOverlays) >= openAIHeavySessionMaxLocalOverlaySize {
+		for h, existing := range t.localOverlays {
+			if existing.overlayExpiresAt <= wallNowNano {
+				delete(t.localOverlays, h)
+			}
+		}
+		if len(t.localOverlays) >= openAIHeavySessionMaxLocalOverlaySize {
+			var oldestHash string
+			var oldestExp int64
+			first := true
+			for h, existing := range t.localOverlays {
+				if first || existing.overlayExpiresAt < oldestExp {
+					oldestHash = h
+					oldestExp = existing.overlayExpiresAt
+					first = false
+				}
+			}
+			if !first {
+				delete(t.localOverlays, oldestHash)
+			}
+		}
+	}
+	t.localOverlays[sessionHash] = ov
+}
+
+// enqueuePersistLocked dispatches op asynchronously without ever blocking the
+// caller. Concurrent updates for the same sessionHash are coalesced and executed
+// strictly in order by the single in-flight worker for that sessionHash.
+func (t *openAIActiveHeavySessionTracker) enqueuePersistLocked(store GatewayActiveHeavySessionStore, op heavySessionPersistOp) {
+	if store == nil {
+		return
+	}
+	if t.inFlightPersist == nil {
+		t.inFlightPersist = make(map[string]struct{}, 8)
+	}
+	if t.pendingPersist == nil {
+		t.pendingPersist = make(map[string]heavySessionPersistOp, 8)
+	}
+	if _, active := t.inFlightPersist[op.sessionHash]; active {
+		t.pendingPersist[op.sessionHash] = op
+		return
+	}
+	sem := t.heavySessionPersistSem()
+	select {
+	case sem <- struct{}{}:
+		t.inFlightPersist[op.sessionHash] = struct{}{}
+		t.persistWG.Add(1)
+		go t.runPersistLoop(store, sem, op)
+	default:
+		// 异步写槽位满载时优雅降级为仅 L1 + 2s local overlay，绝不阻塞热路径或泄漏 goroutine。
+	}
+}
+
+func (t *openAIActiveHeavySessionTracker) runPersistLoop(
+	store GatewayActiveHeavySessionStore,
+	sem chan struct{},
+	initialOp heavySessionPersistOp,
+) {
+	defer func() {
+		<-sem
+		t.persistWG.Done()
+	}()
+	cur := initialOp
+	for {
+		writeCtx, cancel := context.WithTimeout(context.Background(), openAIHeavySessionWriteTimeout)
+		var err error
+		switch cur.kind {
+		case heavySessionPersistTouch:
+			err = store.TouchActiveHeavySession(writeCtx, cur.accountID, cur.sessionHash, cur.ttl, cur.now)
+		case heavySessionPersistRelease:
+			err = store.ReleaseActiveHeavySession(writeCtx, cur.accountID, cur.sessionHash)
+		}
+		cancel()
+
+		t.mu.Lock()
+		if err == nil {
+			if ov, ok := t.localOverlays[cur.sessionHash]; ok && ov.seq == cur.seq {
+				delete(t.localOverlays, cur.sessionHash)
+			}
+		}
+		next, hasNext := t.pendingPersist[cur.sessionHash]
+		if !hasNext {
+			delete(t.inFlightPersist, cur.sessionHash)
+			t.mu.Unlock()
+			return
+		}
+		delete(t.pendingPersist, cur.sessionHash)
+		t.mu.Unlock()
+		cur = next
 	}
 }
 
@@ -510,13 +708,27 @@ func (t *openAIActiveHeavySessionTracker) Touch(accountID int64, sessionHash str
 	if sessionHash == "" {
 		return
 	}
+	if now.IsZero() {
+		now = time.Now()
+	}
 	nowNano := now.UnixNano()
 	expiresAt := now.Add(ttl).UnixNano()
+	store := t.distributedStore()
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	if oldAccID, ok := t.sessionAccount[sessionHash]; ok && oldAccID != accountID {
+	oldAccID, hadOld := t.sessionAccount[sessionHash]
+	oldExp := int64(0)
+	if hadOld {
+		if oldSessions := t.accounts[oldAccID]; oldSessions != nil {
+			oldExp = oldSessions[sessionHash]
+		}
+	}
+	wasActiveOnSame := hadOld && oldAccID == accountID && oldExp > nowNano
+	wasActiveOnOther := hadOld && oldAccID != accountID && oldExp > nowNano
+
+	if hadOld && oldAccID != accountID {
 		t.deleteFromAccountLocked(oldAccID, sessionHash)
 	}
 
@@ -563,6 +775,96 @@ func (t *openAIActiveHeavySessionTracker) Touch(accountID int64, sessionHash str
 
 	sessions[sessionHash] = expiresAt
 	t.sessionAccount[sessionHash] = accountID
+
+	if store != nil {
+		wallNowNano := time.Now().UnixNano()
+		t.persistSeq++
+		seq := t.persistSeq
+
+		prevOv, hasPrev := t.localOverlays[sessionHash]
+		if hasPrev && prevOv.overlayExpiresAt <= wallNowNano {
+			hasPrev = false
+		}
+		var nextOv heavySessionLocalOverlay
+		needOverlay := false
+		if hasPrev {
+			nextOv = prevOv
+			if nextOv.removedAccountID == accountID {
+				nextOv.addedAccountID = 0
+				nextOv.removedAccountID = 0
+			} else {
+				nextOv.addedAccountID = accountID
+				nextOv.sessionExpiresAt = expiresAt
+				needOverlay = true
+			}
+		} else if !wasActiveOnSame {
+			nextOv = heavySessionLocalOverlay{
+				addedAccountID:   accountID,
+				sessionExpiresAt: expiresAt,
+			}
+			if wasActiveOnOther {
+				nextOv.removedAccountID = oldAccID
+				nextOv.removedExpiresAt = oldExp
+			}
+			needOverlay = true
+		}
+		if needOverlay {
+			nextOv.overlayExpiresAt = wallNowNano + int64(openAIHeavySessionLocalOverlayWindow)
+			nextOv.seq = seq
+			t.setLocalOverlayLocked(sessionHash, nextOv, wallNowNano)
+		} else if hasPrev {
+			delete(t.localOverlays, sessionHash)
+		}
+
+		t.enqueuePersistLocked(store, heavySessionPersistOp{
+			kind:        heavySessionPersistTouch,
+			accountID:   accountID,
+			sessionHash: sessionHash,
+			ttl:         ttl,
+			now:         now,
+			seq:         seq,
+		})
+	}
+}
+
+func (t *openAIActiveHeavySessionTracker) recordReleaseLocked(store GatewayActiveHeavySessionStore, accountID int64, sessionHash string, oldExp int64) {
+	if store == nil {
+		return
+	}
+	wallNowNano := time.Now().UnixNano()
+	t.persistSeq++
+	seq := t.persistSeq
+
+	prevOv, hasPrev := t.localOverlays[sessionHash]
+	if hasPrev && prevOv.overlayExpiresAt <= wallNowNano {
+		hasPrev = false
+	}
+	if hasPrev && prevOv.addedAccountID == accountID {
+		if prevOv.removedAccountID > 0 {
+			prevOv.addedAccountID = 0
+			prevOv.sessionExpiresAt = 0
+			prevOv.overlayExpiresAt = wallNowNano + int64(openAIHeavySessionLocalOverlayWindow)
+			prevOv.seq = seq
+			t.setLocalOverlayLocked(sessionHash, prevOv, wallNowNano)
+		} else {
+			delete(t.localOverlays, sessionHash)
+		}
+	} else if oldExp > 0 {
+		ov := heavySessionLocalOverlay{
+			removedAccountID: accountID,
+			removedExpiresAt: oldExp,
+			overlayExpiresAt: wallNowNano + int64(openAIHeavySessionLocalOverlayWindow),
+			seq:              seq,
+		}
+		t.setLocalOverlayLocked(sessionHash, ov, wallNowNano)
+	}
+
+	t.enqueuePersistLocked(store, heavySessionPersistOp{
+		kind:        heavySessionPersistRelease,
+		accountID:   accountID,
+		sessionHash: sessionHash,
+		seq:         seq,
+	})
 }
 
 // Delete removes sessionHash from accountID (e.g. when a session switches to another account).
@@ -574,9 +876,15 @@ func (t *openAIActiveHeavySessionTracker) Delete(accountID int64, sessionHash st
 	if sessionHash == "" {
 		return
 	}
+	store := t.distributedStore()
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	oldExp := int64(0)
+	if sessions := t.accounts[accountID]; sessions != nil {
+		oldExp = sessions[sessionHash]
+	}
 	t.deleteFromAccountLocked(accountID, sessionHash)
+	t.recordReleaseLocked(store, accountID, sessionHash, oldExp)
 }
 
 // ReleaseOtherAccount removes sessionHash from any previously tracked account
@@ -590,10 +898,16 @@ func (t *openAIActiveHeavySessionTracker) ReleaseOtherAccount(currentAccountID i
 	if sessionHash == "" {
 		return
 	}
+	store := t.distributedStore()
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if oldAccID, ok := t.sessionAccount[sessionHash]; ok && oldAccID != currentAccountID {
+		oldExp := int64(0)
+		if sessions := t.accounts[oldAccID]; sessions != nil {
+			oldExp = sessions[sessionHash]
+		}
 		t.deleteFromAccountLocked(oldAccID, sessionHash)
+		t.recordReleaseLocked(store, oldAccID, sessionHash, oldExp)
 	}
 }
 
@@ -607,8 +921,12 @@ func (t *openAIActiveHeavySessionTracker) RefreshIfTracked(accountID int64, sess
 	if sessionHash == "" {
 		return false
 	}
+	if now.IsZero() {
+		now = time.Now()
+	}
 	nowNano := now.UnixNano()
 	expiresAt := now.Add(ttl).UnixNano()
+	store := t.distributedStore()
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -616,6 +934,25 @@ func (t *openAIActiveHeavySessionTracker) RefreshIfTracked(accountID int64, sess
 	if exp, ok := sessions[sessionHash]; ok && exp > nowNano {
 		sessions[sessionHash] = expiresAt
 		t.sessionAccount[sessionHash] = accountID
+		if store != nil {
+			wallNowNano := time.Now().UnixNano()
+			t.persistSeq++
+			seq := t.persistSeq
+			if ov, hasOv := t.localOverlays[sessionHash]; hasOv && ov.overlayExpiresAt > wallNowNano && ov.addedAccountID == accountID {
+				ov.sessionExpiresAt = expiresAt
+				ov.overlayExpiresAt = wallNowNano + int64(openAIHeavySessionLocalOverlayWindow)
+				ov.seq = seq
+				t.localOverlays[sessionHash] = ov
+			}
+			t.enqueuePersistLocked(store, heavySessionPersistOp{
+				kind:        heavySessionPersistTouch,
+				accountID:   accountID,
+				sessionHash: sessionHash,
+				ttl:         ttl,
+				now:         now,
+				seq:         seq,
+			})
+		}
 		return true
 	}
 	return false
@@ -676,6 +1013,10 @@ func (t *openAIActiveHeavySessionTracker) CountExcluding(accountID int64, selfSe
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 
+	return t.countExcludingLocked(accountID, self, nowNano)
+}
+
+func (t *openAIActiveHeavySessionTracker) countExcludingLocked(accountID int64, self string, nowNano int64) int {
 	sessions := t.accounts[accountID]
 	if len(sessions) == 0 {
 		return 0
@@ -687,6 +1028,108 @@ func (t *openAIActiveHeavySessionTracker) CountExcluding(accountID int64, selfSe
 		}
 	}
 	return count
+}
+
+func (t *openAIActiveHeavySessionTracker) countBatchL1(uniqueIDs []int64, self string, now time.Time) map[int64]int {
+	nowNano := now.UnixNano()
+	counts := make(map[int64]int, len(uniqueIDs))
+	t.mu.RLock()
+	for _, accID := range uniqueIDs {
+		counts[accID] = t.countExcludingLocked(accID, self, nowNano)
+	}
+	t.mu.RUnlock()
+	return counts
+}
+
+// BatchCountExcluding returns active heavy session counts for accountIDs
+// excluding selfSessionHash. When a distributed store is attached, it issues a
+// single batched lookup capped at 150ms and merges unsettled local overlays
+// (<=2s) before clamping >=0; on error or timeout it strictly fails open to L1.
+func (t *openAIActiveHeavySessionTracker) BatchCountExcluding(
+	ctx context.Context,
+	accountIDs []int64,
+	selfSessionHash string,
+	now time.Time,
+) map[int64]int {
+	if t == nil || len(accountIDs) == 0 {
+		return nil
+	}
+	seen := make(map[int64]struct{}, len(accountIDs))
+	uniqueIDs := make([]int64, 0, len(accountIDs))
+	for _, id := range accountIDs {
+		if id <= 0 {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		uniqueIDs = append(uniqueIDs, id)
+	}
+	if len(uniqueIDs) == 0 {
+		return nil
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	self := strings.TrimSpace(selfSessionHash)
+
+	store := t.distributedStore()
+	if store == nil {
+		return t.countBatchL1(uniqueIDs, self, now)
+	}
+
+	parentCtx := ctx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	readCtx, cancel := context.WithTimeout(parentCtx, openAIHeavySessionReadTimeout)
+	remoteCounts, err := store.BatchCountActiveHeavySessionsExcluding(readCtx, uniqueIDs, self, now)
+	cancel()
+	if err != nil {
+		return t.countBatchL1(uniqueIDs, self, now)
+	}
+
+	counts := make(map[int64]int, len(uniqueIDs))
+	for _, id := range uniqueIDs {
+		c := remoteCounts[id]
+		if c < 0 {
+			c = 0
+		}
+		counts[id] = c
+	}
+
+	nowNano := now.UnixNano()
+	wallNowNano := time.Now().UnixNano()
+	t.mu.RLock()
+	for hash, ov := range t.localOverlays {
+		if ov.overlayExpiresAt <= wallNowNano {
+			continue
+		}
+		if self != "" && hash == self {
+			continue
+		}
+		if ov.removedAccountID > 0 {
+			if _, wanted := counts[ov.removedAccountID]; wanted {
+				if ov.removedExpiresAt == 0 || ov.removedExpiresAt > nowNano {
+					counts[ov.removedAccountID]--
+				}
+			}
+		}
+		if ov.addedAccountID > 0 && ov.sessionExpiresAt > nowNano {
+			if _, wanted := counts[ov.addedAccountID]; wanted {
+				counts[ov.addedAccountID]++
+			}
+		}
+	}
+	t.mu.RUnlock()
+
+	for id, c := range counts {
+		if c < 0 {
+			counts[id] = 0
+		}
+	}
+	return counts
 }
 
 // SnapshotActiveCounts returns the number of accounts with active heavy sessions
@@ -723,24 +1166,22 @@ type openAISessionContinuityCandidateMeta struct {
 	activeHeavy int
 }
 
-// openAISessionContinuityTier computes the continuity tier and metadata for one
-// candidate account:
+// openAISessionContinuityTierWithCount computes the continuity tier and metadata
+// for one candidate account using a pre-fetched active heavy session count:
 //   - Heavy: 0 = Fresh Runway, 1 = Fresh but Busy, 2 = Draining Overflow
 //   - Light: 0 = Drain Harvester, 1 = Fresh Fallback
-func openAISessionContinuityTier(
+func openAISessionContinuityTierWithCount(
 	ctx context.Context,
 	account *Account,
 	workloadClass OpenAIWorkloadClass,
-	selfSessionHash string,
 	softDrain5h float64,
 	maxActiveHeavy int,
-	tracker *openAIActiveHeavySessionTracker,
+	activeHeavy int,
 	now time.Time,
 ) openAISessionContinuityCandidateMeta {
 	draining, util5h, _ := openAIQuotaDrainStatus(ctx, account, softDrain5h, now)
-	activeHeavy := 0
-	if tracker != nil && account != nil {
-		activeHeavy = tracker.CountExcluding(account.ID, selfSessionHash, now)
+	if activeHeavy < 0 {
+		activeHeavy = 0
 	}
 	meta := openAISessionContinuityCandidateMeta{
 		priority:    openAIAccountSchedulingPriority(account),
@@ -804,17 +1245,31 @@ func reorderAccountsBySessionContinuity(
 	if !cfg.Enabled || workloadClass == OpenAIWorkloadUnknown || len(accounts) <= 1 {
 		return
 	}
+	var activeHeavyMap map[int64]int
+	if tracker != nil && workloadClass == OpenAIWorkloadHeavy {
+		accountIDs := make([]int64, 0, len(accounts))
+		for _, acc := range accounts {
+			if acc != nil && acc.ID > 0 {
+				accountIDs = append(accountIDs, acc.ID)
+			}
+		}
+		activeHeavyMap = tracker.BatchCountExcluding(ctx, accountIDs, selfSessionHash, now)
+	}
 	type item struct {
 		account *Account
 		meta    openAISessionContinuityCandidateMeta
 	}
 	items := make([]item, len(accounts))
 	for i, acc := range accounts {
+		activeHeavy := 0
+		if acc != nil {
+			activeHeavy = activeHeavyMap[acc.ID]
+		}
 		items[i] = item{
 			account: acc,
-			meta: openAISessionContinuityTier(
-				ctx, acc, workloadClass, selfSessionHash,
-				cfg.SoftDrain5hThreshold, cfg.MaxActiveHeavySessions, tracker, now,
+			meta: openAISessionContinuityTierWithCount(
+				ctx, acc, workloadClass,
+				cfg.SoftDrain5hThreshold, cfg.MaxActiveHeavySessions, activeHeavy, now,
 			),
 		}
 	}
@@ -844,17 +1299,31 @@ func reorderAccountWithLoadBySessionContinuity(
 	if !cfg.Enabled || workloadClass == OpenAIWorkloadUnknown || len(candidates) <= 1 {
 		return
 	}
+	var activeHeavyMap map[int64]int
+	if tracker != nil && workloadClass == OpenAIWorkloadHeavy {
+		accountIDs := make([]int64, 0, len(candidates))
+		for _, cand := range candidates {
+			if cand.account != nil && cand.account.ID > 0 {
+				accountIDs = append(accountIDs, cand.account.ID)
+			}
+		}
+		activeHeavyMap = tracker.BatchCountExcluding(ctx, accountIDs, selfSessionHash, now)
+	}
 	type item struct {
 		candidate accountWithLoad
 		meta      openAISessionContinuityCandidateMeta
 	}
 	items := make([]item, len(candidates))
 	for i, cand := range candidates {
+		activeHeavy := 0
+		if cand.account != nil {
+			activeHeavy = activeHeavyMap[cand.account.ID]
+		}
 		items[i] = item{
 			candidate: cand,
-			meta: openAISessionContinuityTier(
-				ctx, cand.account, workloadClass, selfSessionHash,
-				cfg.SoftDrain5hThreshold, cfg.MaxActiveHeavySessions, tracker, now,
+			meta: openAISessionContinuityTierWithCount(
+				ctx, cand.account, workloadClass,
+				cfg.SoftDrain5hThreshold, cfg.MaxActiveHeavySessions, activeHeavy, now,
 			),
 		}
 	}
@@ -921,17 +1390,32 @@ func buildContinuityOpenAISelectionOrder(
 		}
 	}
 
+	var activeHeavyMap map[int64]int
+	if tracker != nil && req.Workload.Class == OpenAIWorkloadHeavy && len(remaining) > 0 {
+		accountIDs := make([]int64, 0, len(remaining))
+		for _, cand := range remaining {
+			if cand.account != nil && cand.account.ID > 0 {
+				accountIDs = append(accountIDs, cand.account.ID)
+			}
+		}
+		activeHeavyMap = tracker.BatchCountExcluding(ctx, accountIDs, req.SessionHash, now)
+	}
+
 	type annotated struct {
 		candidate openAIAccountCandidateScore
 		meta      openAISessionContinuityCandidateMeta
 	}
 	items := make([]annotated, len(remaining))
 	for i, cand := range remaining {
+		activeHeavy := 0
+		if cand.account != nil {
+			activeHeavy = activeHeavyMap[cand.account.ID]
+		}
 		items[i] = annotated{
 			candidate: cand,
-			meta: openAISessionContinuityTier(
-				ctx, cand.account, req.Workload.Class, req.SessionHash,
-				cfg.SoftDrain5hThreshold, cfg.MaxActiveHeavySessions, tracker, now,
+			meta: openAISessionContinuityTierWithCount(
+				ctx, cand.account, req.Workload.Class,
+				cfg.SoftDrain5hThreshold, cfg.MaxActiveHeavySessions, activeHeavy, now,
 			),
 		}
 	}
@@ -1038,10 +1522,11 @@ type OpenAISessionContinuityMetricsSnapshot struct {
 	DrainSelectHeavyFallbackTotal int64 `json:"drain_select_heavy_fallback_total"`
 	DrainCompletedTokens          int64 `json:"drain_completed_tokens"`
 
-	HeavyRequestsTotal   int64 `json:"heavy_requests_total"`
-	LightRequestsTotal   int64 `json:"light_requests_total"`
-	TrackedHeavyAccounts int   `json:"tracked_heavy_accounts"`
-	ActiveHeavySessions  int   `json:"active_heavy_sessions"`
+	HeavyRequestsTotal       int64  `json:"heavy_requests_total"`
+	LightRequestsTotal       int64  `json:"light_requests_total"`
+	TrackedHeavyAccounts     int    `json:"tracked_heavy_accounts"`
+	ActiveHeavySessions      int    `json:"active_heavy_sessions"`
+	HeavySessionStoreBackend string `json:"heavy_session_store_backend"`
 }
 
 // DefaultOpenAISessionContinuityMetricsSnapshot returns a zero-traffic snapshot
@@ -1055,6 +1540,7 @@ func DefaultOpenAISessionContinuityMetricsSnapshot() OpenAISessionContinuityMetr
 		HeavySessionTTLSeconds:   cfg.HeavySessionTTLSeconds,
 		HeavyInputBytesThreshold: cfg.HeavyInputBytesThreshold,
 		HeavyToolsThreshold:      cfg.HeavyToolsThreshold,
+		HeavySessionStoreBackend: openAIHeavySessionStoreBackendMemory,
 	}
 }
 
@@ -1117,6 +1603,11 @@ func (s OpenAISessionContinuityMetricsSnapshot) RenderPrometheus() string {
 
 	writeGaugeInt("sub2api_openai_session_continuity_tracked_heavy_accounts", "Current number of accounts holding at least one active heavy session slot.", int64(s.TrackedHeavyAccounts))
 	writeGaugeInt("sub2api_openai_session_continuity_active_heavy_sessions", "Current total number of active heavy session slots tracked.", int64(s.ActiveHeavySessions))
+	heavyStoreRedisVal := int64(0)
+	if s.HeavySessionStoreBackend == openAIHeavySessionStoreBackendRedis {
+		heavyStoreRedisVal = 1
+	}
+	writeGaugeInt("sub2api_openai_session_continuity_heavy_session_store_redis", "Whether active heavy session tracking uses distributed Redis ZSET backing (1=redis, 0=memory).", heavyStoreRedisVal)
 
 	return b.String()
 }
@@ -1309,6 +1800,7 @@ func (c *openAISessionContinuityCoordinator) snapshot(
 		HeavySessionTTLSeconds:   cfg.HeavySessionTTLSeconds,
 		HeavyInputBytesThreshold: cfg.HeavyInputBytesThreshold,
 		HeavyToolsThreshold:      cfg.HeavyToolsThreshold,
+		HeavySessionStoreBackend: openAIHeavySessionStoreBackendMemory,
 	}
 	if c == nil {
 		return snap
@@ -1359,6 +1851,9 @@ func (c *openAISessionContinuityCoordinator) snapshot(
 	snap.HeavyRequestsTotal = c.heavyRequestsTotal.Load()
 	snap.LightRequestsTotal = c.lightRequestsTotal.Load()
 	snap.TrackedHeavyAccounts, snap.ActiveHeavySessions = c.tracker.SnapshotActiveCounts(now)
+	if c.tracker != nil && c.tracker.hasDistributedStore() {
+		snap.HeavySessionStoreBackend = openAIHeavySessionStoreBackendRedis
+	}
 
 	return snap
 }
@@ -1372,7 +1867,21 @@ func (s *OpenAIGatewayService) continuityCoordinator() *openAISessionContinuityC
 			s.openaiContinuity = newOpenAISessionContinuityCoordinator()
 		}
 	})
+	if s.cache != nil {
+		if store, ok := s.cache.(GatewayActiveHeavySessionStore); ok && store != nil {
+			s.openaiContinuity.tracker.attachDistributedStore(store)
+		}
+	}
 	return s.openaiContinuity
+}
+
+func (s *OpenAIGatewayService) waitHeavySessionPersistForTest() {
+	if s == nil {
+		return
+	}
+	if coord := s.continuityCoordinator(); coord != nil && coord.tracker != nil {
+		coord.tracker.waitHeavySessionPersistForTest()
+	}
 }
 
 func (s *OpenAIGatewayService) openAISessionContinuityConfig() config.GatewayOpenAISessionContinuityConfig {

@@ -209,6 +209,7 @@ func (c *gatewayCache) CompareAndDeleteOpenAIResponsesSessionWindow(ctx context.
 var _ service.OpenAIWSSessionPreemptionCache = (*gatewayCache)(nil)
 var _ service.GatewayStickySessionCompareCache = (*gatewayCache)(nil)
 var _ service.OpenAIEncryptedContentOwnerCache = (*gatewayCache)(nil)
+var _ service.GatewayActiveHeavySessionStore = (*gatewayCache)(nil)
 
 const (
 	grokVideoPendingBillingPrefix = "grok_video_pending:"
@@ -620,7 +621,7 @@ const (
 	openAIEncryptedContentOwnerPrefix       = "openai:enc_owner:"
 	openAIEncryptedContentOwnerBatchSize    = 64
 	openAIEncryptedContentOwnerMaxDigests   = 512
-	openAIEncryptedContentOwnerDefaultTTL   = 2 * time.Hour
+	openAIEncryptedContentOwnerDefaultTTL   = 24 * time.Hour
 	openAIEncryptedContentOwnerWriteTimeout = 2 * time.Second
 	openAIEncryptedContentOwnerReadTimeout  = 500 * time.Millisecond
 )
@@ -766,6 +767,251 @@ func (c *gatewayCache) GetEncryptedContentOwners(ctx context.Context, digests []
 				result = make(map[string]int64, len(normalized))
 			}
 			result[chunk[i]] = ownerID
+		}
+	}
+	return result, nil
+}
+
+const (
+	openAIHeavySessionsPrefix              = "openai:heavy_sessions:"
+	openAIHeavySessionOwnerPrefix          = "openai:heavy_session_owner:"
+	openAIHeavySessionsMaxPerAccount       = 64
+	openAIHeavySessionsTTLBufferMs         = int64(60 * 1000)
+	openAIHeavySessionsWriteTimeout        = 1 * time.Second
+	openAIHeavySessionsReadTimeout         = 150 * time.Millisecond
+	openAIHeavySessionsBatchSize           = 64
+	openAIHeavySessionsMaxAccountsPerBatch = 512
+)
+
+func buildOpenAIHeavySessionsKey(accountID int64) string {
+	return openAIHeavySessionsPrefix + strconv.FormatInt(accountID, 10)
+}
+
+func buildOpenAIHeavySessionOwnerKey(sessionHash string) string {
+	return openAIHeavySessionOwnerPrefix + sessionHash
+}
+
+// touchActiveHeavySessionScript 原子更新账号活跃重会话 ZSET 与反向归属键：
+//  1. 若反向键存在且指向其他旧账号，先从旧账号 ZSET 原子移除 sessionHash（跨副本释放旧槽位）；
+//  2. 清理目标 ZSET 中已过期项（<= nowMs），写入/刷新 sessionHash 的过期时间戳（expireMs）；
+//  3. 若 ZCARD > maxPerAccount，按分值由低到高截断保留最新 maxPerAccount 条防异常膨胀；
+//  4. 延长目标 ZSET 过期时间至至少 keyTTLMs（ttlMs + 60s），并刷新反向归属键。
+var touchActiveHeavySessionScript = redis.NewScript(`
+local targetKey = KEYS[1]
+local ownerKey = KEYS[2]
+local accountID = ARGV[1]
+local sessionHash = ARGV[2]
+local nowMs = ARGV[3]
+local expireMs = ARGV[4]
+local keyTTLMs = tonumber(ARGV[5])
+local zsetPrefix = ARGV[6]
+local maxPerAccount = tonumber(ARGV[7])
+
+local prevAccountID = redis.call('GET', ownerKey)
+if prevAccountID ~= false and prevAccountID ~= '' and prevAccountID ~= accountID then
+  redis.call('ZREM', zsetPrefix .. prevAccountID, sessionHash)
+end
+
+redis.call('ZREMRANGEBYSCORE', targetKey, '-inf', nowMs)
+redis.call('ZADD', targetKey, expireMs, sessionHash)
+
+local card = redis.call('ZCARD', targetKey)
+if card > maxPerAccount then
+  redis.call('ZREMRANGEBYRANK', targetKey, 0, card - maxPerAccount - 1)
+end
+
+local curTTL = redis.call('PTTL', targetKey)
+if curTTL < keyTTLMs then
+  redis.call('PEXPIRE', targetKey, keyTTLMs)
+end
+redis.call('SET', ownerKey, accountID, 'PX', keyTTLMs)
+return 1
+`)
+
+// releaseActiveHeavySessionScript 原子释放指定账号的重会话槽位，仅在反向归属键仍指向
+// accountID 时才删除反向键，防止并发切号时误删新号归属。
+var releaseActiveHeavySessionScript = redis.NewScript(`
+local zsetKey = KEYS[1]
+local ownerKey = KEYS[2]
+local accountID = ARGV[1]
+local sessionHash = ARGV[2]
+
+redis.call('ZREM', zsetKey, sessionHash)
+local currentOwner = redis.call('GET', ownerKey)
+if currentOwner == accountID then
+  redis.call('DEL', ownerKey)
+end
+return 1
+`)
+
+func normalizeHeavySessionAccountIDs(accountIDs []int64) []int64 {
+	if len(accountIDs) == 0 {
+		return nil
+	}
+	limit := len(accountIDs)
+	if limit > openAIHeavySessionsMaxAccountsPerBatch {
+		limit = openAIHeavySessionsMaxAccountsPerBatch
+	}
+	seen := make(map[int64]struct{}, limit)
+	out := make([]int64, 0, limit)
+	for _, id := range accountIDs {
+		if id <= 0 {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+		if len(out) >= openAIHeavySessionsMaxAccountsPerBatch {
+			break
+		}
+	}
+	return out
+}
+
+func (c *gatewayCache) TouchActiveHeavySession(ctx context.Context, accountID int64, sessionHash string, ttl time.Duration, now time.Time) error {
+	if c == nil || c.rdb == nil {
+		return errors.New("gateway cache unavailable")
+	}
+	sessionHash = strings.TrimSpace(sessionHash)
+	if accountID <= 0 || sessionHash == "" || ttl <= 0 {
+		return nil
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	// 无条件封顶写超时（1s），避免长请求 deadline 绕过保护。
+	ctx, cancel := context.WithTimeout(ctx, openAIHeavySessionsWriteTimeout)
+	defer cancel()
+
+	nowMs := now.UnixMilli()
+	ttlMs := ttl.Milliseconds()
+	if ttlMs <= 0 {
+		ttlMs = 1
+	}
+	expireMs := now.Add(ttl).UnixMilli()
+	if expireMs <= nowMs {
+		expireMs = nowMs + 1
+	}
+	keyTTLMs := ttlMs + openAIHeavySessionsTTLBufferMs
+
+	return touchActiveHeavySessionScript.Run(
+		ctx,
+		c.rdb,
+		[]string{
+			buildOpenAIHeavySessionsKey(accountID),
+			buildOpenAIHeavySessionOwnerKey(sessionHash),
+		},
+		strconv.FormatInt(accountID, 10),
+		sessionHash,
+		strconv.FormatInt(nowMs, 10),
+		strconv.FormatInt(expireMs, 10),
+		strconv.FormatInt(keyTTLMs, 10),
+		openAIHeavySessionsPrefix,
+		strconv.Itoa(openAIHeavySessionsMaxPerAccount),
+	).Err()
+}
+
+func (c *gatewayCache) ReleaseActiveHeavySession(ctx context.Context, accountID int64, sessionHash string) error {
+	if c == nil || c.rdb == nil {
+		return errors.New("gateway cache unavailable")
+	}
+	sessionHash = strings.TrimSpace(sessionHash)
+	if accountID <= 0 || sessionHash == "" {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	// 无条件封顶写超时（1s），避免长请求 deadline 绕过保护。
+	ctx, cancel := context.WithTimeout(ctx, openAIHeavySessionsWriteTimeout)
+	defer cancel()
+
+	return releaseActiveHeavySessionScript.Run(
+		ctx,
+		c.rdb,
+		[]string{
+			buildOpenAIHeavySessionsKey(accountID),
+			buildOpenAIHeavySessionOwnerKey(sessionHash),
+		},
+		strconv.FormatInt(accountID, 10),
+		sessionHash,
+	).Err()
+}
+
+func (c *gatewayCache) BatchCountActiveHeavySessionsExcluding(
+	ctx context.Context,
+	accountIDs []int64,
+	selfSessionHash string,
+	now time.Time,
+) (map[int64]int, error) {
+	if c == nil || c.rdb == nil {
+		return nil, errors.New("gateway cache unavailable")
+	}
+	normalized := normalizeHeavySessionAccountIDs(accountIDs)
+	if len(normalized) == 0 {
+		return nil, nil
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	// 无条件封顶读超时（150ms），Redis 抖动时快速 Fail-Open 回退 L1 内存，绝不拖慢选号热路径。
+	ctx, cancel := context.WithTimeout(ctx, openAIHeavySessionsReadTimeout)
+	defer cancel()
+
+	self := strings.TrimSpace(selfSessionHash)
+	nowMs := now.UnixMilli()
+	minScore := "(" + strconv.FormatInt(nowMs, 10)
+	nowMsFloat := float64(nowMs)
+
+	result := make(map[int64]int, len(normalized))
+	for start := 0; start < len(normalized); start += openAIHeavySessionsBatchSize {
+		end := start + openAIHeavySessionsBatchSize
+		if end > len(normalized) {
+			end = len(normalized)
+		}
+		chunk := normalized[start:end]
+
+		pipe := c.rdb.Pipeline()
+		countCmds := make([]*redis.IntCmd, len(chunk))
+		var scoreCmds []*redis.FloatCmd
+		if self != "" {
+			scoreCmds = make([]*redis.FloatCmd, len(chunk))
+		}
+		for i, accID := range chunk {
+			key := buildOpenAIHeavySessionsKey(accID)
+			countCmds[i] = pipe.ZCount(ctx, key, minScore, "+inf")
+			if self != "" {
+				scoreCmds[i] = pipe.ZScore(ctx, key, self)
+			}
+		}
+
+		_, execErr := pipe.Exec(ctx)
+		if execErr != nil && !errors.Is(execErr, redis.Nil) {
+			return nil, execErr
+		}
+		for i, accID := range chunk {
+			count, err := countCmds[i].Result()
+			if err != nil {
+				return nil, err
+			}
+			if self != "" {
+				score, scoreErr := scoreCmds[i].Result()
+				if scoreErr != nil && !errors.Is(scoreErr, redis.Nil) {
+					return nil, scoreErr
+				}
+				if scoreErr == nil && score > nowMsFloat && count > 0 {
+					count--
+				}
+			}
+			result[accID] = int(count)
 		}
 	}
 	return result, nil

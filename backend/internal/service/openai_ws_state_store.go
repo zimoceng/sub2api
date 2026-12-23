@@ -12,15 +12,15 @@ import (
 )
 
 const (
-	openAIWSResponseAccountCachePrefix      = "openai:response:"
-	openAIHTTPResponseOwnerUserPrefix       = "openai:http-response-owner:user:"
-	openAIHTTPResponseOwnerKeyPrefix        = "openai:http-response-owner:key:"
-	openAIWSStateStoreCleanupInterval       = time.Minute
-	openAIWSStateStoreCleanupMaxPerMap      = 512
-	openAIWSStateStoreMaxEntriesPerMap      = 65536
-	openAIWSStateStoreRedisTimeout          = 3 * time.Second
-	openAIEncryptedContentOwnerDefaultTTL      = 2 * time.Hour
-	openAIEncryptedContentOwnerBackfillTTL     = 30 * time.Minute
+	openAIWSResponseAccountCachePrefix         = "openai:response:"
+	openAIHTTPResponseOwnerUserPrefix          = "openai:http-response-owner:user:"
+	openAIHTTPResponseOwnerKeyPrefix           = "openai:http-response-owner:key:"
+	openAIWSStateStoreCleanupInterval          = time.Minute
+	openAIWSStateStoreCleanupMaxPerMap         = 512
+	openAIWSStateStoreMaxEntriesPerMap         = 65536
+	openAIWSStateStoreRedisTimeout             = 3 * time.Second
+	openAIEncryptedContentOwnerDefaultTTL      = 24 * time.Hour
+	openAIEncryptedContentOwnerL1BackfillTTL   = 2 * time.Hour
 	openAIEncryptedContentOwnerWriteTimeout    = 2 * time.Second
 	openAIEncryptedContentOwnerReadTimeout     = 500 * time.Millisecond
 	openAIEncryptedContentOwnerMaxDigests      = 512
@@ -647,7 +647,7 @@ func (s *defaultOpenAIWSStateStore) GetEncryptedContentOwners(ctx context.Contex
 		return result
 	}
 
-	backfillExpiry := time.Now().Add(openAIEncryptedContentOwnerBackfillTTL)
+	backfillExpiry := time.Now().Add(openAIEncryptedContentOwnerL1BackfillTTL)
 	s.encryptedContentOwnersMu.Lock()
 	if s.encryptedContentOwners == nil {
 		s.encryptedContentOwners = make(map[string]openAIEncryptedContentOwnerBinding, len(remoteOwners))

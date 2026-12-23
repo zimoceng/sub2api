@@ -323,6 +323,7 @@ type stubEncryptedContentOwnerGatewayCache struct {
 	bindCalls      int
 	getCalls       int
 	lastBindArgs   []string
+	lastBindTTL    time.Duration
 	lastGetArgs    []string
 	lastBindCtxErr error
 	lastBindDelta  time.Duration
@@ -339,7 +340,7 @@ func newStubEncryptedContentOwnerGatewayCache() *stubEncryptedContentOwnerGatewa
 	}
 }
 
-func (c *stubEncryptedContentOwnerGatewayCache) BindEncryptedContentOwners(ctx context.Context, digests []string, ownerAccountID int64, _ time.Duration) error {
+func (c *stubEncryptedContentOwnerGatewayCache) BindEncryptedContentOwners(ctx context.Context, digests []string, ownerAccountID int64, ttl time.Duration) error {
 	c.mu.Lock()
 	delay := c.bindDelay
 	c.mu.Unlock()
@@ -359,6 +360,7 @@ func (c *stubEncryptedContentOwnerGatewayCache) BindEncryptedContentOwners(ctx c
 	defer c.mu.Unlock()
 	c.bindCalls++
 	c.lastBindArgs = append([]string(nil), digests...)
+	c.lastBindTTL = ttl
 	c.lastBindCtxErr = ctx.Err()
 	if deadline, ok := ctx.Deadline(); ok {
 		c.lastBindDelta = time.Until(deadline)
@@ -610,4 +612,49 @@ func TestOpenAIWSStateStore_EncryptedContentOwners_MultiChunk80PlusDigests(t *te
 	for i, d := range digests {
 		require.Equal(t, int64(505), owners[d], "digest index %d (%s) must be resolved on cold replica", i, d)
 	}
+}
+
+func TestOpenAIWSStateStore_EncryptedContentOwners_DefaultTTL24hAndL1Backfill2h(t *testing.T) {
+	require.Equal(t, 24*time.Hour, openAIEncryptedContentOwnerDefaultTTL)
+	require.Equal(t, 2*time.Hour, openAIEncryptedContentOwnerL1BackfillTTL)
+
+	sharedCache := newStubEncryptedContentOwnerGatewayCache()
+	writerRaw := NewOpenAIWSStateStore(sharedCache)
+	writer, ok := writerRaw.(*defaultOpenAIWSStateStore)
+	require.True(t, ok)
+
+	// ttl <= 0 must default to 24h in both L1 and Redis write.
+	beforeWrite := time.Now()
+	writer.BindEncryptedContentOwners(context.Background(), []string{"d_24h"}, 707, 0)
+	waitOpenAIWSStateStoreEncryptedOwnerPersistForTest(writerRaw)
+
+	sharedCache.mu.Lock()
+	require.Equal(t, 24*time.Hour, sharedCache.lastBindTTL)
+	sharedCache.mu.Unlock()
+
+	writer.encryptedContentOwnersMu.RLock()
+	l1Binding, exists := writer.encryptedContentOwners["d_24h"]
+	writer.encryptedContentOwnersMu.RUnlock()
+	require.True(t, exists)
+	require.Equal(t, int64(707), l1Binding.ownerAccountID)
+	l1Remaining := l1Binding.expiresAt.Sub(beforeWrite)
+	require.Greater(t, l1Remaining, 23*time.Hour+55*time.Minute)
+	require.LessOrEqual(t, l1Remaining, 24*time.Hour+5*time.Second)
+
+	// Cold replica回源命中 Redis 后回填 L1 的 TTL 应为 2h。
+	readerRaw := NewOpenAIWSStateStore(sharedCache)
+	reader, ok := readerRaw.(*defaultOpenAIWSStateStore)
+	require.True(t, ok)
+
+	beforeRead := time.Now()
+	owners := reader.GetEncryptedContentOwners(context.Background(), []string{"d_24h"})
+	require.Equal(t, map[string]int64{"d_24h": 707}, owners)
+
+	reader.encryptedContentOwnersMu.RLock()
+	backfillBinding, exists := reader.encryptedContentOwners["d_24h"]
+	reader.encryptedContentOwnersMu.RUnlock()
+	require.True(t, exists)
+	backfillRemaining := backfillBinding.expiresAt.Sub(beforeRead)
+	require.Greater(t, backfillRemaining, 115*time.Minute)
+	require.LessOrEqual(t, backfillRemaining, 2*time.Hour+5*time.Second)
 }

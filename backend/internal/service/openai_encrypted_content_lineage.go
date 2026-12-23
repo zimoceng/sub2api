@@ -66,7 +66,7 @@ func openAIEncryptedContentOwnerID(account *Account) int64 {
 }
 
 // openAIEncryptedContentOwnerTTL 返回密文归属记录的默认 TTL：
-// 取 max(s.openAIWSSessionStickyTTL(), 2h)。
+// 取 max(s.openAIWSSessionStickyTTL(), 24h)，彻底避免超 2h 马拉松会话因归属过期撞 400。
 func (s *OpenAIGatewayService) openAIEncryptedContentOwnerTTL() time.Duration {
 	ttl := s.openAIWSSessionStickyTTL()
 	if ttl < openAIEncryptedContentOwnerDefaultTTL {

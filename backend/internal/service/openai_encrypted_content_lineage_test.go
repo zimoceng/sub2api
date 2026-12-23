@@ -322,6 +322,26 @@ func TestOpenAIEncryptedContentOwnerID_ShadowAndPlatform(t *testing.T) {
 	require.Equal(t, int64(201), openAIEncryptedContentOwnerID(&Account{ID: 201, Platform: PlatformOpenAI, Type: AccountTypeOAuth, ParentAccountID: &zeroID}))
 }
 
+func TestOpenAIEncryptedContentOwnerTTL_AtLeast24h(t *testing.T) {
+	t.Parallel()
+
+	// Default config (stickyTTL = 1h < 24h) must clamp up to 24h.
+	defaultSvc := &OpenAIGatewayService{}
+	require.Equal(t, 24*time.Hour, defaultSvc.openAIEncryptedContentOwnerTTL())
+
+	// Short explicit stickyTTL (e.g. 2h) must still clamp up to 24h.
+	shortCfg := &config.Config{}
+	shortCfg.Gateway.OpenAIWS.StickySessionTTLSeconds = int((2 * time.Hour).Seconds())
+	shortSvc := &OpenAIGatewayService{cfg: shortCfg}
+	require.Equal(t, 24*time.Hour, shortSvc.openAIEncryptedContentOwnerTTL())
+
+	// Longer stickyTTL (e.g. 48h) must be preserved via max(stickyTTL, 24h).
+	longCfg := &config.Config{}
+	longCfg.Gateway.OpenAIWS.StickySessionTTLSeconds = int((48 * time.Hour).Seconds())
+	longSvc := &OpenAIGatewayService{cfg: longCfg}
+	require.Equal(t, 48*time.Hour, longSvc.openAIEncryptedContentOwnerTTL())
+}
+
 func TestCollectOpenAIResponseEncryptedContentDigestsRaw_AllShapes(t *testing.T) {
 	t.Parallel()
 
