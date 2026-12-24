@@ -902,8 +902,8 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		cancelDial()
 		if err == nil {
 			recordOpenAIWSUpstreamMessageLimit(account.ID, handshakeHeaders)
-			if extractOpenAICodexTurnState(handshakeHeaders) != "" {
-				s.noteOpenAICodexTurnStateProvenance(c, account)
+			if state := extractOpenAICodexTurnState(handshakeHeaders); state != "" {
+				s.noteOpenAICodexTurnStateProvenance(c, account, state)
 			}
 			break
 		}

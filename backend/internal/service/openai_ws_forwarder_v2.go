@@ -327,10 +327,30 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		if stateStore != nil && sessionHash != "" {
 			stateStore.BindSessionTurnState(groupID, account.ID, sessionHash, handshakeTurnState, s.openAIWSSessionStickyTTL())
 		}
-		if c != nil {
-			c.Header(http.CanonicalHeaderKey(openAIWSTurnStateHeader), handshakeTurnState)
+	}
+	// 暂存 handshakeTurnState：禁止在 prewarm / WriteJSON / 首个下游事件写出前
+	// 提前写响应头或记录 L1/Redis 溯源，否则 failover 换号会污染响应头与溯源表。
+	pendingTurnState := handshakeTurnState
+	turnStateCommitted := false
+	prepareDownstreamTurnStateHeader := func() {
+		if c == nil || c.Writer == nil || c.Writer.Written() {
+			return
 		}
-		s.noteOpenAICodexTurnStateProvenance(c, account)
+		canonical := http.CanonicalHeaderKey(openAIWSTurnStateHeader)
+		if pendingTurnState != "" {
+			c.Writer.Header().Set(canonical, pendingTurnState)
+		} else {
+			c.Writer.Header().Del(canonical)
+		}
+	}
+	commitDownstreamTurnStateProvenance := func() {
+		if turnStateCommitted {
+			return
+		}
+		turnStateCommitted = true
+		if pendingTurnState != "" {
+			s.noteOpenAICodexTurnStateProvenance(c, account, pendingTurnState)
+		}
 	}
 
 	if err := s.performOpenAIWSGeneratePrewarm(
@@ -489,12 +509,19 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		frame = append(frame, "data: "...)
 		frame = append(frame, message...)
 		frame = append(frame, '\n', '\n')
+		if !wroteDownstream {
+			prepareDownstreamTurnStateHeader()
+		}
 		_, wErr := c.Writer.Write(frame)
 		if wErr == nil {
 			wroteDownstream = true
+			commitDownstreamTurnStateProvenance()
 			pendingFlushEvents++
 			flushStreamWriter(forceFlush)
 			return
+		}
+		if !wroteDownstream && c != nil && c.Writer != nil && !c.Writer.Written() {
+			c.Writer.Header().Del(http.CanonicalHeaderKey(openAIWSTurnStateHeader))
 		}
 		markClientDisconnected("downstream_write_error")
 		logger.LegacyPrintf("service.openai_gateway", "[OpenAI WS Mode] client disconnected, continue draining upstream: account=%d", account.ID)
@@ -739,12 +766,17 @@ readLoop:
 				emitStreamMessage(message, true)
 			}
 			if !reqStream {
+				prepareDownstreamTurnStateHeader()
 				c.JSON(statusCode, gin.H{
 					"error": gin.H{
 						"type":    "upstream_error",
 						"message": errMsg,
 					},
 				})
+				if c != nil && c.Writer != nil && c.Writer.Written() {
+					wroteDownstream = true
+					commitDownstreamTurnStateProvenance()
+				}
 			}
 			return nil, fmt.Errorf("openai ws error event: %s", errMsg)
 		}
@@ -824,7 +856,12 @@ readLoop:
 			responseID = strings.TrimSpace(gjson.GetBytes(finalResponse, "id").String())
 		}
 
+		prepareDownstreamTurnStateHeader()
 		c.Data(http.StatusOK, "application/json", stripOpenAISafetyReviewDetailsFromFailedResponseForClient(finalResponse))
+		if c != nil && c.Writer != nil && c.Writer.Written() {
+			wroteDownstream = true
+			commitDownstreamTurnStateProvenance()
+		}
 	} else {
 		flushStreamWriter(true)
 	}

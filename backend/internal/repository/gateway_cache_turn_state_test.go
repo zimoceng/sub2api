@@ -112,6 +112,25 @@ func TestGatewayCacheTurnStateOrigin_RoundTripTTLDeleteAndHashKey(t *testing.T) 
 	require.NoError(t, err)
 	require.Zero(t, gotDeleted)
 
+	// Orthogonal content-addressed originKeys under the same session seed never overwrite each other.
+	blobADigest := sha256.Sum256([]byte("blob_A"))
+	blobBDigest := sha256.Sum256([]byte("blob_B"))
+	originKeyA := "42\x00shared-sess\x00" + hex.EncodeToString(blobADigest[:])
+	originKeyB := "42\x00shared-sess\x00" + hex.EncodeToString(blobBDigest[:])
+	require.NoError(t, cache.BindCodexTurnStateOrigin(ctx, originKeyA, 1001, 5*time.Minute))
+	require.NoError(t, cache.BindCodexTurnStateOrigin(ctx, originKeyB, 2002, 5*time.Minute))
+	gotA, err := cache.GetCodexTurnStateOrigin(ctx, originKeyA)
+	require.NoError(t, err)
+	require.Equal(t, int64(1001), gotA)
+	gotB, err := cache.GetCodexTurnStateOrigin(ctx, originKeyB)
+	require.NoError(t, err)
+	require.Equal(t, int64(2002), gotB)
+	for _, k := range mr.Keys() {
+		require.NotContains(t, k, "shared-sess", "Redis key must never expose plaintext session ID")
+		require.NotContains(t, k, "blob_A", "Redis key must never expose plaintext turn_state")
+		require.NotContains(t, k, "blob_B", "Redis key must never expose plaintext turn_state")
+	}
+
 	// Defensive parsing for corrupt / non-positive Redis values.
 	for _, bad := range []string{"0", "-9", "not-a-number"} {
 		badSeed := "42\x00bad-" + bad

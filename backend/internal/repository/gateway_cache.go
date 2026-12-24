@@ -1130,17 +1130,17 @@ const (
 	openAICodexTurnStateOriginDeleteTimeout = 1 * time.Second
 )
 
-func buildOpenAICodexTurnStateOriginKey(seed string) string {
-	sum := sha256.Sum256([]byte(seed))
+func buildOpenAICodexTurnStateOriginKey(originKey string) string {
+	sum := sha256.Sum256([]byte(originKey))
 	return openAICodexTurnStateOriginPrefix + hex.EncodeToString(sum[:])
 }
 
-func (c *gatewayCache) BindCodexTurnStateOrigin(ctx context.Context, seed string, accountID int64, ttl time.Duration) error {
+func (c *gatewayCache) BindCodexTurnStateOrigin(ctx context.Context, originKey string, accountID int64, ttl time.Duration) error {
 	if c == nil || c.rdb == nil {
 		return errors.New("gateway cache unavailable")
 	}
-	seed = strings.TrimSpace(seed)
-	if seed == "" || accountID <= 0 {
+	originKey = strings.TrimSpace(originKey)
+	if originKey == "" || accountID <= 0 {
 		return nil
 	}
 	if ttl <= 0 {
@@ -1153,15 +1153,15 @@ func (c *gatewayCache) BindCodexTurnStateOrigin(ctx context.Context, seed string
 	ctx, cancel := context.WithTimeout(ctx, openAICodexTurnStateOriginWriteTimeout)
 	defer cancel()
 
-	return c.rdb.Set(ctx, buildOpenAICodexTurnStateOriginKey(seed), accountID, ttl).Err()
+	return c.rdb.Set(ctx, buildOpenAICodexTurnStateOriginKey(originKey), accountID, ttl).Err()
 }
 
-func (c *gatewayCache) GetCodexTurnStateOrigin(ctx context.Context, seed string) (int64, error) {
+func (c *gatewayCache) GetCodexTurnStateOrigin(ctx context.Context, originKey string) (int64, error) {
 	if c == nil || c.rdb == nil {
 		return 0, errors.New("gateway cache unavailable")
 	}
-	seed = strings.TrimSpace(seed)
-	if seed == "" {
+	originKey = strings.TrimSpace(originKey)
+	if originKey == "" {
 		return 0, nil
 	}
 	if ctx == nil {
@@ -1171,7 +1171,7 @@ func (c *gatewayCache) GetCodexTurnStateOrigin(ctx context.Context, seed string)
 	ctx, cancel := context.WithTimeout(ctx, openAICodexTurnStateOriginReadTimeout)
 	defer cancel()
 
-	raw, err := c.rdb.Get(ctx, buildOpenAICodexTurnStateOriginKey(seed)).Result()
+	raw, err := c.rdb.Get(ctx, buildOpenAICodexTurnStateOriginKey(originKey)).Result()
 	if err != nil {
 		if errors.Is(err, redis.Nil) {
 			return 0, nil
@@ -1185,12 +1185,12 @@ func (c *gatewayCache) GetCodexTurnStateOrigin(ctx context.Context, seed string)
 	return accountID, nil
 }
 
-func (c *gatewayCache) DeleteCodexTurnStateOrigin(ctx context.Context, seed string) error {
+func (c *gatewayCache) DeleteCodexTurnStateOrigin(ctx context.Context, originKey string) error {
 	if c == nil || c.rdb == nil {
 		return errors.New("gateway cache unavailable")
 	}
-	seed = strings.TrimSpace(seed)
-	if seed == "" {
+	originKey = strings.TrimSpace(originKey)
+	if originKey == "" {
 		return nil
 	}
 	if ctx == nil {
@@ -1200,5 +1200,5 @@ func (c *gatewayCache) DeleteCodexTurnStateOrigin(ctx context.Context, seed stri
 	ctx, cancel := context.WithTimeout(ctx, openAICodexTurnStateOriginDeleteTimeout)
 	defer cancel()
 
-	return c.rdb.Del(ctx, buildOpenAICodexTurnStateOriginKey(seed)).Err()
+	return c.rdb.Del(ctx, buildOpenAICodexTurnStateOriginKey(originKey)).Err()
 }
