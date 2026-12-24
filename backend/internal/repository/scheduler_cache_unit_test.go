@@ -499,6 +499,50 @@ func TestBuildSchedulerMetadataAccount_KeepsQuotaAutoPauseFields(t *testing.T) {
 	require.Equal(t, false, got.Extra["auto_pause_7d_disabled"])
 }
 
+func TestSchedulerMetadataAccount_OpenAIPerWindowThresholdRoundTripMatchesDB(t *testing.T) {
+	now := time.Date(2026, 6, 3, 12, 0, 0, 0, time.UTC)
+	fiveHourReset := now.Add(2 * time.Hour)
+	sevenDayReset := now.Add(5 * 24 * time.Hour)
+
+	account := service.Account{
+		ID:          89,
+		Platform:    service.PlatformOpenAI,
+		Type:        service.AccountTypeOAuth,
+		Status:      service.StatusActive,
+		Schedulable: true,
+		Extra: map[string]any{
+			"codex_usage_updated_at":  now.Add(-time.Minute).Format(time.RFC3339),
+			"codex_5h_used_percent":   30.0,
+			"codex_5h_reset_at":       fiveHourReset.Format(time.RFC3339),
+			"codex_7d_used_percent":   68.0,
+			"codex_7d_reset_at":       sevenDayReset.Format(time.RFC3339),
+			"auto_pause_5h_threshold": 0.65,
+			"auto_pause_7d_threshold": 0.85,
+			"auto_pause_5h_disabled":  false,
+			"auto_pause_7d_disabled":  false,
+		},
+	}
+
+	_, metaPayload, err := marshalSchedulerCacheAccount(account)
+	require.NoError(t, err)
+	var projected service.Account
+	require.NoError(t, json.Unmarshal(metaPayload, &projected))
+
+	globalThresholds := map[string]int{service.PlatformOpenAI: 65}
+	require.False(t, service.EvaluateAccountSchedulingThreshold(&projected, globalThresholds, now).ShouldPause,
+		"projected metadata must retain auto_pause_7d_threshold=0.85 so 7d=68% is not falsely locked under global 65")
+
+	account.Extra["codex_7d_used_percent"] = 85.0
+	_, metaPayload, err = marshalSchedulerCacheAccount(account)
+	require.NoError(t, err)
+	projected = service.Account{}
+	require.NoError(t, json.Unmarshal(metaPayload, &projected))
+	decision := service.EvaluateAccountSchedulingThreshold(&projected, globalThresholds, now)
+	require.True(t, decision.ShouldPause)
+	require.Equal(t, "7d", decision.Window)
+	require.Equal(t, 85, decision.ThresholdPercent)
+}
+
 // 候选过滤读的是 Redis 元数据投影；自动用卡的开关、阈值和卡状态缺失时，
 // 卡可用的 OpenAI 号会在暂停阈值处被一刀切停调，放行到用卡阈值的逻辑永远不生效。
 func TestSchedulerMetadataPayload_KeepsOpenAIAutoResetCreditFields(t *testing.T) {

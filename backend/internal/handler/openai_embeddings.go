@@ -121,6 +121,7 @@ func (h *OpenAIGatewayHandler) Embeddings(c *gin.Context) {
 	defer inflightDone()
 
 	profitVetoCount := 0
+	waitRecheckCount := 0
 	failedAccountIDs := make(map[int64]struct{})
 	var lastFailoverErr *service.UpstreamFailoverError
 	switchCount := 0
@@ -191,6 +192,13 @@ func (h *OpenAIGatewayHandler) Embeddings(c *gin.Context) {
 			// 利润终检否决：排除该账号重新选号；否决次数达上限则按无可用账号终止。
 			if !recordOpenAIProfitVeto(failedAccountIDs, account.ID, &profitVetoCount) {
 				h.handleOpenAIProfitVetoExhausted(c, streamStarted, reqLog, profitVetoCount)
+				return
+			}
+			continue
+		}
+		if slotResult == openAISlotAcquireAccountIneligible {
+			if !recordOpenAIWaitRecheckReject(failedAccountIDs, account.ID, &waitRecheckCount) {
+				h.handleOpenAIWaitRecheckExhausted(c, streamStarted, reqLog, waitRecheckCount)
 				return
 			}
 			continue

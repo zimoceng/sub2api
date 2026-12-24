@@ -20,10 +20,11 @@ type AccountSchedulingThresholdDecision struct {
 }
 
 type accountSchedulingThresholdCandidate struct {
-	window      string
-	scope       string
-	usedPercent float64
-	until       *time.Time
+	window           string
+	scope            string
+	usedPercent      float64
+	until            *time.Time
+	thresholdPercent int // optional per-window override (1..99); 0 falls back to default platform/account threshold
 }
 
 const accountSchedulingThresholdCredentialKey = "account_scheduling_threshold"
@@ -70,6 +71,9 @@ func EvaluateAccountSchedulingThreshold(account *Account, thresholds map[string]
 		return decision
 	}
 
+	if winner.thresholdPercent > 0 {
+		decision.ThresholdPercent = winner.thresholdPercent
+	}
 	decision.ShouldPause = true
 	decision.Window = winner.window
 	decision.Scope = winner.scope
@@ -269,6 +273,22 @@ func openAIThresholdCandidate(extra map[string]any, window string, now time.Time
 		return nil
 	}
 
+	if resolveAccountExtraBool(extra, "auto_pause_"+window+"_disabled") {
+		return nil
+	}
+
+	windowThresholdPercent := 0
+	if ratio, hasOverride := resolveOpenAIAutoPauseWindowThresholdRatio(extra, window); hasOverride {
+		pct := int(math.Round(ratio * 100))
+		if pct >= 100 {
+			return nil
+		}
+		if pct < 1 {
+			pct = 1
+		}
+		windowThresholdPercent = pct
+	}
+
 	usedPercent, ok := extra[usedPercentKey]
 	if !ok {
 		return nil
@@ -283,9 +303,10 @@ func openAIThresholdCandidate(extra map[string]any, window string, now time.Time
 		}
 	}
 	return &accountSchedulingThresholdCandidate{
-		window:      window,
-		usedPercent: schedulingPercentValue(usedPercent),
-		until:       until,
+		window:           window,
+		usedPercent:      schedulingPercentValue(usedPercent),
+		until:            until,
+		thresholdPercent: windowThresholdPercent,
 	}
 }
 
@@ -470,7 +491,14 @@ func candidateMatchesThreshold(candidate *accountSchedulingThresholdCandidate, t
 	if candidate == nil || candidate.until == nil || !candidate.until.After(now) {
 		return false
 	}
-	return candidate.usedPercent >= float64(threshold)
+	effectiveThreshold := threshold
+	if candidate.thresholdPercent > 0 {
+		effectiveThreshold = candidate.thresholdPercent
+	}
+	if effectiveThreshold >= 100 {
+		return false
+	}
+	return candidate.usedPercent >= float64(effectiveThreshold)
 }
 
 func utilizationAsPercent(raw any) float64 {

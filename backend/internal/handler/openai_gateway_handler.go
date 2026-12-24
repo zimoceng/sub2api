@@ -727,6 +727,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	switchCount := 0
 	firstOutputTimeoutSwitchCount := 0
 	profitVetoCount := 0
+	waitRecheckCount := 0
 	failedAccountIDs := make(map[int64]struct{})
 	sameAccountRetryCount := make(map[int64]int)
 	var lastFailoverErr *service.UpstreamFailoverError
@@ -1006,6 +1007,14 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			}
 			continue
 		}
+		if slotResult == openAISlotAcquireAccountIneligible {
+			// WaitPlan 排队唤醒终检发现账号已不可调度：排除该账号并按有界预算重选。
+			if !recordOpenAIWaitRecheckReject(failedAccountIDs, account.ID, &waitRecheckCount) {
+				h.handleOpenAIWaitRecheckExhausted(c, streamStarted, reqLog, waitRecheckCount)
+				return
+			}
+			continue
+		}
 		if slotResult != openAISlotAcquireOK {
 			return
 		}
@@ -1257,7 +1266,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		if result != nil {
 			// 排除 spark 影子:其 codex_* 仅由 QueryUsage(/wham/usage bengalfox)更新(外审第7轮 P1)。
 			if account.Type == service.AccountTypeOAuth && !account.IsShadow() {
-				h.gatewayService.UpdateCodexUsageSnapshotFromHeaders(c.Request.Context(), account.ID, result.ResponseHeaders)
+				h.gatewayService.UpdateCodexUsageSnapshotForAccountFromHeaders(c.Request.Context(), account, result.ResponseHeaders)
 			}
 			h.recordOpenAISessionContinuityCompletion(c.Request.Context(), account, scheduleDecision, result, true)
 			h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, forwardModel, requireCompact, result), openAIForwardSucceededForScheduling(result), result.FirstTokenMs)
@@ -1590,6 +1599,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 	maxAccountSwitches := h.maxAccountSwitches
 	switchCount := 0
 	profitVetoCount := 0
+	waitRecheckCount := 0
 	failedAccountIDs := make(map[int64]struct{})
 	sameAccountRetryCount := make(map[int64]int)
 	var lastFailoverErr *service.UpstreamFailoverError
@@ -1718,6 +1728,15 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 			// 否决次数达上限则直接终止，避免排队抢槽后才终检的延迟放大。
 			if !recordOpenAIProfitVeto(failedAccountIDs, account.ID, &profitVetoCount) {
 				h.handleOpenAIProfitVetoExhausted(c, streamStarted, reqLog, profitVetoCount)
+				return
+			}
+			continue
+		}
+		if slotResult == openAISlotAcquireAccountIneligible {
+			if !recordOpenAIWaitRecheckReject(failedAccountIDs, account.ID, &waitRecheckCount) {
+				reqLog.Warn("openai.wait_recheck_attempts_exhausted", zap.Int("wait_recheck_count", waitRecheckCount))
+				markOpsRoutingCapacityLimited(c)
+				h.anthropicStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", "No available accounts", streamStarted)
 				return
 			}
 			continue
@@ -2694,6 +2713,10 @@ const (
 	// 未写任何响应；调用方应经 recordOpenAIProfitVeto 把该账号加入本请求排除集
 	// 后重新选号，全池耗尽由下一轮选号返回标准 no available accounts。
 	openAISlotAcquireProfitVetoed
+	// openAISlotAcquireAccountIneligible：WaitPlan 排队唤醒后终检发现账号已不可调度
+	// （被停用/限流/超配额自动暂停/调度阈值锁定）。槽位已释放、未写任何响应；调用方
+	// 应经 recordOpenAIWaitRecheckReject 把该账号加入本请求排除集后按有界预算重选。
+	openAISlotAcquireAccountIneligible
 )
 
 // openAIWSTurnPricing 持有 WebSocket 连接内「当前 turn」的计费定价时刻。
@@ -2831,6 +2854,25 @@ func recordOpenAIProfitVeto(failedAccountIDs map[int64]struct{}, accountID int64
 	failedAccountIDs[accountID] = struct{}{}
 	*vetoCount++
 	return *vetoCount < maxProfitVetoAttempts
+}
+
+const maxOpenAIWaitRecheckAttempts = maxProfitVetoAttempts
+
+func recordOpenAIWaitRecheckReject(failedAccountIDs map[int64]struct{}, accountID int64, recheckCount *int) bool {
+	failedAccountIDs[accountID] = struct{}{}
+	*recheckCount++
+	return *recheckCount < maxOpenAIWaitRecheckAttempts
+}
+
+func (h *OpenAIGatewayHandler) handleOpenAIWaitRecheckExhausted(
+	c *gin.Context,
+	streamStarted bool,
+	reqLog *zap.Logger,
+	recheckCount int,
+) {
+	reqLog.Warn("openai.wait_recheck_attempts_exhausted", zap.Int("wait_recheck_count", recheckCount))
+	markOpsRoutingCapacityLimited(c)
+	h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", "No available accounts", streamStarted)
 }
 
 // handleOpenAIProfitVetoExhausted 在利润否决预算耗尽时写出错误响应。
@@ -2983,6 +3025,21 @@ func (h *OpenAIGatewayHandler) acquireOpenAIAccountSlot(
 
 	// Slot acquired: no longer waiting in queue.
 	releaseWait()
+	// WaitPlan 排队唤醒终检：排队期间账号可能已被关调度、限流、触达配额自动暂停
+	// 或调度阈值锁定，必须重查最新状态；不通过则立即释放槽位并通知外层排除重选。
+	if latestSched, ok, schedReason := h.gatewayService.RecheckOpenAIAccountSchedulableLatest(ctx, account); !ok {
+		if accountReleaseFunc != nil {
+			accountReleaseFunc()
+		}
+		reqLog.Info("openai.account_slot_wait_wakeup_ineligible",
+			zap.Int64("account_id", account.ID),
+			zap.String("reason", schedReason),
+		)
+		return nil, openAISlotAcquireAccountIneligible
+	} else if latestSched != nil {
+		account = latestSched
+		selection.Account = latestSched
+	}
 	// 分组利润控制：WaitPlan 排队成功后终检。排队期间账号倍率
 	// 可能上调，越线则释放槽位交由调用方排除重选，不绑定粘连。
 	latest, vetoed, reason := h.gatewayService.ProfitControlVetoLatest(ctx, account)
@@ -3764,6 +3821,14 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				}
 				turnPricing.freeze(turnAt)
 				if turn == 1 {
+					if _, schedOK, schedReason := h.gatewayService.RecheckOpenAIAccountSchedulableLatest(turnCtx, account); !schedOK {
+						releaseTurnSlots()
+						reqLog.Info("openai.websocket_turn_account_ineligible",
+							zap.Int("turn", turn),
+							zap.Int64("account_id", account.ID),
+							zap.String("reason", schedReason))
+						return service.NewOpenAIWSClientCloseError(coderws.StatusTryAgainLater, "account is no longer schedulable for this connection, please reconnect", nil)
+					}
 					return nil
 				}
 				// 防御式清理：避免异常路径下旧槽位覆盖导致泄漏。
@@ -3788,6 +3853,21 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 						userReleaseFunc()
 					}
 					return service.NewOpenAIWSClientCloseError(coderws.StatusTryAgainLater, "account is busy, please retry later", nil)
+				}
+				// 跨轮复用旧 account 对象前强制从 DB 复核账号可调度状态、配额自动暂停与调度阈值，
+				// 不通过则立刻释放刚抢占的账号与用户槽位并要求客户端重连换号。
+				if _, schedOK, schedReason := h.gatewayService.RecheckOpenAIAccountSchedulableLatest(turnCtx, account); !schedOK {
+					if accountReleaseFunc != nil {
+						accountReleaseFunc()
+					}
+					if userReleaseFunc != nil {
+						userReleaseFunc()
+					}
+					reqLog.Info("openai.websocket_turn_account_ineligible",
+						zap.Int("turn", turn),
+						zap.Int64("account_id", account.ID),
+						zap.String("reason", schedReason))
+					return service.NewOpenAIWSClientCloseError(coderws.StatusTryAgainLater, "account is no longer schedulable for this connection, please reconnect", nil)
 				}
 				currentUserRelease = wrapReleaseOnDone(ctx, userReleaseFunc)
 				currentAccountRelease = wrapReleaseOnDone(ctx, accountReleaseFunc)
@@ -3858,7 +3938,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				)
 				// 排除 spark 影子:其 codex_* 仅由 QueryUsage(/wham/usage bengalfox)更新(外审第7轮 P1)。
 				if account.Type == service.AccountTypeOAuth && !account.IsShadow() {
-					h.gatewayService.UpdateCodexUsageSnapshotFromHeaders(ctx, account.ID, result.ResponseHeaders)
+					h.gatewayService.UpdateCodexUsageSnapshotForAccountFromHeaders(ctx, account, result.ResponseHeaders)
 				}
 				scheduleModel := turnUpstreamModel
 				if scheduleModel == "" {

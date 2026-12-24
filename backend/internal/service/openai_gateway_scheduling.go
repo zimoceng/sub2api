@@ -6,8 +6,10 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -720,20 +722,54 @@ func resolveAccountExtraBool(extra map[string]any, key string) bool {
 	return false
 }
 
+// normalizeOpenAIAutoPauseThresholdRatio normalizes an OpenAI per-window quota
+// threshold value into a [0, 1] ratio. Values in (0, 1] are treated as ratios
+// (e.g. 0.65 -> 0.65) and values in (1, 100] are treated as percentages
+// (e.g. 65 -> 0.65). Non-positive, NaN, or Inf values return 0.
+func normalizeOpenAIAutoPauseThresholdRatio(raw float64) float64 {
+	if math.IsNaN(raw) || math.IsInf(raw, 0) || raw <= 0 {
+		return 0
+	}
+	if raw > 1 && raw <= 100 {
+		return clamp01(raw / 100.0)
+	}
+	return clamp01(raw)
+}
+
+// resolveOpenAIAutoPauseWindowThresholdRatio reads an explicit per-window
+// auto-pause threshold ("auto_pause_5h_threshold" / "auto_pause_7d_threshold")
+// from account.Extra and returns its normalized (0, 1] ratio.
+func resolveOpenAIAutoPauseWindowThresholdRatio(extra map[string]any, window string) (float64, bool) {
+	if len(extra) == 0 {
+		return 0, false
+	}
+	raw, ok := resolveAccountExtraNumber(extra, "auto_pause_"+window+"_threshold")
+	if !ok {
+		return 0, false
+	}
+	ratio := normalizeOpenAIAutoPauseThresholdRatio(raw)
+	if ratio <= 0 {
+		return 0, false
+	}
+	return ratio, true
+}
+
 func resolveOpenAIQuotaAutoPauseThresholds(ctx context.Context, account *Account) (float64, float64) {
-	threshold5h, _ := resolveAccountExtraNumber(account.Extra, "auto_pause_5h_threshold")
-	threshold7d, _ := resolveAccountExtraNumber(account.Extra, "auto_pause_7d_threshold")
-	threshold5h = clamp01(threshold5h)
-	threshold7d = clamp01(threshold7d)
+	var extra map[string]any
+	if account != nil {
+		extra = account.Extra
+	}
+	threshold5h, _ := resolveOpenAIAutoPauseWindowThresholdRatio(extra, "5h")
+	threshold7d, _ := resolveOpenAIAutoPauseWindowThresholdRatio(extra, "7d")
 	if threshold5h > 0 && threshold7d > 0 {
 		return threshold5h, threshold7d
 	}
 	settings := openAIQuotaAutoPauseSettingsFromContext(ctx)
 	if threshold5h <= 0 {
-		threshold5h = clamp01(settings.DefaultThreshold5h)
+		threshold5h = normalizeOpenAIAutoPauseThresholdRatio(settings.DefaultThreshold5h)
 	}
 	if threshold7d <= 0 {
-		threshold7d = clamp01(settings.DefaultThreshold7d)
+		threshold7d = normalizeOpenAIAutoPauseThresholdRatio(settings.DefaultThreshold7d)
 	}
 	return threshold5h, threshold7d
 }
@@ -1932,6 +1968,104 @@ func (s *OpenAIGatewayService) isOpenAIAccountBlockedBySchedulingThreshold(ctx c
 		return false
 	}
 	return s.rateLimitService.ApplyAccountSchedulingThreshold(ctx, account)
+}
+
+func sameOptionalInt64Ptr(a, b *int64) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return *a == *b
+}
+
+// RecheckOpenAIAccountSchedulableLatest re-reads the latest account state from DB
+// (falling back to schedulerSnapshot or selected when no repository is wired) and
+// verifies the account is still eligible to dispatch an upstream request:
+//   - IsSchedulable() (active, schedulable=true, not expired/overloaded/rate-limited/temp-unschedulable/quota-exceeded)
+//   - not in-memory runtime blocked
+//   - not auto-paused by quota (OpenAI 5h/7d or Grok)
+//   - not blocked by scheduling threshold (ApplyAccountSchedulingThreshold)
+//   - healthy parent account for spark shadow accounts
+//
+// Called after WaitPlan queue wakeup and on each WebSocket v2 BeforeTurn so an
+// account paused or over-quota while waiting/idle never sends a request upstream.
+func (s *OpenAIGatewayService) RecheckOpenAIAccountSchedulableLatest(ctx context.Context, selected *Account) (*Account, bool, string) {
+	if selected == nil {
+		return nil, false, "account_nil"
+	}
+	if s == nil {
+		if !selected.IsSchedulable() {
+			return nil, false, "not_schedulable"
+		}
+		return selected, true, ""
+	}
+	if s.isOpenAIAccountRuntimeBlocked(selected) {
+		return nil, false, "runtime_blocked"
+	}
+
+	latest := selected
+	if s.accountRepo != nil && selected.ID > 0 {
+		fresh, err := s.accountRepo.GetByID(ctx, selected.ID)
+		if err != nil {
+			if errors.Is(err, ErrAccountNotFound) {
+				return nil, false, "account_not_found"
+			}
+			slog.Warn("openai_latest_account_recheck_db_failed", "account_id", selected.ID, "error", err)
+			if s.schedulerSnapshot != nil {
+				if cached, cacheErr := s.schedulerSnapshot.GetAccount(ctx, selected.ID); cacheErr == nil && cached != nil {
+					latest = cached
+				}
+			}
+		} else if fresh == nil {
+			return nil, false, "account_not_found"
+		} else {
+			latest = fresh
+		}
+	} else if s.schedulerSnapshot != nil && selected.ID > 0 {
+		if cached, err := s.schedulerSnapshot.GetAccount(ctx, selected.ID); err == nil && cached != nil {
+			latest = cached
+		}
+	}
+
+	if latest != selected && latest.Proxy == nil && selected.Proxy != nil && sameOptionalInt64Ptr(latest.ProxyID, selected.ProxyID) {
+		cloned := *latest
+		cloned.Proxy = selected.Proxy
+		latest = &cloned
+	}
+
+	if !latest.IsSchedulable() {
+		return nil, false, "not_schedulable"
+	}
+	if s.isOpenAIAccountRuntimeBlocked(latest) {
+		return nil, false, "runtime_blocked"
+	}
+
+	evalCtx := s.withOpenAIQuotaAutoPauseContext(ctx)
+	if latest.IsOpenAI() {
+		if paused, decision := shouldAutoPauseOpenAIAccountByQuota(evalCtx, latest); paused {
+			if decision.window != "" {
+				return nil, false, "quota_auto_pause_" + decision.window
+			}
+			return nil, false, "quota_auto_pause"
+		}
+	}
+	if latest.IsGrok() {
+		if paused, decision := shouldAutoPauseGrokAccountByQuota(latest); paused {
+			if decision.window != "" {
+				return nil, false, "quota_auto_pause_" + decision.window
+			}
+			return nil, false, "quota_auto_pause"
+		}
+	}
+	if s.isOpenAIAccountBlockedBySchedulingThreshold(evalCtx, latest) {
+		return nil, false, "scheduling_threshold"
+	}
+	if !parentHealthyForShadow(latest, s.parentAccountLookup(ctx)) {
+		return nil, false, "shadow_parent_unhealthy"
+	}
+	return latest, true, ""
 }
 
 func (s *OpenAIGatewayService) newSelectionResult(ctx context.Context, groupID *int64, account *Account, acquired bool, release func(), waitPlan *AccountWaitPlan) (*AccountSelectionResult, error) {

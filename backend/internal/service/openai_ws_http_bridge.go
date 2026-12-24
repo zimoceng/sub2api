@@ -763,6 +763,13 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurnWithTurnState(
 			// 登记 x-codex-turn-state 归属账号，防止客户端或后续请求跨账号回带旧 blob。
 			s.noteOpenAICodexTurnStateProvenance(c, account, state)
 		}
+		// HTTP 2xx 首包响应头到达即立刻更新 Codex 水位快照，不等 SSE 流结束。
+		// 排除 spark 影子:其 codex_* 仅由 QueryUsage(/wham/usage bengalfox)更新(外审第7轮 P1)。
+		if account.UsesOpenAICodexProtocol() && !account.IsShadow() {
+			if snapshot := ParseCodexRateLimitHeaders(resp.Header); snapshot != nil {
+				s.updateCodexUsageSnapshotForAccount(ctx, account, snapshot)
+			}
+		}
 	}
 
 	responseID := ""

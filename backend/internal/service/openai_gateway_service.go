@@ -427,16 +427,65 @@ type openAIWSRetryMetrics struct {
 	nonRetryableFastFallback atomic.Int64
 }
 
+const (
+	// codexSnapshotSpikeDeltaPercent: 5h/7d 水位相对上次落盘值向上跳变 >= 5% 时穿透 30s 节流立即落盘。
+	codexSnapshotSpikeDeltaPercent = 5.0
+	// codexSnapshotResetDropPercent: 5h/7d 水位相对上次落盘值大幅回落 >= 20%（如窗口重置归零）时穿透节流立即落盘。
+	codexSnapshotResetDropPercent = 20.0
+	// codexSnapshotFallback5hPercent / codexSnapshotFallback7dPercent: 无法解析账号/平台阈值时的保守兜底水位。
+	codexSnapshotFallback5hPercent = 65.0
+	codexSnapshotFallback7dPercent = 85.0
+)
+
+type codexSnapshotMetrics struct {
+	used5h   float64
+	has5h    bool
+	used7d   float64
+	has7d    bool
+	thresh5h float64 // effective 5h threshold in 0..100 (<=0 or >=100 means disabled)
+	thresh7d float64 // effective 7d threshold in 0..100 (<=0 or >=100 means disabled)
+}
+
+type codexSnapshotPersistJob struct {
+	baseCtx           context.Context
+	accountID         int64
+	evalAccount       *Account
+	updates           map[string]any
+	metrics           codexSnapshotMetrics
+	now               time.Time
+	thresholdBreached bool
+}
+
+type codexSnapshotThrottleEntry struct {
+	hasLast         bool
+	lastPersistTime time.Time
+	hasLast5h       bool
+	last5h          float64
+	hasLast7d       bool
+	last7d          float64
+
+	inFlight      bool
+	inFlightAt    time.Time
+	hasInFlight5h bool
+	inFlight5h    float64
+	hasInFlight7d bool
+	inFlight7d    float64
+
+	pending *codexSnapshotPersistJob
+}
+
 type accountWriteThrottle struct {
 	minInterval time.Duration
 	mu          sync.Mutex
 	lastByID    map[int64]time.Time
+	codexByID   map[int64]*codexSnapshotThrottleEntry
 }
 
 func newAccountWriteThrottle(minInterval time.Duration) *accountWriteThrottle {
 	return &accountWriteThrottle{
 		minInterval: minInterval,
 		lastByID:    make(map[int64]time.Time),
+		codexByID:   make(map[int64]*codexSnapshotThrottleEntry),
 	}
 }
 
@@ -463,6 +512,239 @@ func (t *accountWriteThrottle) Allow(id int64, now time.Time) bool {
 	}
 
 	return true
+}
+
+func windowShouldBypassCodexThrottle(hasCur bool, cur float64, hasBase bool, base float64, thresh float64) bool {
+	if !hasCur {
+		return false
+	}
+	if !hasBase {
+		return true
+	}
+	// 向上陡增 >= 5% 立即穿透
+	if cur-base >= codexSnapshotSpikeDeltaPercent {
+		return true
+	}
+	// 向下大幅回落 >= 20%（如窗口重置归零）立即穿透
+	if base-cur >= codexSnapshotResetDropPercent {
+		return true
+	}
+	// 越过有效阈值，或处于高危区继续攀升时立即穿透；同水位不重复穿透
+	if thresh > 0 && thresh < 100 && cur >= thresh && (base < thresh || cur > base) {
+		return true
+	}
+	return false
+}
+
+func codexSnapshotShouldPersist(
+	minInterval time.Duration,
+	now time.Time,
+	hasBase bool,
+	baseTime time.Time,
+	hasBase5h bool,
+	base5h float64,
+	hasBase7d bool,
+	base7d float64,
+	metrics codexSnapshotMetrics,
+) bool {
+	if minInterval <= 0 || !hasBase {
+		return true
+	}
+	if now.Sub(baseTime) >= minInterval {
+		return true
+	}
+	if windowShouldBypassCodexThrottle(metrics.has5h, metrics.used5h, hasBase5h, base5h, metrics.thresh5h) {
+		return true
+	}
+	if windowShouldBypassCodexThrottle(metrics.has7d, metrics.used7d, hasBase7d, base7d, metrics.thresh7d) {
+		return true
+	}
+	return false
+}
+
+// TryBeginCodexSnapshot evaluates state-aware Codex snapshot throttling and
+// serializes per-account DB writes via in-flight coalescing.
+//
+// Returns:
+//   - accepted: whether this snapshot should be persisted (immediately or after the in-flight write finishes);
+//   - startWorker: whether the caller must launch the per-account persist worker goroutine.
+func (t *accountWriteThrottle) TryBeginCodexSnapshot(
+	id int64,
+	now time.Time,
+	metrics codexSnapshotMetrics,
+	job *codexSnapshotPersistJob,
+) (accepted bool, startWorker bool) {
+	if t == nil || id <= 0 {
+		return true, true
+	}
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	if t.codexByID == nil {
+		t.codexByID = make(map[int64]*codexSnapshotThrottleEntry)
+	}
+	entry := t.codexByID[id]
+
+	// Layer baseline: committed -> inFlight -> pending so we never drop a window
+	// and never duplicate identical watermarks during an in-flight write.
+	var (
+		hasBase   bool
+		baseTime  time.Time
+		hasBase5h bool
+		base5h    float64
+		hasBase7d bool
+		base7d    float64
+	)
+	if entry != nil {
+		if entry.hasLast {
+			hasBase = true
+			baseTime = entry.lastPersistTime
+			hasBase5h = entry.hasLast5h
+			base5h = entry.last5h
+			hasBase7d = entry.hasLast7d
+			base7d = entry.last7d
+		}
+		if entry.inFlight {
+			hasBase = true
+			baseTime = entry.inFlightAt
+			if entry.hasInFlight5h {
+				hasBase5h = true
+				base5h = entry.inFlight5h
+			}
+			if entry.hasInFlight7d {
+				hasBase7d = true
+				base7d = entry.inFlight7d
+			}
+		}
+		if entry.pending != nil {
+			hasBase = true
+			baseTime = entry.pending.now
+			if entry.pending.metrics.has5h {
+				hasBase5h = true
+				base5h = entry.pending.metrics.used5h
+			}
+			if entry.pending.metrics.has7d {
+				hasBase7d = true
+				base7d = entry.pending.metrics.used7d
+			}
+		}
+	}
+
+	if !codexSnapshotShouldPersist(t.minInterval, now, hasBase, baseTime, hasBase5h, base5h, hasBase7d, base7d, metrics) {
+		return false, false
+	}
+
+	if entry == nil {
+		entry = &codexSnapshotThrottleEntry{}
+		t.codexByID[id] = entry
+	}
+
+	if entry.inFlight {
+		if job != nil {
+			if entry.pending != nil {
+				mergedUpdates := make(map[string]any, len(entry.pending.updates)+len(job.updates))
+				for k, v := range entry.pending.updates {
+					mergedUpdates[k] = v
+				}
+				for k, v := range job.updates {
+					mergedUpdates[k] = v
+				}
+				job.updates = mergedUpdates
+				if !job.metrics.has5h && entry.pending.metrics.has5h {
+					job.metrics.has5h = true
+					job.metrics.used5h = entry.pending.metrics.used5h
+				}
+				if !job.metrics.has7d && entry.pending.metrics.has7d {
+					job.metrics.has7d = true
+					job.metrics.used7d = entry.pending.metrics.used7d
+				}
+				job.thresholdBreached = job.thresholdBreached || entry.pending.thresholdBreached
+				if job.evalAccount == nil && entry.pending.evalAccount != nil {
+					job.evalAccount = cloneAccountWithCodexUpdates(entry.pending.evalAccount, mergedUpdates, job.now)
+				} else if job.evalAccount != nil {
+					job.evalAccount = cloneAccountWithCodexUpdates(job.evalAccount, mergedUpdates, job.now)
+				}
+			}
+			entry.pending = job
+		}
+		return true, false
+	}
+
+	entry.inFlight = true
+	entry.inFlightAt = now
+	entry.hasInFlight5h = metrics.has5h
+	entry.inFlight5h = metrics.used5h
+	entry.hasInFlight7d = metrics.has7d
+	entry.inFlight7d = metrics.used7d
+
+	if len(t.codexByID) > 4096 {
+		evictAfter := 4 * t.minInterval
+		if evictAfter < 2*time.Minute {
+			evictAfter = 2 * time.Minute
+		}
+		cutoff := now.Add(-evictAfter)
+		for accountID, item := range t.codexByID {
+			if accountID == id || item == nil || item.inFlight || item.pending != nil {
+				continue
+			}
+			if !item.hasLast || item.lastPersistTime.Before(cutoff) {
+				delete(t.codexByID, accountID)
+			}
+		}
+	}
+
+	return true, true
+}
+
+// FinishCodexSnapshot records the outcome of an in-flight persist job.
+// On success (persistErr == nil), last5h/last7d/lastPersistTime are committed.
+// On failure, committed state is left untouched so subsequent requests retry immediately.
+// If a newer snapshot was coalesced while this job ran, it is popped and returned to run next.
+func (t *accountWriteThrottle) FinishCodexSnapshot(id int64, job *codexSnapshotPersistJob, persistErr error) *codexSnapshotPersistJob {
+	if t == nil || id <= 0 {
+		return nil
+	}
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	entry := t.codexByID[id]
+	if entry == nil {
+		return nil
+	}
+
+	if persistErr == nil && job != nil {
+		entry.hasLast = true
+		entry.lastPersistTime = job.now
+		if job.metrics.has5h {
+			entry.hasLast5h = true
+			entry.last5h = job.metrics.used5h
+		}
+		if job.metrics.has7d {
+			entry.hasLast7d = true
+			entry.last7d = job.metrics.used7d
+		}
+	}
+
+	if entry.pending != nil {
+		next := entry.pending
+		entry.pending = nil
+		entry.inFlight = true
+		entry.inFlightAt = next.now
+		entry.hasInFlight5h = next.metrics.has5h
+		entry.inFlight5h = next.metrics.used5h
+		entry.hasInFlight7d = next.metrics.has7d
+		entry.inFlight7d = next.metrics.used7d
+		return next
+	}
+
+	entry.inFlight = false
+	entry.hasInFlight5h = false
+	entry.inFlight5h = 0
+	entry.hasInFlight7d = false
+	entry.inFlight7d = 0
+	return nil
 }
 
 var defaultOpenAICodexSnapshotPersistThrottle = newAccountWriteThrottle(openAICodexSnapshotPersistMinInterval)

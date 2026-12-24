@@ -455,6 +455,14 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			return nil, s.handleErrorResponsePassthrough(ctx, resp, c, account, body, probeBody)
 		}
 
+		// HTTP 2xx 首包响应头到达即立刻更新 Codex 水位快照，不等流式/非流式响应体结束。
+		// 排除 spark 影子:其 codex_* 仅由 QueryUsage(/wham/usage bengalfox)更新(外审第7轮 P1)。
+		if !account.IsShadow() {
+			if snapshot := ParseCodexRateLimitHeaders(resp.Header); snapshot != nil {
+				s.updateCodexUsageSnapshotForAccount(ctx, account, snapshot)
+			}
+		}
+
 		if mapping, ok := openAIResponsesClientToolMapping(c); ok && isEventStreamResponse(resp.Header) {
 			maxLineSize := defaultMaxLineSize
 			if s.cfg != nil && s.cfg.Gateway.MaxLineSize > 0 {
@@ -534,12 +542,8 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 	serviceTier := extractOpenAIServiceTierFromBody(body)
 	s.bindHTTPResponseAccount(ctx, c, account, responseID)
 
-	// 排除 spark 影子:其 codex_* 仅由 QueryUsage(/wham/usage bengalfox)更新(外审第7轮 P1)。
-	if !account.IsShadow() {
-		if snapshot := ParseCodexRateLimitHeaders(resp.Header); snapshot != nil {
-			s.updateCodexUsageSnapshot(ctx, account.ID, snapshot)
-		}
-	} else if account.ParentAccountID != nil {
+	// spark 影子账号的自动用卡通知仍在响应完成后触发；非影子账号的 codex_* 快照已在 HTTP 2xx 首包响应头到达时更新。
+	if account.IsShadow() && account.ParentAccountID != nil {
 		notifyOpenAIAutoReset(*account.ParentAccountID)
 	}
 	s.maybeTriggerOpenAIHandoffCheckpointWithHeaders(ctx, account, resp.Header, body, handoffCompactionRaw, handoffModel, token)

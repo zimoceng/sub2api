@@ -1458,35 +1458,232 @@ func buildCodexUsageExtraUpdates(snapshot *OpenAICodexUsageSnapshot, fallbackNow
 	return updates
 }
 
-// updateCodexUsageSnapshot saves the Codex usage snapshot to account's Extra field
+func cloneAccountWithCodexUpdates(account *Account, updates map[string]any, now time.Time) *Account {
+	if account == nil {
+		return nil
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	cloned := *account
+	mergedExtra := make(map[string]any, len(account.Extra)+len(updates))
+	for k, v := range account.Extra {
+		mergedExtra[k] = v
+	}
+	for k, v := range updates {
+		mergedExtra[k] = v
+	}
+	for _, w := range [...]string{"5h", "7d"} {
+		_, hasFreshUsed := updates["codex_"+w+"_used_percent"]
+		_, hasFreshResetAt := updates["codex_"+w+"_reset_at"]
+		_, hasFreshResetAfter := updates["codex_"+w+"_reset_after_seconds"]
+		if hasFreshUsed && !hasFreshResetAt && !hasFreshResetAfter {
+			resetKey := "codex_" + w + "_reset_at"
+			if resetAtRaw, ok := mergedExtra[resetKey]; ok {
+				if resetAt, err := parseTime(fmt.Sprint(resetAtRaw)); err == nil && !now.Before(resetAt) {
+					delete(mergedExtra, resetKey)
+				}
+			}
+		}
+	}
+	cloned.Extra = mergedExtra
+	return &cloned
+}
+
+func (s *OpenAIGatewayService) resolveEffectiveCodexSnapshotThresholds(ctx context.Context, account *Account) (thresh5h, thresh7d float64) {
+	var extra map[string]any
+	if account != nil {
+		extra = account.Extra
+	}
+	disabled5h := resolveAccountExtraBool(extra, "auto_pause_5h_disabled")
+	disabled7d := resolveAccountExtraBool(extra, "auto_pause_7d_disabled")
+	explicit5hRatio, hasExplicit5h := resolveOpenAIAutoPauseWindowThresholdRatio(extra, "5h")
+	explicit7dRatio, hasExplicit7d := resolveOpenAIAutoPauseWindowThresholdRatio(extra, "7d")
+
+	var autoPauseSettings OpsOpenAIAccountQuotaAutoPauseSettings
+	if s != nil && s.settingService != nil {
+		autoPauseSettings = s.settingService.GetOpenAIQuotaAutoPauseSettings(ctx)
+	} else {
+		autoPauseSettings = openAIQuotaAutoPauseSettingsFromContext(ctx)
+	}
+	default5hRatio := normalizeOpenAIAutoPauseThresholdRatio(autoPauseSettings.DefaultThreshold5h)
+	default7dRatio := normalizeOpenAIAutoPauseThresholdRatio(autoPauseSettings.DefaultThreshold7d)
+
+	var platformThresholds map[string]int
+	if s != nil && s.settingService != nil {
+		platformThresholds = s.settingService.GetAccountSchedulingThresholds(ctx)
+	}
+	schedThreshold, hasSched := resolveEffectiveAccountSchedulingThreshold(account, platformThresholds, PlatformOpenAI)
+	schedActive := hasSched && schedThreshold > 0 && schedThreshold < 100
+
+	resolveWindow := func(disabled, hasExplicit bool, explicitRatio, defaultRatio, fallback float64) float64 {
+		if disabled {
+			return 0
+		}
+		if hasExplicit {
+			pct := explicitRatio * 100
+			if pct >= 100 {
+				return 0
+			}
+			return pct
+		}
+		best := 0.0
+		if defaultRatio > 0 && defaultRatio < 1 {
+			best = defaultRatio * 100
+		}
+		if schedActive {
+			if best <= 0 || float64(schedThreshold) < best {
+				best = float64(schedThreshold)
+			}
+		}
+		if best > 0 {
+			return best
+		}
+		return fallback
+	}
+
+	thresh5h = resolveWindow(disabled5h, hasExplicit5h, explicit5hRatio, default5hRatio, codexSnapshotFallback5hPercent)
+	thresh7d = resolveWindow(disabled7d, hasExplicit7d, explicit7dRatio, default7dRatio, codexSnapshotFallback7dPercent)
+	return thresh5h, thresh7d
+}
+
+// updateCodexUsageSnapshot saves the Codex usage snapshot to account's Extra field.
 // updateCodexUsageSnapshot 把 /responses 的 x-codex-* 全局头快照写入账号 codex_* Extra。
 // ⚠️ 调用方必须排除 spark 影子账号(account.IsShadow()):影子的 codex_* 仅由 QueryUsage
 // (/wham/usage bengalfox 道)更新,不能被全局头口径污染(外审第7轮 P1)。本函数仅持 accountID,
 // 无法在此自检影子,故守卫前置到各调用点。
 func (s *OpenAIGatewayService) updateCodexUsageSnapshot(ctx context.Context, accountID int64, snapshot *OpenAICodexUsageSnapshot) {
-	if snapshot == nil {
+	s.updateCodexUsageSnapshotAt(ctx, accountID, nil, snapshot, time.Now())
+}
+
+func (s *OpenAIGatewayService) updateCodexUsageSnapshotForAccount(ctx context.Context, account *Account, snapshot *OpenAICodexUsageSnapshot) {
+	if account == nil || account.ID <= 0 {
+		return
+	}
+	s.updateCodexUsageSnapshotAt(ctx, account.ID, account, snapshot, time.Now())
+}
+
+func (s *OpenAIGatewayService) updateCodexUsageSnapshotAt(
+	ctx context.Context,
+	accountID int64,
+	account *Account,
+	snapshot *OpenAICodexUsageSnapshot,
+	now time.Time,
+) {
+	if snapshot == nil || accountID <= 0 {
 		return
 	}
 	if s == nil || s.accountRepo == nil {
 		return
 	}
+	if now.IsZero() {
+		now = time.Now()
+	}
 
-	now := time.Now()
 	updates := buildCodexUsageExtraUpdates(snapshot, now)
 	if len(updates) == 0 {
 		return
 	}
-	if !s.getCodexSnapshotThrottle().Allow(accountID, now) {
+
+	if account == nil && s.schedulerSnapshot != nil {
+		if cached, err := s.schedulerSnapshot.GetAccount(ctx, accountID); err == nil && cached != nil {
+			account = cached
+		}
+	}
+
+	metrics := codexSnapshotMetrics{}
+	if normalized := snapshot.Normalize(); normalized != nil {
+		if normalized.Used5hPercent != nil {
+			metrics.has5h = true
+			metrics.used5h = *normalized.Used5hPercent
+		}
+		if normalized.Used7dPercent != nil {
+			metrics.has7d = true
+			metrics.used7d = *normalized.Used7dPercent
+		}
+	}
+	metrics.thresh5h, metrics.thresh7d = s.resolveEffectiveCodexSnapshotThresholds(ctx, account)
+
+	breached5h := metrics.has5h && metrics.thresh5h > 0 && metrics.thresh5h < 100 && metrics.used5h >= metrics.thresh5h
+	breached7d := metrics.has7d && metrics.thresh7d > 0 && metrics.thresh7d < 100 && metrics.used7d >= metrics.thresh7d
+	thresholdBreached := breached5h || breached7d
+
+	var evalAccount *Account
+	if thresholdBreached && account != nil {
+		evalAccount = cloneAccountWithCodexUpdates(account, updates, now)
+		// 越过硬停阈值时同步写入进程内 runtime block，保证同毫秒内其他并发协程立即可见，
+		// 不受异步 DB/Redis 写入延迟窗口影响。
+		if evalAccount.IsActive() && evalAccount.Schedulable {
+			runtimeBlocked := false
+			if s.rateLimitService != nil && s.settingService != nil {
+				nowUTC := now.UTC()
+				decision := EvaluateAccountSchedulingThreshold(evalAccount, s.settingService.GetAccountSchedulingThresholds(ctx), nowUTC)
+				if decision.ShouldPause && decision.Until != nil && decision.Until.After(nowUTC) {
+					s.BlockAccountScheduling(evalAccount, *decision.Until, "account_scheduling_threshold")
+					runtimeBlocked = true
+				}
+			}
+			if !runtimeBlocked && evalAccount.IsOpenAI() {
+				autoPauseCtx := s.withOpenAIQuotaAutoPauseContext(ctx)
+				if paused, pauseDecision := shouldAutoPauseOpenAIAccountByQuota(autoPauseCtx, evalAccount); paused {
+					bridgeUntil := now.Add(3 * time.Second)
+					if resetAt, ok := openAICodexWindowResetAt(evalAccount.Extra, pauseDecision.window); ok && resetAt.Before(bridgeUntil) {
+						bridgeUntil = resetAt
+					}
+					if bridgeUntil.After(now) {
+						s.BlockAccountScheduling(evalAccount, bridgeUntil, "openai_quota_auto_pause_bridge")
+					}
+				}
+			}
+		}
+	}
+
+	baseCtx := context.Background()
+	if ctx != nil {
+		baseCtx = context.WithoutCancel(ctx)
+	}
+	job := &codexSnapshotPersistJob{
+		baseCtx:           baseCtx,
+		accountID:         accountID,
+		evalAccount:       evalAccount,
+		updates:           updates,
+		metrics:           metrics,
+		now:               now,
+		thresholdBreached: thresholdBreached,
+	}
+
+	throttle := s.getCodexSnapshotThrottle()
+	accepted, startWorker := throttle.TryBeginCodexSnapshot(accountID, now, metrics, job)
+	if !accepted || !startWorker {
 		return
 	}
 
-	go func() {
-		updateCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := s.accountRepo.UpdateExtra(updateCtx, accountID, updates); err == nil {
-			notifyOpenAIAutoReset(accountID)
+	go func(current *codexSnapshotPersistJob) {
+		for current != nil {
+			timeout := 5 * time.Second
+			if current.thresholdBreached {
+				timeout = 3 * time.Second
+			}
+			updateCtx, cancel := context.WithTimeout(current.baseCtx, timeout)
+			err := s.accountRepo.UpdateExtra(updateCtx, current.accountID, current.updates)
+			if err == nil {
+				notifyOpenAIAutoReset(current.accountID)
+				if current.thresholdBreached && s.rateLimitService != nil {
+					target := current.evalAccount
+					if target == nil {
+						if fresh, getErr := s.accountRepo.GetByID(updateCtx, current.accountID); getErr == nil && fresh != nil {
+							target = fresh
+						}
+					}
+					if target != nil {
+						s.rateLimitService.ApplyAccountSchedulingThreshold(updateCtx, target)
+					}
+				}
+			}
+			cancel()
+			current = throttle.FinishCodexSnapshot(current.accountID, current, err)
 		}
-	}()
+	}(job)
 }
 
 func (s *OpenAIGatewayService) UpdateCodexUsageSnapshotFromHeaders(ctx context.Context, accountID int64, headers http.Header) {
@@ -1495,6 +1692,15 @@ func (s *OpenAIGatewayService) UpdateCodexUsageSnapshotFromHeaders(ctx context.C
 	}
 	if snapshot := ParseCodexRateLimitHeaders(headers); snapshot != nil {
 		s.updateCodexUsageSnapshot(ctx, accountID, snapshot)
+	}
+}
+
+func (s *OpenAIGatewayService) UpdateCodexUsageSnapshotForAccountFromHeaders(ctx context.Context, account *Account, headers http.Header) {
+	if account == nil || account.ID <= 0 || headers == nil {
+		return
+	}
+	if snapshot := ParseCodexRateLimitHeaders(headers); snapshot != nil {
+		s.updateCodexUsageSnapshotForAccount(ctx, account, snapshot)
 	}
 }
 

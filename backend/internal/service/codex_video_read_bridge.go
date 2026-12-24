@@ -826,6 +826,13 @@ func (s *OpenAIGatewayService) forwardOpenAICodexVideoRead(
 			return nil, openaivideo.NewPostUploadStatusError(resp.StatusCode)
 		}
 
+		// HTTP 2xx 首包响应头到达即立刻更新 Codex 水位快照，不等视频多轮响应体读完。
+		if account.UsesOpenAICodexProtocol() && !account.IsShadow() {
+			if snapshot := ParseCodexRateLimitHeaders(resp.Header); snapshot != nil {
+				s.updateCodexUsageSnapshotForAccount(turnReqCtx, account, snapshot)
+			}
+		}
+
 		rawRespBody, readErr := readOpenAIVideoTurnResponseBody(
 			resp.Body,
 			isEventStreamResponse(resp.Header),
@@ -839,12 +846,6 @@ func (s *OpenAIGatewayService) forwardOpenAICodexVideoRead(
 				recordTurnUsage(partialUsage, serviceTier, observedTier)
 			}
 			return nil, readErr
-		}
-
-		if account.UsesOpenAICodexProtocol() && !account.IsShadow() {
-			if snapshot := ParseCodexRateLimitHeaders(resp.Header); snapshot != nil {
-				s.updateCodexUsageSnapshot(turnReqCtx, account.ID, snapshot)
-			}
 		}
 
 		if workingLease != nil && len(rawRespBody) > 0 {

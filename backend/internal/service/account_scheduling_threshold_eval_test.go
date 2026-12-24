@@ -672,3 +672,121 @@ func TestEvaluateAccountSchedulingThreshold_OllamaCloudPicksLatestResetWindow(t 
 	require.NotNil(t, decision.Until)
 	require.True(t, sevenDayReset.Equal(*decision.Until))
 }
+
+func TestEvaluateAccountSchedulingThreshold_OpenAIPerWindowAutoPauseThresholds(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 6, 3, 12, 0, 0, 0, time.UTC)
+	fiveHourReset := now.Add(2 * time.Hour)
+	sevenDayReset := now.Add(5 * 24 * time.Hour)
+	globalThresholds := map[string]int{PlatformOpenAI: 65}
+
+	makeAccount := func(extra map[string]any) *Account {
+		merged := map[string]any{
+			"codex_usage_updated_at": now.Add(-time.Minute).Format(time.RFC3339),
+			"codex_5h_reset_at":      fiveHourReset.Format(time.RFC3339),
+			"codex_7d_reset_at":      sevenDayReset.Format(time.RFC3339),
+		}
+		for k, v := range extra {
+			merged[k] = v
+		}
+		return &Account{
+			Platform: PlatformOpenAI,
+			Type:     AccountTypeOAuth,
+			Extra:    merged,
+		}
+	}
+
+	t.Run("global 65 with per-window 5h=0.65 and 7d=0.85 does not falsely lock 7d=68%", func(t *testing.T) {
+		t.Parallel()
+		acc := makeAccount(map[string]any{
+			"auto_pause_5h_threshold": 0.65,
+			"auto_pause_7d_threshold": 0.85,
+			"codex_5h_used_percent":   30.0,
+			"codex_7d_used_percent":   68.0,
+		})
+		decision := EvaluateAccountSchedulingThreshold(acc, globalThresholds, now)
+		require.False(t, decision.ShouldPause)
+	})
+
+	t.Run("global 65 with per-window 5h=0.65 and 7d=0.85 pauses 7d at 85% with threshold 85", func(t *testing.T) {
+		t.Parallel()
+		acc := makeAccount(map[string]any{
+			"auto_pause_5h_threshold": 0.65,
+			"auto_pause_7d_threshold": 0.85,
+			"codex_5h_used_percent":   30.0,
+			"codex_7d_used_percent":   85.0,
+		})
+		decision := EvaluateAccountSchedulingThreshold(acc, globalThresholds, now)
+		require.True(t, decision.ShouldPause)
+		require.Equal(t, "7d", decision.Window)
+		require.Equal(t, 85, decision.ThresholdPercent)
+		require.Equal(t, 85.0, decision.UsedPercent)
+		require.NotNil(t, decision.Until)
+		require.True(t, sevenDayReset.Equal(*decision.Until))
+	})
+
+	t.Run("global 65 with per-window 5h=0.65 and 7d=0.85 pauses 5h at 65% while 7d=68%", func(t *testing.T) {
+		t.Parallel()
+		acc := makeAccount(map[string]any{
+			"auto_pause_5h_threshold": 0.65,
+			"auto_pause_7d_threshold": 0.85,
+			"codex_5h_used_percent":   65.0,
+			"codex_7d_used_percent":   68.0,
+		})
+		decision := EvaluateAccountSchedulingThreshold(acc, globalThresholds, now)
+		require.True(t, decision.ShouldPause)
+		require.Equal(t, "5h", decision.Window)
+		require.Equal(t, 65, decision.ThresholdPercent)
+		require.Equal(t, 65.0, decision.UsedPercent)
+		require.NotNil(t, decision.Until)
+		require.True(t, fiveHourReset.Equal(*decision.Until))
+	})
+
+	t.Run("percentage notation 65 and 85 normalizes identically to 0.65 and 0.85", func(t *testing.T) {
+		t.Parallel()
+		acc := makeAccount(map[string]any{
+			"auto_pause_5h_threshold": 65,
+			"auto_pause_7d_threshold": 85,
+			"codex_5h_used_percent":   40.0,
+			"codex_7d_used_percent":   75.0,
+		})
+		require.False(t, EvaluateAccountSchedulingThreshold(acc, globalThresholds, now).ShouldPause)
+
+		acc.Extra["codex_7d_used_percent"] = 85.0
+		decision := EvaluateAccountSchedulingThreshold(acc, globalThresholds, now)
+		require.True(t, decision.ShouldPause)
+		require.Equal(t, "7d", decision.Window)
+		require.Equal(t, 85, decision.ThresholdPercent)
+	})
+
+	t.Run("per-window disable skips disabled window without suppressing the other window", func(t *testing.T) {
+		t.Parallel()
+		acc := makeAccount(map[string]any{
+			"auto_pause_5h_threshold": 0.65,
+			"auto_pause_7d_disabled":  true,
+			"codex_5h_used_percent":   30.0,
+			"codex_7d_used_percent":   95.0,
+		})
+		require.False(t, EvaluateAccountSchedulingThreshold(acc, globalThresholds, now).ShouldPause)
+
+		acc.Extra["codex_5h_used_percent"] = 66.0
+		decision := EvaluateAccountSchedulingThreshold(acc, globalThresholds, now)
+		require.True(t, decision.ShouldPause)
+		require.Equal(t, "5h", decision.Window)
+		require.Equal(t, 65, decision.ThresholdPercent)
+	})
+
+	t.Run("unconfigured per-window auto_pause falls back to global 65 for both 5h and 7d", func(t *testing.T) {
+		t.Parallel()
+		acc := makeAccount(map[string]any{
+			"codex_5h_used_percent": 20.0,
+			"codex_7d_used_percent": 68.0,
+		})
+		decision := EvaluateAccountSchedulingThreshold(acc, globalThresholds, now)
+		require.True(t, decision.ShouldPause)
+		require.Equal(t, "7d", decision.Window)
+		require.Equal(t, 65, decision.ThresholdPercent)
+		require.Equal(t, 68.0, decision.UsedPercent)
+	})
+}
