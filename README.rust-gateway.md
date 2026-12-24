@@ -11,7 +11,7 @@ This branch (`feat/rust-tls-gateway`) is a clean, open-source fork built directl
 - **Full LGPL-3.0 Compliance & Attribution**: Upstream [`LICENSE`](./LICENSE) (LGPL-3.0) and upstream [`README.md`](./README.md) are preserved verbatim. All Go backend modifications and the standalone Rust TLS sidecar (`codex-tls-bridge/`) are provided in full source form for audit, universal `amd64`/`arm64` builds, and clean future upstream rebases.
 - **Zero-Schema-Change Overlay**: No database migrations or schema modifications are introduced; existing `sub2api` databases and account records remain 100% compatible with upstream `v0.2.30`.
 
-本分支基于上游开源项目 **[`Wei-Shaw/sub2api@v0.2.30`](https://github.com/Wei-Shaw/sub2api/tree/v0.2.30)**（Commit `bbdd6de`，遵循 **LGPL-3.0** 协议），以零数据库改动、零破坏性的方式集成 **原生 Rust TLS 桥接侧车（`codex-tls-bridge` v3）** 与 **Codex v3 Tier-1 全链路深度伪装补丁**，使所有 OpenAI / ChatGPT OAuth 出站流量在 TLS/HTTP2 指纹、压缩协商、Cookie 隔离、会话 UUIDv7、Persona 与时区一致性上与官方 `codex_cli_rs` 高度对齐。
+本分支基于上游开源项目 **[`Wei-Shaw/sub2api@v0.2.30`](https://github.com/Wei-Shaw/sub2api/tree/v0.2.30)**（Commit `bbdd6de`，遵循 **LGPL-3.0** 协议），以零数据库改动、零破坏性的方式集成 **原生 Rust TLS 桥接侧车（`codex-tls-bridge` v4）** 与 **Codex v3/v4 Tier-1 全链路深度伪装补丁**，使所有 OpenAI / ChatGPT OAuth 出站流量在 TLS/HTTP2 指纹、精确 Header 线序、请求/响应 zstd 压缩协商、Cookie 隔离、会话 UUIDv7、Persona 与时区一致性上与官方 `codex_cli_rs` 高度对齐。
 
 ---
 
@@ -22,23 +22,26 @@ Downstream Client / CLI
         │
         ▼
 ┌─────────────────────────────────────────────────────────────┐
-│  sub2api (Wei-Shaw/sub2api@v0.2.30 + Codex v3 Tier-1 Patch) │
+│  sub2api (Wei-Shaw/sub2api@v0.2.30 + Codex Tier-1 Patch)    │
 │  · True RFC 9562 UUIDv7 in session / full fingerprint modes │
 │  · 10-Persona deterministic OS / arch / terminal pool       │
-│  · /compact outbound header projection & serde turn_metadata│
+│  · Per-path X-Bridge-Header-Order hints + zstd req default  │
+│  · Privacy/accounts/subscriptions full Codex header parity  │
+│  · Unified cold-start OAuth pool tag + /compact projection  │
 │  · GATEWAY_OPENAI_WS_FORCE_HTTP=true + WS http_bridge guard │
 │  · Proxy IANA timezone auto-alignment & local time rewrite  │
 │  · Bound-proxy full-path Fail-Closed guard (never direct)   │
 └──────────────────────────┬──────────────────────────────────┘
-                           │ Internal Docker HTTP (X-Bridge-Auth + X-Bridge-Account-Id)
+                           │ Internal Docker HTTP (X-Bridge-Auth + Account-Id + Header-Order)
                            ▼
 ┌─────────────────────────────────────────────────────────────┐
-│  codex-tls-bridge v3 (Rust: reqwest 0.12 + rustls 0.23)     │
+│  codex-tls-bridge v4 (Rust: reqwest 0.12 + rustls 0.23)     │
 │  · Genuine aws-lc-rs TLS + HTTP/2 (steady RAM ~20-35 MiB)   │
 │  · Verified JA4: t13d1011h2_61a7ad8aa9b6_0d308c48d2a3       │
-│  · Native accept-encoding: zstd,gzip + streaming decompress │
+│  · Exact wire Header ordering via X-Bridge-Header-Order     │
+│  · Native accept-encoding: zstd,gzip + content-encoding:zstd│
 │  · Per-account isolated Cloudflare Cookie Jar in memory     │
-│  · True 1-Account-1-Pool across all 5 OAuth surfaces        │
+│  · Default pool cap 1024 across all 5 OAuth surfaces        │
 │  · Enforced socks5:// -> socks5h:// remote proxy DNS        │
 └──────────────────────────┬──────────────────────────────────┘
                            │ Isolated TCP/TLS/H2 + Cookie Jar per account (via proxy)
@@ -48,20 +51,24 @@ Downstream Client / CLI
 
 ### Core Tier-1 Capabilities / 核心能力清单
 
-1. **Genuine Rust TLS + HTTP/2 Fingerprint (`codex-tls-bridge/`)**
-   - Built on `reqwest 0.12 + rustls 0.23 + aws-lc-rs` (matching official `codex_cli_rs`, not Go `uTLS` emulation).
+1. **Genuine Rust TLS + HTTP/2 Fingerprint & Bridge v4 Wire Header Ordering (`codex-tls-bridge/`)**
+   - Built on `reqwest 0.12 + rustls 0.23 + aws-lc-rs` (matching official `codex_cli_rs`, not Go `uTLS` emulation), with compile-time default `DEFAULT_MAX_CACHED_CLIENTS=1024` aligned with `docker-compose.rust-gateway.yml` and `codex-tls-bridge/.env.example`.
    - Verified live JA4: `t13d1011h2_61a7ad8aa9b6_0d308c48d2a3`.
-2. **Native `accept-encoding: zstd,gzip` & Streaming Decompression**
+   - **Exact `X-Bridge-Header-Order` Wire Ordering**: Go attaches per-endpoint canonical Codex header-order hints (`X-Bridge-Header-Order`, capped at 64 entries) and Rust Bridge v4 reconstructs the outbound `HeaderMap` strictly in that wire sequence (validated end-to-end against raw loopback TCP headers) while rejecting any smuggled forbidden headers (`host`, `cookie` when managed, `x-bridge-*`, `accept-encoding`, hop-by-hop, or `Transfer-Encoding` + `Content-Length`) and appending unlisted allowed headers in deterministic ASCII order.
+2. **Native `accept-encoding: zstd,gzip` & Default `zstd` Request Compression**
    - Enables exclusively `gzip` + `zstd` (no `brotli` / `deflate`), emitting `accept-encoding: zstd,gzip` on the HTTP/2 wire (`/health` reports `"accept_encoding":"gzip, zstd"`) with transparent streaming decompression including zero-buffer SSE.
+   - `GATEWAY_OPENAI_CODEX_REQUEST_COMPRESSION_DEFAULT=true` (enabled by default in `docker-compose.rust-gateway.yml`) enables `content-encoding: zstd` request-body compression on OpenAI OAuth `/backend-api/codex/responses` (overridable per account via `extra["codex_request_compression"]`; `/compact` and API-key accounts are always excluded), and Bridge v4 passes `content-encoding: zstd` through verbatim.
 3. **Per-Account Isolated Cloudflare Cookie Jar**
    - Every identified account receives its own isolated in-memory Cookie Jar (`__cf_bm`, `_cfuvid`, `cf_clearance`, `__oailb`) with zero cross-account leakage; anonymous (`anon`) calls disable cookies (`/health` reports `"cookie_jar":"per-account"`).
-4. **True 1-Account-1-Pool Isolation Across All 5 OAuth Surfaces**
+4. **True 1-Account-1-Pool Isolation, Privacy Codex Header Parity & Cold-Start Pool Unification Across All 5 OAuth Surfaces**
    - Routes all 5 surfaces through `codex-tls-bridge` with `X-Bridge-Account-Id: sub2api-<id>`:
      1. Inference & compact (`/backend-api/codex`)
      2. Quota, usage & referrals (`/backend-api/wham`, `/backend-api/referrals`)
      3. Accounts & subscriptions (`/backend-api/accounts`, `/backend-api/subscriptions`)
      4. Privacy & settings (`/backend-api/settings`)
      5. OAuth token refresh, whoami & agent registration (`/oauth/token`, `/api/accounts/v1/user-auth-credential/whoami`, `/api/accounts/v1/agent`)
+   - **Privacy Codex Header Alignment**: When the Rust bridge is active (unless `GATEWAY_OPENAI_PRIVACY_KEEP_FIREFOX=true`), `/backend-api/settings/account_user_setting`, `/backend-api/accounts/check`, and `/backend-api/subscriptions` emit coherent Codex CLI headers (`User-Agent`, `Originator`, `ChatGPT-Account-ID`, `Accept: application/json`), strip browser-only `Origin`/`Referer`/`sec-fetch-*` headers, and recompute `X-Bridge-Header-Order`.
+   - **Cold-Start OAuth Pool Unification**: `ExchangeCode` and `RefreshTokenWithClientID` propagate a deterministic non-secret pool tag (`oauth-code-<16hex>` / `oauth-rt-<16hex>`, preserving existing `sub2api-<id>` on re-auth) plus Codex identity context from `/oauth/token` straight into `enrichTokenInfo` (`accounts/check`, `subscriptions`, `settings`), preventing cold-start pool/CookieJar splits onto `auth:<hash>`.
    - Keys connection pools by `(account_tag, normalized_proxy_url)` so sibling accounts sharing a residential proxy IP never coalesce onto a shared TCP/TLS/H2 socket.
 5. **True RFC 9562 UUIDv7 in `session` & `full` Modes**
    - Preserves 48-bit Unix millisecond timestamps and RFC 9562 v7 version/variant bits when deriving scoped `session-id`, `thread-id`, `prompt_cache_key`, `window_id`, and `x-client-request-id`.
@@ -118,7 +125,7 @@ DOCKER_BUILDKIT=1 docker compose \
 ### 3. Verify Deployment / 验收核查
 
 ```bash
-# 1. Verify v3 bridge health & capabilities
+# 1. Verify v4 bridge health & capabilities (default max_pools=1024)
 curl -fsS http://127.0.0.1:65218/health && echo
 # Expected:
 # {"status":"ok","engine":"reqwest-rustls-aws-lc-rs","accept_encoding":"gzip, zstd","cookie_jar":"per-account","isolated_pools":0,"max_pools":1024}

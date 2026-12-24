@@ -11,7 +11,7 @@ use axum::routing::{any, get};
 use axum::Router;
 use dashmap::DashMap;
 use futures_util::TryStreamExt;
-use http::header::{self, HeaderMap, HeaderValue};
+use http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use http::{Request, StatusCode};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
@@ -22,11 +22,14 @@ const HEADER_BRIDGE_AUTH: &str = "x-bridge-auth";
 const HEADER_BRIDGE_TARGET_URL: &str = "x-bridge-target-url";
 const HEADER_BRIDGE_PROXY_URL: &str = "x-bridge-proxy-url";
 const HEADER_BRIDGE_ACCOUNT_ID: &str = "x-bridge-account-id";
+const HEADER_BRIDGE_HEADER_ORDER: &str = "x-bridge-header-order";
 const HEADER_CHATGPT_ACCOUNT_ID: &str = "chatgpt-account-id";
+
+const MAX_BRIDGE_HEADER_ORDER_ENTRIES: usize = 64;
 
 const DEFAULT_LISTEN_ADDR: &str = "0.0.0.0:8090";
 const DEFAULT_ALLOWED_HOSTS: &str = "chatgpt.com,api.openai.com,auth.openai.com";
-const DEFAULT_MAX_CACHED_CLIENTS: usize = 256;
+const DEFAULT_MAX_CACHED_CLIENTS: usize = 1024;
 const DEFAULT_CLIENT_IDLE_TTL_SECS: u64 = 1800; // 30 minutes
 const DEFAULT_CLEANUP_INTERVAL_SECS: u64 = 300; // 5 minutes
 
@@ -402,6 +405,7 @@ fn is_static_hop_by_hop(name_lower: &str) -> bool {
             | "keep-alive"
             | "proxy-authenticate"
             | "proxy-authorization"
+            | "proxy-connection"
             | "te"
             | "trailers"
             | "transfer-encoding"
@@ -409,24 +413,86 @@ fn is_static_hop_by_hop(name_lower: &str) -> bool {
     )
 }
 
+fn is_allowed_forward_header(
+    name: &HeaderName,
+    strip_cookie: bool,
+    has_transfer_encoding: bool,
+    connection_tokens: &HashSet<String>,
+) -> bool {
+    let lower = name.as_str();
+    !(lower == "host"
+        || lower == "accept-encoding"
+        || (strip_cookie && lower == "cookie")
+        || lower.starts_with("x-bridge-")
+        || is_static_hop_by_hop(lower)
+        || connection_tokens.contains(lower)
+        || (has_transfer_encoding && *name == header::CONTENT_LENGTH))
+}
+
 fn filter_request_headers(incoming: &HeaderMap, strip_cookie: bool) -> HeaderMap {
     let connection_tokens = extract_connection_tokens(incoming);
     let has_transfer_encoding = incoming.contains_key(header::TRANSFER_ENCODING);
     let mut out = HeaderMap::with_capacity(incoming.len());
+    let mut emitted: HashSet<HeaderName> = HashSet::with_capacity(incoming.len());
 
-    for (name, value) in incoming.iter() {
-        let lower = name.as_str();
-        if lower == "host"
-            || lower == "accept-encoding"
-            || (strip_cookie && lower == "cookie")
-            || lower.starts_with("x-bridge-")
-            || is_static_hop_by_hop(lower)
-            || connection_tokens.contains(lower)
-            || (has_transfer_encoding && name == header::CONTENT_LENGTH)
-        {
-            continue;
+    // 1. Honor X-Bridge-Header-Order hints (up to MAX_BRIDGE_HEADER_ORDER_ENTRIES valid names),
+    //    strictly enforcing is_allowed_forward_header so forbidden headers can never be smuggled.
+    if let Some(order_val) = incoming.get(HEADER_BRIDGE_HEADER_ORDER) {
+        if let Ok(order_str) = order_val.to_str() {
+            let mut processed = 0usize;
+            for raw_name in order_str.split(',') {
+                if processed >= MAX_BRIDGE_HEADER_ORDER_ENTRIES {
+                    break;
+                }
+                let trimmed = raw_name.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let lower = trimmed.to_ascii_lowercase();
+                let Ok(hname) = HeaderName::from_bytes(lower.as_bytes()) else {
+                    continue;
+                };
+                processed += 1;
+                if !is_allowed_forward_header(
+                    &hname,
+                    strip_cookie,
+                    has_transfer_encoding,
+                    &connection_tokens,
+                ) {
+                    continue;
+                }
+                if !emitted.insert(hname.clone()) {
+                    continue;
+                }
+                for value in incoming.get_all(&hname) {
+                    out.append(hname.clone(), value.clone());
+                }
+            }
         }
-        out.append(name.clone(), value.clone());
+    }
+
+    // 2. Append all remaining allowed headers in deterministic ASCII lexicographical order
+    //    so business headers are never dropped and header ordering stays deterministic even
+    //    when X-Bridge-Header-Order is absent or truncated.
+    let mut remaining: Vec<HeaderName> = incoming
+        .keys()
+        .filter(|name| {
+            !emitted.contains(*name)
+                && is_allowed_forward_header(
+                    name,
+                    strip_cookie,
+                    has_transfer_encoding,
+                    &connection_tokens,
+                )
+        })
+        .cloned()
+        .collect();
+    remaining.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+
+    for name in remaining {
+        for value in incoming.get_all(&name) {
+            out.append(name.clone(), value.clone());
+        }
     }
 
     out
@@ -544,9 +610,10 @@ async fn bridge_handler(State(state): State<Arc<AppState>>, req: Request<Body>) 
         Err(err) => return err.into_response(),
     };
 
-    // 5. Forward headers (strip x-bridge-*, Accept-Encoding, hop-by-hop, and caller Cookie
-    //    when Rust owns the per-account CookieJar so reqwest always emits native
-    //    `accept-encoding: gzip, zstd` and isolated per-account cookies).
+    // 5. Forward headers in X-Bridge-Header-Order wire sequence (strip x-bridge-*,
+    //    Accept-Encoding, hop-by-hop, and caller Cookie when Rust owns the per-account
+    //    CookieJar so reqwest always emits native `accept-encoding: gzip, zstd` and
+    //    isolated per-account cookies while preserving `content-encoding: zstd`).
     let forward_headers = filter_request_headers(&parts.headers, managed_cookie_jar);
 
     let method = parts.method;
@@ -826,7 +893,6 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use http::header::HeaderName;
 
     #[test]
     fn auth_constant_time_check() {
@@ -1123,5 +1189,520 @@ mod tests {
 
         headers.remove(header::AUTHORIZATION);
         assert_eq!(extract_account_pool_tag(&headers), "anon");
+        assert_eq!(DEFAULT_MAX_CACHED_CLIENTS, 1024);
+    }
+
+    #[test]
+    fn filter_request_headers_honors_bridge_header_order_and_appends_remaining() {
+        let mut incoming = HeaderMap::new();
+        // Insert headers in deliberately scrambled order.
+        incoming.insert(
+            header::USER_AGENT,
+            HeaderValue::from_static("codex_cli_rs/0.114.0 (Ubuntu 24.04; x86_64) xterm-256color"),
+        );
+        incoming.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer tok-123"),
+        );
+        incoming.insert(
+            HeaderName::from_static(HEADER_CHATGPT_ACCOUNT_ID),
+            HeaderValue::from_static("acct-9999"),
+        );
+        incoming.insert(
+            HeaderName::from_static("originator"),
+            HeaderValue::from_static("codex_cli_rs"),
+        );
+        incoming.insert(
+            header::CONTENT_ENCODING,
+            HeaderValue::from_static("zstd"),
+        );
+        incoming.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        incoming.insert(
+            header::ACCEPT,
+            HeaderValue::from_static("text/event-stream"),
+        );
+        incoming.insert(
+            HeaderName::from_static("x-codex-beta-features"),
+            HeaderValue::from_static("responses_websockets"),
+        );
+        incoming.insert(
+            HeaderName::from_static("x-codex-turn-state"),
+            HeaderValue::from_static("turn-state-val"),
+        );
+        incoming.insert(
+            HeaderName::from_static("x-codex-turn-metadata"),
+            HeaderValue::from_static(r#"{"cwd":"/workspace"}"#),
+        );
+        incoming.insert(
+            HeaderName::from_static("x-codex-window-id"),
+            HeaderValue::from_static("win-01"),
+        );
+        incoming.insert(
+            HeaderName::from_static("x-client-request-id"),
+            HeaderValue::from_static("req-01"),
+        );
+        incoming.insert(
+            HeaderName::from_static("session_id"),
+            HeaderValue::from_static("sess-01"),
+        );
+        incoming.insert(
+            HeaderName::from_static("openai-beta"),
+            HeaderValue::from_static("responses=experimental"),
+        );
+        incoming.insert(
+            HeaderName::from_static("version"),
+            HeaderValue::from_static("0.114.0"),
+        );
+        // Multi-value header listed in order hint.
+        incoming.append(
+            HeaderName::from_static("x-multi-ordered"),
+            HeaderValue::from_static("first"),
+        );
+        incoming.append(
+            HeaderName::from_static("x-multi-ordered"),
+            HeaderValue::from_static("second"),
+        );
+        // Remaining unlisted headers (including a multi-value header) to verify
+        // deterministic ASCII lexicographical append at the tail.
+        incoming.insert(
+            HeaderName::from_static("x-zebra"),
+            HeaderValue::from_static("z-val"),
+        );
+        incoming.append(
+            HeaderName::from_static("x-alpha"),
+            HeaderValue::from_static("a1"),
+        );
+        incoming.append(
+            HeaderName::from_static("x-alpha"),
+            HeaderValue::from_static("a2"),
+        );
+        incoming.insert(
+            HeaderName::from_static(HEADER_BRIDGE_HEADER_ORDER),
+            HeaderValue::from_static(
+                " Version , OpenAI-Beta , session_id, x-client-request-id, x-codex-window-id, \
+                 x-codex-turn-metadata, x-codex-turn-state, x-codex-beta-features, accept, \
+                 content-type, content-encoding, originator, chatgpt-account-id, authorization, \
+                 user-agent, x-multi-ordered, x-absent-header ",
+            ),
+        );
+
+        let out = filter_request_headers(&incoming, true);
+        assert!(!out.contains_key(HEADER_BRIDGE_HEADER_ORDER));
+        assert_eq!(out.get(header::CONTENT_ENCODING).unwrap(), "zstd");
+
+        let emitted_pairs: Vec<(&str, &str)> = out
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.to_str().unwrap()))
+            .collect();
+
+        assert_eq!(
+            emitted_pairs,
+            vec![
+                ("version", "0.114.0"),
+                ("openai-beta", "responses=experimental"),
+                ("session_id", "sess-01"),
+                ("x-client-request-id", "req-01"),
+                ("x-codex-window-id", "win-01"),
+                ("x-codex-turn-metadata", r#"{"cwd":"/workspace"}"#),
+                ("x-codex-turn-state", "turn-state-val"),
+                ("x-codex-beta-features", "responses_websockets"),
+                ("accept", "text/event-stream"),
+                ("content-type", "application/json"),
+                ("content-encoding", "zstd"),
+                ("originator", "codex_cli_rs"),
+                ("chatgpt-account-id", "acct-9999"),
+                ("authorization", "Bearer tok-123"),
+                (
+                    "user-agent",
+                    "codex_cli_rs/0.114.0 (Ubuntu 24.04; x86_64) xterm-256color"
+                ),
+                ("x-multi-ordered", "first"),
+                ("x-multi-ordered", "second"),
+                ("x-alpha", "a1"),
+                ("x-alpha", "a2"),
+                ("x-zebra", "z-val"),
+            ]
+        );
+
+        // Without X-Bridge-Header-Order, remaining allowed headers must be deterministically
+        // sorted in ASCII lexicographical order.
+        let mut no_order = HeaderMap::new();
+        no_order.insert(HeaderName::from_static("x-z"), HeaderValue::from_static("3"));
+        no_order.insert(HeaderName::from_static("x-a"), HeaderValue::from_static("1"));
+        no_order.insert(HeaderName::from_static("x-m"), HeaderValue::from_static("2"));
+        let deterministic = filter_request_headers(&no_order, true);
+        let det_keys: Vec<&str> = deterministic.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(det_keys, vec!["x-a", "x-m", "x-z"]);
+    }
+
+    #[test]
+    fn filter_request_headers_order_cannot_smuggle_forbidden_headers() {
+        let mut incoming = HeaderMap::new();
+        incoming.insert(
+            header::HOST,
+            HeaderValue::from_static("codex-tls-bridge:8090"),
+        );
+        incoming.insert(
+            HeaderName::from_static(HEADER_BRIDGE_AUTH),
+            HeaderValue::from_static("super-secret-token"),
+        );
+        incoming.insert(
+            HeaderName::from_static(HEADER_BRIDGE_TARGET_URL),
+            HeaderValue::from_static("https://chatgpt.com/backend-api/codex/responses"),
+        );
+        incoming.insert(
+            HeaderName::from_static(HEADER_BRIDGE_PROXY_URL),
+            HeaderValue::from_static("socks5://u:p@1.2.3.4:1080"),
+        );
+        incoming.insert(
+            HeaderName::from_static(HEADER_BRIDGE_ACCOUNT_ID),
+            HeaderValue::from_static("sub2api-7"),
+        );
+        incoming.insert(
+            header::COOKIE,
+            HeaderValue::from_static("__cf_bm=smuggled"),
+        );
+        incoming.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("br, deflate"),
+        );
+        incoming.insert(
+            header::CONNECTION,
+            HeaderValue::from_static("keep-alive, x-custom-hop"),
+        );
+        incoming.insert(
+            HeaderName::from_static("keep-alive"),
+            HeaderValue::from_static("timeout=5"),
+        );
+        incoming.insert(
+            HeaderName::from_static("x-custom-hop"),
+            HeaderValue::from_static("drop-me"),
+        );
+        incoming.insert(
+            header::TRANSFER_ENCODING,
+            HeaderValue::from_static("chunked"),
+        );
+        incoming.insert(header::CONTENT_LENGTH, HeaderValue::from_static("128"));
+        incoming.insert(
+            header::PROXY_AUTHORIZATION,
+            HeaderValue::from_static("Basic secret"),
+        );
+        incoming.insert(
+            HeaderName::from_static("proxy-connection"),
+            HeaderValue::from_static("keep-alive"),
+        );
+        incoming.insert(
+            header::USER_AGENT,
+            HeaderValue::from_static("codex_cli_rs/0.114.0"),
+        );
+        incoming.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer ok"),
+        );
+        incoming.insert(
+            HeaderName::from_static(HEADER_BRIDGE_HEADER_ORDER),
+            HeaderValue::from_static(
+                "host,x-bridge-auth,x-bridge-target-url,x-bridge-proxy-url,x-bridge-account-id,\
+                 x-bridge-header-order,cookie,accept-encoding,connection,keep-alive,x-custom-hop,\
+                 transfer-encoding,content-length,proxy-authorization,proxy-connection,\
+                 user-agent,authorization",
+            ),
+        );
+
+        let managed = filter_request_headers(&incoming, true);
+        let managed_keys: Vec<&str> = managed.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(managed_keys, vec!["user-agent", "authorization"]);
+
+        // Even when strip_cookie = false (anonymous mode), only cookie is allowed while
+        // host, x-bridge-*, accept-encoding, connection, hop-by-hop, and TE+CL stay blocked.
+        let anon = filter_request_headers(&incoming, false);
+        let anon_keys: Vec<&str> = anon.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(anon_keys, vec!["cookie", "user-agent", "authorization"]);
+    }
+
+    #[test]
+    fn filter_request_headers_caps_order_entries_at_64_and_deduplicates() {
+        // Part A: 70 distinct headers requested in reverse order -> first 64 follow the order
+        // hint, remaining 6 are preserved and appended in ascending ASCII lexicographical order.
+        let mut incoming = HeaderMap::new();
+        for i in 0..70 {
+            let name = HeaderName::from_bytes(format!("x-h-{i:02}").as_bytes()).unwrap();
+            let val = HeaderValue::from_str(&format!("v-{i:02}")).unwrap();
+            incoming.insert(name, val);
+        }
+        let reverse_order = (0..70)
+            .rev()
+            .map(|i| format!("x-h-{i:02}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        incoming.insert(
+            HeaderName::from_static(HEADER_BRIDGE_HEADER_ORDER),
+            HeaderValue::from_str(&reverse_order).unwrap(),
+        );
+
+        let out = filter_request_headers(&incoming, true);
+        let out_keys: Vec<&str> = out.iter().map(|(k, _)| k.as_str()).collect();
+        let mut expected: Vec<String> = (6..70).rev().map(|i| format!("x-h-{i:02}")).collect();
+        expected.extend((0..6).map(|i| format!("x-h-{i:02}")));
+        let expected_refs: Vec<&str> = expected.iter().map(String::as_str).collect();
+        assert_eq!(out_keys.len(), 70);
+        assert_eq!(out_keys, expected_refs);
+
+        // Part B: duplicate entries (including on a multi-value header) + invalid/empty tokens
+        // are safely deduplicated and truncated at 64 without dropping any allowed headers.
+        let mut dup_incoming = HeaderMap::new();
+        dup_incoming.append(
+            HeaderName::from_static("x-h-69"),
+            HeaderValue::from_static("first"),
+        );
+        dup_incoming.append(
+            HeaderName::from_static("x-h-69"),
+            HeaderValue::from_static("second"),
+        );
+        for i in 0..69 {
+            let name = HeaderName::from_bytes(format!("x-h-{i:02}").as_bytes()).unwrap();
+            dup_incoming.insert(name, HeaderValue::from_str(&format!("v-{i:02}")).unwrap());
+        }
+        let mut parts = vec![
+            "".to_owned(),
+            "   ".to_owned(),
+            "invalid header name".to_owned(),
+            "x-h-69".to_owned(),
+            "X-H-69".to_owned(),
+        ];
+        parts.extend((0..69).rev().map(|i| format!("x-h-{i:02}")));
+        dup_incoming.insert(
+            HeaderName::from_static(HEADER_BRIDGE_HEADER_ORDER),
+            HeaderValue::from_str(&parts.join(",")).unwrap(),
+        );
+
+        let dup_out = filter_request_headers(&dup_incoming, true);
+        // x-h-69 must keep its exact 2 values (not 4) and appear first.
+        let h69_vals: Vec<&str> = dup_out
+            .get_all("x-h-69")
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(h69_vals, vec!["first", "second"]);
+
+        // Total entries = 69 single-value + 2 values for x-h-69 = 71 (zero headers dropped).
+        assert_eq!(dup_out.len(), 71);
+        // 64 valid entries processed: x-h-69 (slot 1), x-h-69 dup (slot 2), x-h-68..=x-h-07 (slots 3..=64);
+        // remaining x-h-00..=x-h-06 follow in ascending ASCII order.
+        let mut unique_keys = Vec::with_capacity(70);
+        for (k, _) in dup_out.iter() {
+            if unique_keys.last().copied() != Some(k.as_str()) {
+                unique_keys.push(k.as_str());
+            }
+        }
+        let mut expected_dup: Vec<String> = (7..70).rev().map(|i| format!("x-h-{i:02}")).collect();
+        expected_dup.extend((0..7).map(|i| format!("x-h-{i:02}")));
+        let expected_dup_refs: Vec<&str> = expected_dup.iter().map(String::as_str).collect();
+        assert_eq!(unique_keys, expected_dup_refs);
+    }
+
+    #[tokio::test]
+    async fn reqwest_emits_exact_wire_header_order_from_bridge_header_order() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut raw = Vec::with_capacity(4096);
+            let mut chunk = [0u8; 1024];
+
+            let header_end = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        return pos;
+                    }
+                    stream.readable().await.unwrap();
+                    match stream.try_read(&mut chunk) {
+                        Ok(0) => panic!("EOF before complete HTTP request headers"),
+                        Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                        Err(ref err) if err.kind() == std::io::ErrorKind::WouldBlock => continue,
+                        Err(err) => panic!("read failed: {err}"),
+                    }
+                }
+            })
+            .await
+            .expect("timed out waiting for raw HTTP headers");
+
+            let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+            let mut written = 0;
+            while written < resp.len() {
+                stream.writable().await.unwrap();
+                match stream.try_write(&resp[written..]) {
+                    Ok(0) => break,
+                    Ok(n) => written += n,
+                    Err(ref err) if err.kind() == std::io::ErrorKind::WouldBlock => continue,
+                    Err(err) => panic!("write failed: {err}"),
+                }
+            }
+
+            let head = std::str::from_utf8(&raw[..header_end]).unwrap();
+            let mut wire_headers = Vec::new();
+            for line in head.split("\r\n").skip(1) {
+                if let Some((name, value)) = line.split_once(':') {
+                    wire_headers.push((name.trim().to_ascii_lowercase(), value.trim().to_owned()));
+                }
+            }
+            wire_headers
+        });
+
+        let expected_codex_order = vec![
+            "version",
+            "openai-beta",
+            "session_id",
+            "x-client-request-id",
+            "x-codex-window-id",
+            "x-codex-turn-metadata",
+            "x-codex-turn-state",
+            "x-codex-beta-features",
+            "accept",
+            "content-type",
+            "content-encoding",
+            "originator",
+            "chatgpt-account-id",
+            "authorization",
+            "user-agent",
+        ];
+
+        let mut incoming = HeaderMap::new();
+        // Insert in reverse/scrambled order plus forbidden headers to verify both filtering
+        // and exact wire ordering through real reqwest 0.12 + hyper.
+        incoming.insert(
+            header::USER_AGENT,
+            HeaderValue::from_static("codex_cli_rs/0.114.0 (Ubuntu 24.04; x86_64) xterm-256color"),
+        );
+        incoming.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer wire-test-token"),
+        );
+        incoming.insert(
+            HeaderName::from_static(HEADER_CHATGPT_ACCOUNT_ID),
+            HeaderValue::from_static("acct-wire-test"),
+        );
+        incoming.insert(
+            HeaderName::from_static("originator"),
+            HeaderValue::from_static("codex_cli_rs"),
+        );
+        incoming.insert(
+            header::CONTENT_ENCODING,
+            HeaderValue::from_static("zstd"),
+        );
+        incoming.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        incoming.insert(
+            header::ACCEPT,
+            HeaderValue::from_static("text/event-stream"),
+        );
+        incoming.insert(
+            HeaderName::from_static("x-codex-beta-features"),
+            HeaderValue::from_static("responses_websockets"),
+        );
+        incoming.insert(
+            HeaderName::from_static("x-codex-turn-state"),
+            HeaderValue::from_static("turn-wire-state"),
+        );
+        incoming.insert(
+            HeaderName::from_static("x-codex-turn-metadata"),
+            HeaderValue::from_static(r#"{"cwd":"/repo"}"#),
+        );
+        incoming.insert(
+            HeaderName::from_static("x-codex-window-id"),
+            HeaderValue::from_static("win-wire"),
+        );
+        incoming.insert(
+            HeaderName::from_static("x-client-request-id"),
+            HeaderValue::from_static("req-wire"),
+        );
+        incoming.insert(
+            HeaderName::from_static("session_id"),
+            HeaderValue::from_static("sess-wire"),
+        );
+        incoming.insert(
+            HeaderName::from_static("openai-beta"),
+            HeaderValue::from_static("responses=experimental"),
+        );
+        incoming.insert(
+            HeaderName::from_static("version"),
+            HeaderValue::from_static("0.114.0"),
+        );
+        incoming.insert(
+            HeaderName::from_static(HEADER_BRIDGE_AUTH),
+            HeaderValue::from_static("bridge-secret"),
+        );
+        incoming.insert(
+            header::COOKIE,
+            HeaderValue::from_static("__cf_bm=must-not-leak"),
+        );
+        incoming.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("br"),
+        );
+        incoming.insert(
+            HeaderName::from_static(HEADER_BRIDGE_HEADER_ORDER),
+            HeaderValue::from_str(&format!(
+                "host,x-bridge-auth,cookie,accept-encoding,{}",
+                expected_codex_order.join(",")
+            ))
+            .unwrap(),
+        );
+
+        let forward_headers = filter_request_headers(&incoming, true);
+        let client = build_reqwest_client(None, false).unwrap();
+        let resp = client
+            .post(format!("http://{addr}/backend-api/codex/responses"))
+            .headers(forward_headers)
+            .body(b"zstd-payload".to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let wire_headers = server_task.await.unwrap();
+        let wire_names: Vec<&str> = wire_headers.iter().map(|(k, _)| k.as_str()).collect();
+
+        // Forbidden headers must never appear on the wire.
+        assert!(!wire_names.contains(&HEADER_BRIDGE_AUTH));
+        assert!(!wire_names.contains(&HEADER_BRIDGE_HEADER_ORDER));
+        assert!(!wire_names.contains(&"cookie"));
+
+        // `content-encoding: zstd` must survive untouched, and reqwest must inject its native
+        // `accept-encoding` (gzip + zstd, no br).
+        let content_encoding = wire_headers
+            .iter()
+            .find(|(k, _)| k == "content-encoding")
+            .map(|(_, v)| v.as_str());
+        assert_eq!(content_encoding, Some("zstd"));
+
+        let accept_encoding = wire_headers
+            .iter()
+            .find(|(k, _)| k == "accept-encoding")
+            .map(|(_, v)| v.as_str())
+            .expect("reqwest must emit native accept-encoding");
+        assert!(accept_encoding.contains("gzip"));
+        assert!(accept_encoding.contains("zstd"));
+        assert!(!accept_encoding.contains("br"));
+
+        // Extract forwarded application headers on the TCP wire (excluding transport-generated
+        // host / content-length / accept-encoding) and verify 100% exact wire order match.
+        let forwarded_wire_names: Vec<&str> = wire_names
+            .iter()
+            .copied()
+            .filter(|name| !matches!(*name, "host" | "content-length" | "accept-encoding"))
+            .collect();
+        assert_eq!(
+            forwarded_wire_names, expected_codex_order,
+            "raw TCP wire headers did not match X-Bridge-Header-Order; full wire headers: {wire_headers:?}"
+        );
     }
 }
