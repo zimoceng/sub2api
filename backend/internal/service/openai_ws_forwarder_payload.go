@@ -88,6 +88,36 @@ func (s *OpenAIGatewayService) buildOpenAIWSHeaders(
 	routingModel string,
 	routingServiceTier string,
 ) (http.Header, openAIWSSessionHeaderResolution, error) {
+	return s.buildOpenAIWSHeadersWithTurnStateGuard(
+		ctx,
+		c,
+		account,
+		token,
+		decision,
+		isCodexCLI,
+		turnState,
+		turnMetadata,
+		promptCacheKey,
+		routingModel,
+		routingServiceTier,
+		true,
+	)
+}
+
+func (s *OpenAIGatewayService) buildOpenAIWSHeadersWithTurnStateGuard(
+	ctx context.Context,
+	c *gin.Context,
+	account *Account,
+	token string,
+	decision OpenAIWSProtocolDecision,
+	isCodexCLI bool,
+	turnState string,
+	turnMetadata string,
+	promptCacheKey string,
+	routingModel string,
+	routingServiceTier string,
+	guardClientTurnState bool,
+) (http.Header, openAIWSSessionHeaderResolution, error) {
 	headers := make(http.Header)
 	if account == nil || !account.IsOpenAIAgentIdentity() {
 		headers.Set("authorization", "Bearer "+token)
@@ -140,6 +170,9 @@ func (s *OpenAIGatewayService) buildOpenAIWSHeaders(
 	}
 	if state := strings.TrimSpace(turnState); state != "" {
 		headers.Set(openAIWSTurnStateHeader, state)
+		if guardClientTurnState && c != nil && c.Request != nil && strings.TrimSpace(c.Request.Header.Get(openAIWSTurnStateHeader)) == state {
+			s.guardOpenAICodexTurnStateEchoWithFallback(c, account, headers, promptCacheKey)
+		}
 	}
 	if metadata := strings.TrimSpace(turnMetadata); metadata != "" {
 		headers.Set(openAIWSTurnMetadataHeader, metadata)

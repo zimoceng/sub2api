@@ -545,8 +545,11 @@ type OpenAIGatewayService struct {
 	// openaiCodexTurnStateOrigins: 下游会话 seed → openAICodexTurnStateOrigin，
 	// 记录最近一次向该会话下发 x-codex-turn-state 的铸造账号，供出站守卫
 	// 剥离跨账号回带（openai_codex_turn_state.go）。
-	openaiCodexTurnStateOrigins sync.Map
-	openaiCodexTurnStateWrites  atomic.Uint64
+	openaiCodexTurnStateOrigins        sync.Map
+	openaiCodexTurnStateWrites         atomic.Uint64
+	openaiCodexTurnStatePersistSemOnce sync.Once
+	openaiCodexTurnStatePersistSem     chan struct{}
+	openaiCodexTurnStatePersistWG      sync.WaitGroup
 
 	// Milestone 3B: opt-in Proactive Handoff Checkpoint 后台单飞、失败冷却与有界并发控制
 	openaiHandoffInFlight    sync.Map // key: compaction digest (string), value: struct{}

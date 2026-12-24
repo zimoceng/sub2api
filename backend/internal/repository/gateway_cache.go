@@ -212,6 +212,7 @@ var _ service.GatewayStickySessionCompareCache = (*gatewayCache)(nil)
 var _ service.OpenAIEncryptedContentOwnerCache = (*gatewayCache)(nil)
 var _ service.OpenAIHandoffCheckpointCache = (*gatewayCache)(nil)
 var _ service.GatewayActiveHeavySessionStore = (*gatewayCache)(nil)
+var _ service.OpenAICodexTurnStateOriginCache = (*gatewayCache)(nil)
 
 const (
 	grokVideoPendingBillingPrefix = "grok_video_pending:"
@@ -1119,4 +1120,85 @@ func (c *gatewayCache) TryClaimHandoffCheckpointGeneration(ctx context.Context, 
 	defer cancel()
 
 	return c.rdb.SetNX(ctx, openAIHandoffCheckpointLockPrefix+digest, "1", ttl).Result()
+}
+
+const (
+	openAICodexTurnStateOriginPrefix        = "openai:turn_state_origin:"
+	openAICodexTurnStateOriginDefaultTTL    = time.Hour
+	openAICodexTurnStateOriginWriteTimeout  = 2 * time.Second
+	openAICodexTurnStateOriginReadTimeout   = 500 * time.Millisecond
+	openAICodexTurnStateOriginDeleteTimeout = 1 * time.Second
+)
+
+func buildOpenAICodexTurnStateOriginKey(seed string) string {
+	sum := sha256.Sum256([]byte(seed))
+	return openAICodexTurnStateOriginPrefix + hex.EncodeToString(sum[:])
+}
+
+func (c *gatewayCache) BindCodexTurnStateOrigin(ctx context.Context, seed string, accountID int64, ttl time.Duration) error {
+	if c == nil || c.rdb == nil {
+		return errors.New("gateway cache unavailable")
+	}
+	seed = strings.TrimSpace(seed)
+	if seed == "" || accountID <= 0 {
+		return nil
+	}
+	if ttl <= 0 {
+		ttl = openAICodexTurnStateOriginDefaultTTL
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	// 无条件封顶写超时（2s），防止调用方携带长请求 deadline 绕过保护。
+	ctx, cancel := context.WithTimeout(ctx, openAICodexTurnStateOriginWriteTimeout)
+	defer cancel()
+
+	return c.rdb.Set(ctx, buildOpenAICodexTurnStateOriginKey(seed), accountID, ttl).Err()
+}
+
+func (c *gatewayCache) GetCodexTurnStateOrigin(ctx context.Context, seed string) (int64, error) {
+	if c == nil || c.rdb == nil {
+		return 0, errors.New("gateway cache unavailable")
+	}
+	seed = strings.TrimSpace(seed)
+	if seed == "" {
+		return 0, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	// 无条件封顶读超时（500ms），防止调用方携带长请求 deadline 绕过读保护。
+	ctx, cancel := context.WithTimeout(ctx, openAICodexTurnStateOriginReadTimeout)
+	defer cancel()
+
+	raw, err := c.rdb.Get(ctx, buildOpenAICodexTurnStateOriginKey(seed)).Result()
+	if err != nil {
+		if errors.Is(err, redis.Nil) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	accountID, parseErr := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+	if parseErr != nil || accountID <= 0 {
+		return 0, nil
+	}
+	return accountID, nil
+}
+
+func (c *gatewayCache) DeleteCodexTurnStateOrigin(ctx context.Context, seed string) error {
+	if c == nil || c.rdb == nil {
+		return errors.New("gateway cache unavailable")
+	}
+	seed = strings.TrimSpace(seed)
+	if seed == "" {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	// 无条件封顶删除超时（1s），防止调用方携带长请求 deadline 绕过保护。
+	ctx, cancel := context.WithTimeout(ctx, openAICodexTurnStateOriginDeleteTimeout)
+	defer cancel()
+
+	return c.rdb.Del(ctx, buildOpenAICodexTurnStateOriginKey(seed)).Err()
 }

@@ -2,15 +2,21 @@ package service
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
+	coderws "github.com/coder/websocket"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 func newTurnStateTestContext(t *testing.T, apiKeyID int64, sessionID string) (*gin.Context, *httptest.ResponseRecorder) {
@@ -464,4 +470,662 @@ func TestBuildOpenAIWSHeaders_CarriesSessionBetaFeatures(t *testing.T) {
 	apiKeyHeaders := build(t, &Account{Platform: PlatformOpenAI, Type: AccountTypeAPIKey}, "")
 	require.Empty(t, apiKeyHeaders.Get("x-codex-beta-features"),
 		"非 Codex 后端不注入")
+}
+
+type stubTurnStateOriginGatewayCache struct {
+	stubGatewayCache
+	mu          sync.Mutex
+	origins     map[string]int64
+	bindDelay   time.Duration
+	getDelay    time.Duration
+	bindErr     error
+	getErr      error
+	bindCalls   atomic.Int32
+	getCalls    atomic.Int32
+	deleteCalls atomic.Int32
+}
+
+var _ OpenAICodexTurnStateOriginCache = (*stubTurnStateOriginGatewayCache)(nil)
+
+func newStubTurnStateOriginGatewayCache() *stubTurnStateOriginGatewayCache {
+	return &stubTurnStateOriginGatewayCache{
+		origins: make(map[string]int64),
+	}
+}
+
+func (c *stubTurnStateOriginGatewayCache) BindCodexTurnStateOrigin(ctx context.Context, seed string, accountID int64, _ time.Duration) error {
+	c.bindCalls.Add(1)
+	c.mu.Lock()
+	delay := c.bindDelay
+	retErr := c.bindErr
+	c.mu.Unlock()
+	if delay > 0 {
+		select {
+		case <-time.After(delay):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	if retErr != nil {
+		return retErr
+	}
+	c.mu.Lock()
+	if c.origins == nil {
+		c.origins = make(map[string]int64)
+	}
+	c.origins[seed] = accountID
+	c.mu.Unlock()
+	return nil
+}
+
+func (c *stubTurnStateOriginGatewayCache) GetCodexTurnStateOrigin(ctx context.Context, seed string) (int64, error) {
+	c.getCalls.Add(1)
+	c.mu.Lock()
+	delay := c.getDelay
+	retErr := c.getErr
+	c.mu.Unlock()
+	if delay > 0 {
+		select {
+		case <-time.After(delay):
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		}
+	}
+	if retErr != nil {
+		return 0, retErr
+	}
+	c.mu.Lock()
+	ownerID := c.origins[seed]
+	c.mu.Unlock()
+	return ownerID, nil
+}
+
+func (c *stubTurnStateOriginGatewayCache) DeleteCodexTurnStateOrigin(_ context.Context, seed string) error {
+	c.deleteCalls.Add(1)
+	c.mu.Lock()
+	delete(c.origins, seed)
+	c.mu.Unlock()
+	return nil
+}
+
+func TestTurnStateOriginRedis_MultiReplicaStripKeepL1BackfillAndZeroHotPathOverhead(t *testing.T) {
+	sharedCache := newStubTurnStateOriginGatewayCache()
+	pod1 := &OpenAIGatewayService{cache: sharedCache}
+	pod2 := &OpenAIGatewayService{cache: sharedCache}
+
+	accountA := &Account{ID: 101}
+	accountB := &Account{ID: 202}
+
+	// Zero hot-path overhead: no x-codex-turn-state or no seed -> 0 Redis calls.
+	cNoHeader, _ := newTurnStateTestContext(t, 7, "sess-zero")
+	pod2.guardOpenAICodexTurnStateEcho(cNoHeader, accountB, http.Header{})
+	cNoSeed, _ := newTurnStateTestContext(t, 7, "")
+	pod2.guardOpenAICodexTurnStateEcho(cNoSeed, accountB, http.Header{"X-Codex-Turn-State": []string{"blob-any"}})
+	require.Zero(t, sharedCache.getCalls.Load(), "must not query Redis without turn-state header and session seed")
+
+	// Staged attempt that is never committed must NOT write to Redis.
+	var staged http.Header
+	stageOpenAICodexTurnState(&staged, http.Header{"X-Codex-Turn-State": []string{"blob-abandoned"}})
+	pod1.waitCodexTurnStatePersistForTest()
+	require.Zero(t, sharedCache.bindCalls.Load(), "staged turn-state must not persist to Redis before commit")
+
+	// Pod 1 records Account A provenance -> persisted asynchronously to shared Redis.
+	c1, _ := newTurnStateTestContext(t, 7, "sess-replica")
+	upstreamA := http.Header{}
+	upstreamA.Set("x-codex-turn-state", "blob-A")
+	pod1.relayOpenAICodexTurnState(c1, accountA, upstreamA)
+	pod1.waitCodexTurnStatePersistForTest()
+	require.Equal(t, int32(1), sharedCache.bindCalls.Load())
+
+	// Pod 2 has cold L1: queries Redis once, strips for Account B, and backfills Pod 2 L1.
+	c2B, _ := newTurnStateTestContext(t, 7, "sess-replica")
+	hForB := http.Header{"X-Codex-Turn-State": []string{"blob-A"}}
+	pod2.guardOpenAICodexTurnStateEcho(c2B, accountB, hForB)
+	require.Empty(t, hForB.Get("x-codex-turn-state"), "cold Pod 2 must strip foreign turn-state via Redis")
+	require.Equal(t, int32(1), sharedCache.getCalls.Load())
+
+	// Subsequent checks on Pod 2 hit warm L1 with 0 Redis calls (keep for Account A, strip for Account B).
+	c2A, _ := newTurnStateTestContext(t, 7, "sess-replica")
+	hForA := http.Header{"X-Codex-Turn-State": []string{"blob-A"}}
+	pod2.guardOpenAICodexTurnStateEcho(c2A, accountA, hForA)
+	require.Equal(t, "blob-A", hForA.Get("x-codex-turn-state"), "same Account A must keep turn-state")
+	require.Equal(t, int32(1), sharedCache.getCalls.Load(), "warm L1 must incur 0 Redis reads")
+
+	hForB2 := http.Header{"X-Codex-Turn-State": []string{"blob-A"}}
+	pod2.guardOpenAICodexTurnStateEcho(c2B, accountB, hForB2)
+	require.Empty(t, hForB2.Get("x-codex-turn-state"))
+	require.Equal(t, int32(1), sharedCache.getCalls.Load(), "warm L1 must incur 0 Redis reads")
+
+	// Expired L1 on Pod 2 falls through to Redis and refreshes L1.
+	pod2.openaiCodexTurnStateOrigins.Store("7\x00sess-replica", openAICodexTurnStateOrigin{
+		accountID: accountB.ID,
+		expiresAt: time.Now().Add(-time.Minute),
+	})
+	hAfterExpire := http.Header{"X-Codex-Turn-State": []string{"blob-A"}}
+	pod2.guardOpenAICodexTurnStateEcho(c2B, accountB, hAfterExpire)
+	require.Empty(t, hAfterExpire.Get("x-codex-turn-state"), "expired L1 must re-read fresh provenance from Redis")
+	require.Equal(t, int32(2), sharedCache.getCalls.Load())
+
+	// Prompt-cache-key fallback (no session-id header) also works across replicas.
+	body := []byte(`{"model":"gpt-5.4","prompt_cache_key":"pc-replica-99"}`)
+	c1PC, _ := newTurnStateTestContext(t, 9, "")
+	rememberOpenAICodexTurnStateBodyFallback(c1PC, body)
+	pod1.relayOpenAICodexTurnState(c1PC, accountA, upstreamA)
+	pod1.waitCodexTurnStatePersistForTest()
+
+	c2PC, _ := newTurnStateTestContext(t, 9, "")
+	hPCB := http.Header{"X-Codex-Turn-State": []string{"blob-A"}}
+	pod2.guardOpenAICodexTurnStateEchoWithBody(c2PC, accountB, hPCB, body)
+	require.Empty(t, hPCB.Get("x-codex-turn-state"))
+
+	hPCA := http.Header{"X-Codex-Turn-State": []string{"blob-A"}}
+	pod2.guardOpenAICodexTurnStateEchoWithBody(c2PC, accountA, hPCA, body)
+	require.Equal(t, "blob-A", hPCA.Get("x-codex-turn-state"))
+}
+
+func TestTurnStateOriginRedis_SlowWriteNonBlockingAndReadTimeoutFailOpen(t *testing.T) {
+	// 1. Slow Redis write (300ms): noteOpenAICodexTurnStateProvenance must return immediately
+	//    (L1 updated synchronously, Redis persisted asynchronously).
+	slowCache := newStubTurnStateOriginGatewayCache()
+	slowCache.bindDelay = 300 * time.Millisecond
+	pod1 := &OpenAIGatewayService{cache: slowCache}
+
+	c1, _ := newTurnStateTestContext(t, 11, "sess-slow-write")
+	start := time.Now()
+	pod1.noteOpenAICodexTurnStateProvenance(c1, &Account{ID: 101})
+	elapsed := time.Since(start)
+	require.Less(t, elapsed, 150*time.Millisecond, "async Redis persist must not block hot path")
+
+	// L1 is immediately effective on Pod 1 before Redis finishes.
+	hL1 := http.Header{"X-Codex-Turn-State": []string{"blob-A"}}
+	pod1.guardOpenAICodexTurnStateEcho(c1, &Account{ID: 202}, hL1)
+	require.Empty(t, hL1.Get("x-codex-turn-state"))
+
+	// After async persist completes, Redis holds the origin.
+	pod1.waitCodexTurnStatePersistForTest()
+	ownerID, err := slowCache.GetCodexTurnStateOrigin(context.Background(), "11\x00sess-slow-write")
+	require.NoError(t, err)
+	require.Equal(t, int64(101), ownerID)
+
+	// 2. Slow Redis read (> 500ms timeout cap): cold Pod 2 must Fail-Open without false stripping.
+	slowCache.mu.Lock()
+	slowCache.getDelay = 800 * time.Millisecond
+	slowCache.mu.Unlock()
+	pod2 := &OpenAIGatewayService{cache: slowCache}
+	c2, _ := newTurnStateTestContext(t, 11, "sess-slow-write")
+	hSlowRead := http.Header{"X-Codex-Turn-State": []string{"blob-A"}}
+	readStart := time.Now()
+	pod2.guardOpenAICodexTurnStateEcho(c2, &Account{ID: 202}, hSlowRead)
+	readElapsed := time.Since(readStart)
+	require.Equal(t, "blob-A", hSlowRead.Get("x-codex-turn-state"), "Redis read timeout must Fail-Open")
+	require.Less(t, readElapsed, 750*time.Millisecond, "read must respect 500ms timeout cap")
+
+	// 3. Redis read error: Fail-Open without false stripping.
+	errCache := newStubTurnStateOriginGatewayCache()
+	errCache.getErr = errors.New("redis connection reset")
+	pod3 := &OpenAIGatewayService{cache: errCache}
+	hErrRead := http.Header{"X-Codex-Turn-State": []string{"blob-A"}}
+	pod3.guardOpenAICodexTurnStateEcho(c2, &Account{ID: 202}, hErrRead)
+	require.Equal(t, "blob-A", hErrRead.Get("x-codex-turn-state"), "Redis read error must Fail-Open")
+}
+
+func TestBuildOpenAIWSHeaders_GuardsForeignClientTurnStateAndPreservesAccountScopedState(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	sharedCache := newStubTurnStateOriginGatewayCache()
+	pod1 := &OpenAIGatewayService{cache: sharedCache}
+	pod2 := &OpenAIGatewayService{cache: sharedCache}
+
+	accountA := &Account{
+		ID:          501,
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeOAuth,
+		Credentials: map[string]any{"chatgpt_account_id": "acct-a"},
+	}
+	accountB := &Account{
+		ID:          502,
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeOAuth,
+		Credentials: map[string]any{"chatgpt_account_id": "acct-b"},
+	}
+	decision := OpenAIWSProtocolDecision{Transport: OpenAIUpstreamTransportResponsesWebsocketV2}
+
+	cOrigin, _ := newTurnStateTestContext(t, 33, "sess-ws-hdr")
+	pod1.noteOpenAICodexTurnStateProvenance(cOrigin, accountA)
+	pod1.waitCodexTurnStatePersistForTest()
+
+	// Client echoes Account A's turn-state on Account B -> stripped by buildOpenAIWSHeaders.
+	cClient, _ := newTurnStateTestContext(t, 33, "sess-ws-hdr")
+	cClient.Request.Header.Set(openAIWSTurnStateHeader, "blob-from-A")
+	hdrB, _, err := pod2.buildOpenAIWSHeaders(
+		context.Background(), cClient, accountB, "tok-b", decision,
+		true, "blob-from-A", "", "", "gpt-5.4", "",
+	)
+	require.NoError(t, err)
+	require.Empty(t, hdrB.Get(openAIWSTurnStateHeader), "foreign client turn-state must be stripped for Account B")
+
+	// Client echoes Account A's turn-state on Account A -> preserved.
+	hdrA, _, err := pod2.buildOpenAIWSHeaders(
+		context.Background(), cClient, accountA, "tok-a", decision,
+		true, "blob-from-A", "", "", "gpt-5.4", "",
+	)
+	require.NoError(t, err)
+	require.Equal(t, "blob-from-A", hdrA.Get(openAIWSTurnStateHeader), "same-account turn-state must be preserved")
+
+	// Account-scoped turn-state retrieved from stateStore (differs from client header) -> NOT stripped.
+	hdrBOwn, _, err := pod2.buildOpenAIWSHeaders(
+		context.Background(), cClient, accountB, "tok-b", decision,
+		true, "blob-own-B", "", "", "gpt-5.4", "",
+	)
+	require.NoError(t, err)
+	require.Equal(t, "blob-own-B", hdrBOwn.Get(openAIWSTurnStateHeader), "account-isolated stateStore turn-state must not be stripped")
+}
+
+func TestOpenAIWSV2_TurnStateProvenanceAndCrossAccountEchoGuard(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	newWSCfg := func() *config.Config {
+		cfg := &config.Config{}
+		cfg.Security.URLAllowlist.Enabled = false
+		cfg.Security.URLAllowlist.AllowInsecureHTTP = true
+		cfg.Gateway.OpenAIWS.Enabled = true
+		cfg.Gateway.OpenAIWS.OAuthEnabled = true
+		cfg.Gateway.OpenAIWS.APIKeyEnabled = true
+		cfg.Gateway.OpenAIWS.ResponsesWebsocketsV2 = true
+		cfg.Gateway.OpenAIWS.MaxConnsPerAccount = 2
+		cfg.Gateway.OpenAIWS.MinIdlePerAccount = 0
+		cfg.Gateway.OpenAIWS.MaxIdlePerAccount = 0
+		return cfg
+	}
+
+	completedEvent := func(id string) []byte {
+		return []byte(`{"type":"response.completed","response":{"id":"` + id + `","model":"gpt-5.4","usage":{"input_tokens":2,"output_tokens":1}}}`)
+	}
+
+	sharedCache := newStubTurnStateOriginGatewayCache()
+	groupID := int64(9)
+	const apiKeyID = int64(71)
+
+	accountA := &Account{
+		ID:          601,
+		Name:        "ws-v2-acct-a",
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeOAuth,
+		Status:      StatusActive,
+		Schedulable: true,
+		Concurrency: 1,
+		Credentials: map[string]any{"access_token": "tok-a", "chatgpt_account_id": "acct-ws-a"},
+		Extra:       map[string]any{"responses_websockets_v2_enabled": true},
+	}
+	accountB := &Account{
+		ID:          602,
+		Name:        "ws-v2-acct-b",
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeOAuth,
+		Status:      StatusActive,
+		Schedulable: true,
+		Concurrency: 1,
+		Credentials: map[string]any{"access_token": "tok-b", "chatgpt_account_id": "acct-ws-b"},
+		Extra:       map[string]any{"responses_websockets_v2_enabled": true},
+	}
+
+	// Pod 1: Account A WSv2 handshake mints x-codex-turn-state -> records provenance in L1 + Redis.
+	cfg1 := newWSCfg()
+	handshakeA := http.Header{}
+	handshakeA.Set(openAIWSTurnStateHeader, "blob-wsv2-A")
+	dialer1 := &openAIWSCaptureDialer{
+		conn:      &openAIWSCaptureConn{events: [][]byte{completedEvent("resp_wsv2_a")}},
+		handshake: handshakeA,
+	}
+	pool1 := newOpenAIWSConnPool(cfg1)
+	pool1.setClientDialerForTest(dialer1)
+	defer pool1.Close()
+	pod1 := &OpenAIGatewayService{
+		cfg:                cfg1,
+		httpUpstream:       &httpUpstreamRecorder{},
+		cache:              sharedCache,
+		openaiWSResolver:   NewOpenAIWSProtocolResolver(cfg1),
+		toolCorrector:      NewCodexToolCorrector(),
+		openaiWSPool:       pool1,
+		openaiWSStateStore: NewOpenAIWSStateStore(sharedCache),
+	}
+
+	reqBody := []byte(`{"model":"gpt-5.4","stream":false,"input":[{"type":"message","role":"user","content":"hello"}]}`)
+	c1, rec1 := newTurnStateTestContext(t, apiKeyID, "sess-wsv2-e2e")
+	c1.Set("api_key", &APIKey{ID: apiKeyID, GroupID: &groupID})
+	res1, err := pod1.Forward(context.Background(), c1, accountA, reqBody)
+	require.NoError(t, err)
+	require.NotNil(t, res1)
+	require.Equal(t, "blob-wsv2-A", rec1.Header().Get("X-Codex-Turn-State"))
+	pod1.waitCodexTurnStatePersistForTest()
+
+	// Pod 2 (cold L1, sharing Redis): client echoes blob-wsv2-A.
+	// 2a. Routed to Account B -> stripped from upstream WS handshake headers!
+	cfg2 := newWSCfg()
+	dialer2B := &openAIWSCaptureDialer{
+		conn: &openAIWSCaptureConn{events: [][]byte{completedEvent("resp_wsv2_b")}},
+	}
+	pool2B := newOpenAIWSConnPool(cfg2)
+	pool2B.setClientDialerForTest(dialer2B)
+	defer pool2B.Close()
+	pod2B := &OpenAIGatewayService{
+		cfg:                cfg2,
+		httpUpstream:       &httpUpstreamRecorder{},
+		cache:              sharedCache,
+		openaiWSResolver:   NewOpenAIWSProtocolResolver(cfg2),
+		toolCorrector:      NewCodexToolCorrector(),
+		openaiWSPool:       pool2B,
+		openaiWSStateStore: NewOpenAIWSStateStore(sharedCache),
+	}
+
+	c2B, _ := newTurnStateTestContext(t, apiKeyID, "sess-wsv2-e2e")
+	c2B.Set("api_key", &APIKey{ID: apiKeyID, GroupID: &groupID})
+	c2B.Request.Header.Set(openAIWSTurnStateHeader, "blob-wsv2-A")
+	_, err = pod2B.Forward(context.Background(), c2B, accountB, reqBody)
+	require.NoError(t, err)
+	require.Empty(t, dialer2B.lastHeaders.Get(openAIWSTurnStateHeader), "WSv2 must strip foreign turn-state from Account A when routing to Account B")
+
+	// 2b. Account B has its own account-scoped state in stateStore -> foreign client blob-wsv2-A is stripped,
+	//     and Account B's own stateStore blob is preserved and sent!
+	dialer2BOwn := &openAIWSCaptureDialer{
+		conn: &openAIWSCaptureConn{events: [][]byte{completedEvent("resp_wsv2_b_own")}},
+	}
+	pool2BOwn := newOpenAIWSConnPool(cfg2)
+	pool2BOwn.setClientDialerForTest(dialer2BOwn)
+	defer pool2BOwn.Close()
+	stateStore2BOwn := NewOpenAIWSStateStore(sharedCache)
+	pod2BOwn := &OpenAIGatewayService{
+		cfg:                cfg2,
+		httpUpstream:       &httpUpstreamRecorder{},
+		cache:              sharedCache,
+		openaiWSResolver:   NewOpenAIWSProtocolResolver(cfg2),
+		toolCorrector:      NewCodexToolCorrector(),
+		openaiWSPool:       pool2BOwn,
+		openaiWSStateStore: stateStore2BOwn,
+	}
+	c2BOwn, _ := newTurnStateTestContext(t, apiKeyID, "sess-wsv2-e2e")
+	c2BOwn.Set("api_key", &APIKey{ID: apiKeyID, GroupID: &groupID})
+	c2BOwn.Request.Header.Set(openAIWSTurnStateHeader, "blob-wsv2-A")
+	scope, _ := resolveOpenAIWSExecutionScope(c2BOwn, reqBody, apiKeyID)
+	if scope == "" {
+		scope = pod2BOwn.GenerateSessionHash(c2BOwn, reqBody)
+	}
+	stateStore2BOwn.BindSessionTurnState(groupID, accountB.ID, scope, "blob-own-B", time.Hour)
+	_, err = pod2BOwn.Forward(context.Background(), c2BOwn, accountB, reqBody)
+	require.NoError(t, err)
+	require.Equal(t, "blob-own-B", dialer2BOwn.lastHeaders.Get(openAIWSTurnStateHeader), "Account B's own account-scoped stateStore turn-state must not be stripped")
+
+	// 2c. Routed to Account A on cold Pod 2 -> blob-wsv2-A is preserved!
+	dialer2A := &openAIWSCaptureDialer{
+		conn: &openAIWSCaptureConn{events: [][]byte{completedEvent("resp_wsv2_a2")}},
+	}
+	pool2A := newOpenAIWSConnPool(cfg2)
+	pool2A.setClientDialerForTest(dialer2A)
+	defer pool2A.Close()
+	pod2A := &OpenAIGatewayService{
+		cfg:                cfg2,
+		httpUpstream:       &httpUpstreamRecorder{},
+		cache:              sharedCache,
+		openaiWSResolver:   NewOpenAIWSProtocolResolver(cfg2),
+		toolCorrector:      NewCodexToolCorrector(),
+		openaiWSPool:       pool2A,
+		openaiWSStateStore: NewOpenAIWSStateStore(sharedCache),
+	}
+	c2A, _ := newTurnStateTestContext(t, apiKeyID, "sess-wsv2-e2e")
+	c2A.Set("api_key", &APIKey{ID: apiKeyID, GroupID: &groupID})
+	c2A.Request.Header.Set(openAIWSTurnStateHeader, "blob-wsv2-A")
+	_, err = pod2A.Forward(context.Background(), c2A, accountA, reqBody)
+	require.NoError(t, err)
+	require.Equal(t, "blob-wsv2-A", dialer2A.lastHeaders.Get(openAIWSTurnStateHeader), "WSv2 must preserve same-account turn-state on Account A")
+
+	// 2d. WS -> HTTP interoperability: HTTP echo guard on Pod 2 also strips blob-wsv2-A for Account B.
+	hHTTP := http.Header{"X-Codex-Turn-State": []string{"blob-wsv2-A"}}
+	pod2A.guardOpenAICodexTurnStateEcho(c2B, accountB, hHTTP)
+	require.Empty(t, hHTTP.Get(openAIWSTurnStateHeader), "WSv2 provenance must interoperate with HTTP echo guard across pods")
+}
+
+func TestOpenAIWSIngressNativeAndPassthrough_TurnStateProvenanceAndCrossAccountEchoGuard(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	runWSTurn := func(
+		t *testing.T,
+		svc *OpenAIGatewayService,
+		account *Account,
+		apiKeyID int64,
+		groupID int64,
+		sessionID string,
+		clientTurnState string,
+		firstPayload string,
+	) {
+		t.Helper()
+		serverErrCh := make(chan error, 1)
+		wsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conn, err := coderws.Accept(w, r, &coderws.AcceptOptions{
+				CompressionMode: coderws.CompressionContextTakeover,
+			})
+			if err != nil {
+				serverErrCh <- err
+				return
+			}
+			defer func() { _ = conn.CloseNow() }()
+
+			rec := httptest.NewRecorder()
+			ginCtx, _ := gin.CreateTestContext(rec)
+			req := r.Clone(r.Context())
+			req.Header = req.Header.Clone()
+			req.Header.Set("User-Agent", "codex_cli_rs/0.179.0")
+			if sessionID != "" {
+				req.Header.Set("session-id", sessionID)
+			}
+			if clientTurnState != "" {
+				req.Header.Set(openAIWSTurnStateHeader, clientTurnState)
+			}
+			ginCtx.Request = req
+			ginCtx.Set("api_key", &APIKey{ID: apiKeyID, GroupID: &groupID})
+
+			readCtx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+			_, firstMsg, readErr := conn.Read(readCtx)
+			cancel()
+			if readErr != nil {
+				serverErrCh <- readErr
+				return
+			}
+			serverErrCh <- svc.ProxyResponsesWebSocketFromClient(r.Context(), ginCtx, conn, account, "oauth-token", firstMsg, nil)
+		}))
+		defer wsServer.Close()
+
+		dialCtx, cancelDial := context.WithTimeout(context.Background(), 3*time.Second)
+		clientConn, _, err := coderws.Dial(dialCtx, "ws"+strings.TrimPrefix(wsServer.URL, "http"), nil)
+		cancelDial()
+		require.NoError(t, err)
+		defer func() { _ = clientConn.CloseNow() }()
+
+		writeCtx, cancelWrite := context.WithTimeout(context.Background(), 3*time.Second)
+		require.NoError(t, clientConn.Write(writeCtx, coderws.MessageText, []byte(firstPayload)))
+		cancelWrite()
+
+		readCtx, cancelRead := context.WithTimeout(context.Background(), 3*time.Second)
+		_, evt, readErr := clientConn.Read(readCtx)
+		cancelRead()
+		require.NoError(t, readErr)
+		require.NotEmpty(t, gjson.GetBytes(evt, "response.id").String())
+		_ = clientConn.Close(coderws.StatusNormalClosure, "done")
+
+		select {
+		case srvErr := <-serverErrCh:
+			if srvErr != nil {
+				require.Contains(t, srvErr.Error(), "StatusNormalClosure")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for ingress websocket turn")
+		}
+	}
+
+	newIngressCfg := func(defaultMode string) *config.Config {
+		cfg := &config.Config{}
+		cfg.Security.URLAllowlist.Enabled = false
+		cfg.Security.URLAllowlist.AllowInsecureHTTP = true
+		cfg.Gateway.OpenAIWS.Enabled = true
+		cfg.Gateway.OpenAIWS.OAuthEnabled = true
+		cfg.Gateway.OpenAIWS.APIKeyEnabled = true
+		cfg.Gateway.OpenAIWS.ResponsesWebsocketsV2 = true
+		cfg.Gateway.OpenAIWS.ModeRouterV2Enabled = true
+		cfg.Gateway.OpenAIWS.IngressModeDefault = defaultMode
+		cfg.Gateway.OpenAIWS.MaxConnsPerAccount = 2
+		cfg.Gateway.OpenAIWS.MinIdlePerAccount = 0
+		cfg.Gateway.OpenAIWS.MaxIdlePerAccount = 0
+		cfg.Gateway.OpenAIWS.DialTimeoutSeconds = 3
+		cfg.Gateway.OpenAIWS.ReadTimeoutSeconds = 3
+		cfg.Gateway.OpenAIWS.WriteTimeoutSeconds = 3
+		return cfg
+	}
+
+	completed := func(id string) []byte {
+		return []byte(`{"type":"response.completed","response":{"id":"` + id + `","model":"gpt-5.4","usage":{"input_tokens":1,"output_tokens":1}}}`)
+	}
+
+	t.Run("native_ws_ctx_pool", func(t *testing.T) {
+		sharedCache := newStubTurnStateOriginGatewayCache()
+		groupID := int64(15)
+		const apiKeyID = int64(81)
+		const sessionID = "sess-ingress-native-1"
+		payload := `{"type":"response.create","model":"gpt-5.4","stream":false,"input":[{"type":"message","role":"user","content":"hi"}]}`
+
+		accountA := &Account{
+			ID: 701, Name: "ingress-native-a", Platform: PlatformOpenAI, Type: AccountTypeOAuth,
+			Status: StatusActive, Schedulable: true, Concurrency: 1,
+			Credentials: map[string]any{"access_token": "tok-a", "chatgpt_account_id": "acct-na"},
+			Extra:       map[string]any{"openai_oauth_responses_websockets_v2_mode": OpenAIWSIngressModeCtxPool},
+		}
+		accountB := &Account{
+			ID: 702, Name: "ingress-native-b", Platform: PlatformOpenAI, Type: AccountTypeOAuth,
+			Status: StatusActive, Schedulable: true, Concurrency: 1,
+			Credentials: map[string]any{"access_token": "tok-b", "chatgpt_account_id": "acct-nb"},
+			Extra:       map[string]any{"openai_oauth_responses_websockets_v2_mode": OpenAIWSIngressModeCtxPool},
+		}
+
+		// Pod 1 (Account A): handshake returns x-codex-turn-state -> provenance recorded in L1 + Redis.
+		cfg1 := newIngressCfg(OpenAIWSIngressModeCtxPool)
+		handshakeA := http.Header{}
+		handshakeA.Set(openAIWSTurnStateHeader, "blob-native-A")
+		dialerA := &openAIWSCaptureDialer{
+			conn:      &openAIWSCaptureConn{events: [][]byte{completed("resp_native_a")}},
+			handshake: handshakeA,
+		}
+		pool1 := newOpenAIWSConnPool(cfg1)
+		pool1.setClientDialerForTest(dialerA)
+		defer pool1.Close()
+		pod1 := &OpenAIGatewayService{
+			cfg:                cfg1,
+			httpUpstream:       &httpUpstreamRecorder{},
+			cache:              sharedCache,
+			openaiWSResolver:   NewOpenAIWSProtocolResolver(cfg1),
+			toolCorrector:      NewCodexToolCorrector(),
+			openaiWSPool:       pool1,
+			openaiWSStateStore: NewOpenAIWSStateStore(sharedCache),
+		}
+		runWSTurn(t, pod1, accountA, apiKeyID, groupID, sessionID, "", payload)
+		pod1.waitCodexTurnStatePersistForTest()
+
+		// Pod 2 (cold L1, Account B): client echoes blob-native-A -> stripped from upstream WS handshake!
+		cfg2 := newIngressCfg(OpenAIWSIngressModeCtxPool)
+		dialer2B := &openAIWSCaptureDialer{conn: &openAIWSCaptureConn{events: [][]byte{completed("resp_native_b")}}}
+		pool2B := newOpenAIWSConnPool(cfg2)
+		pool2B.setClientDialerForTest(dialer2B)
+		defer pool2B.Close()
+		pod2B := &OpenAIGatewayService{
+			cfg:                cfg2,
+			httpUpstream:       &httpUpstreamRecorder{},
+			cache:              sharedCache,
+			openaiWSResolver:   NewOpenAIWSProtocolResolver(cfg2),
+			toolCorrector:      NewCodexToolCorrector(),
+			openaiWSPool:       pool2B,
+			openaiWSStateStore: NewOpenAIWSStateStore(sharedCache),
+		}
+		runWSTurn(t, pod2B, accountB, apiKeyID, groupID, sessionID, "blob-native-A", payload)
+		require.Empty(t, dialer2B.lastHeaders.Get(openAIWSTurnStateHeader), "native WS ctx_pool must strip foreign Account A turn-state on Account B")
+
+		// Pod 2 (Account A): client echoes blob-native-A -> preserved!
+		dialer2A := &openAIWSCaptureDialer{conn: &openAIWSCaptureConn{events: [][]byte{completed("resp_native_a2")}}}
+		pool2A := newOpenAIWSConnPool(cfg2)
+		pool2A.setClientDialerForTest(dialer2A)
+		defer pool2A.Close()
+		pod2A := &OpenAIGatewayService{
+			cfg:                cfg2,
+			httpUpstream:       &httpUpstreamRecorder{},
+			cache:              sharedCache,
+			openaiWSResolver:   NewOpenAIWSProtocolResolver(cfg2),
+			toolCorrector:      NewCodexToolCorrector(),
+			openaiWSPool:       pool2A,
+			openaiWSStateStore: NewOpenAIWSStateStore(sharedCache),
+		}
+		runWSTurn(t, pod2A, accountA, apiKeyID, groupID, sessionID, "blob-native-A", payload)
+		require.Equal(t, "blob-native-A", dialer2A.lastHeaders.Get(openAIWSTurnStateHeader), "native WS ctx_pool must preserve same-account turn-state on Account A")
+	})
+
+	t.Run("wsv2_passthrough_with_prompt_cache_key_fallback", func(t *testing.T) {
+		sharedCache := newStubTurnStateOriginGatewayCache()
+		groupID := int64(16)
+		const apiKeyID = int64(82)
+		// No session-id header; exercises prompt_cache_key fallback in WSv2 passthrough!
+		payload := `{"type":"response.create","model":"gpt-5.4","stream":false,"prompt_cache_key":"pc-passthrough-e2e","input":[{"type":"message","role":"user","content":"hi"}]}`
+
+		accountA := &Account{
+			ID: 711, Name: "ingress-pt-a", Platform: PlatformOpenAI, Type: AccountTypeOAuth,
+			Status: StatusActive, Schedulable: true, Concurrency: 1,
+			Credentials: map[string]any{"access_token": "tok-a", "chatgpt_account_id": "acct-pta"},
+			Extra:       map[string]any{"openai_oauth_responses_websockets_v2_mode": OpenAIWSIngressModePassthrough},
+		}
+		accountB := &Account{
+			ID: 712, Name: "ingress-pt-b", Platform: PlatformOpenAI, Type: AccountTypeOAuth,
+			Status: StatusActive, Schedulable: true, Concurrency: 1,
+			Credentials: map[string]any{"access_token": "tok-b", "chatgpt_account_id": "acct-ptb"},
+			Extra:       map[string]any{"openai_oauth_responses_websockets_v2_mode": OpenAIWSIngressModePassthrough},
+		}
+
+		// Pod 1 (Account A): handshake returns x-codex-turn-state -> provenance recorded in L1 + Redis.
+		cfg1 := newIngressCfg(OpenAIWSIngressModePassthrough)
+		handshakeA := http.Header{}
+		handshakeA.Set(openAIWSTurnStateHeader, "blob-pt-A")
+		dialer1A := &openAIWSCaptureDialer{
+			conn:      &openAIWSCaptureConn{events: [][]byte{completed("resp_pt_a")}},
+			handshake: handshakeA,
+		}
+		pod1 := &OpenAIGatewayService{
+			cfg:                       cfg1,
+			httpUpstream:              &httpUpstreamRecorder{},
+			cache:                     sharedCache,
+			openaiWSResolver:          NewOpenAIWSProtocolResolver(cfg1),
+			toolCorrector:             NewCodexToolCorrector(),
+			openaiWSPassthroughDialer: dialer1A,
+		}
+		runWSTurn(t, pod1, accountA, apiKeyID, groupID, "", "", payload)
+		pod1.waitCodexTurnStatePersistForTest()
+
+		// Pod 2 (cold L1, Account B): client echoes blob-pt-A -> stripped from upstream WS handshake!
+		cfg2 := newIngressCfg(OpenAIWSIngressModePassthrough)
+		dialer2B := &openAIWSCaptureDialer{conn: &openAIWSCaptureConn{events: [][]byte{completed("resp_pt_b")}}}
+		pod2B := &OpenAIGatewayService{
+			cfg:                       cfg2,
+			httpUpstream:              &httpUpstreamRecorder{},
+			cache:                     sharedCache,
+			openaiWSResolver:          NewOpenAIWSProtocolResolver(cfg2),
+			toolCorrector:             NewCodexToolCorrector(),
+			openaiWSPassthroughDialer: dialer2B,
+		}
+		runWSTurn(t, pod2B, accountB, apiKeyID, groupID, "", "blob-pt-A", payload)
+		require.Empty(t, dialer2B.lastHeaders.Get(openAIWSTurnStateHeader), "WSv2 passthrough must strip foreign Account A turn-state on Account B")
+
+		// Pod 2 (Account A): client echoes blob-pt-A -> preserved!
+		dialer2A := &openAIWSCaptureDialer{conn: &openAIWSCaptureConn{events: [][]byte{completed("resp_pt_a2")}}}
+		pod2A := &OpenAIGatewayService{
+			cfg:                       cfg2,
+			httpUpstream:              &httpUpstreamRecorder{},
+			cache:                     sharedCache,
+			openaiWSResolver:          NewOpenAIWSProtocolResolver(cfg2),
+			toolCorrector:             NewCodexToolCorrector(),
+			openaiWSPassthroughDialer: dialer2A,
+		}
+		runWSTurn(t, pod2A, accountA, apiKeyID, groupID, "", "blob-pt-A", payload)
+		require.Equal(t, "blob-pt-A", dialer2A.lastHeaders.Get(openAIWSTurnStateHeader), "WSv2 passthrough must preserve same-account turn-state on Account A")
+	})
 }

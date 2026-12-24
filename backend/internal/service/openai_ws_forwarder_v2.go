@@ -64,11 +64,19 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 
 	payload := s.buildOpenAIWSCreatePayload(reqBody, account)
 	payloadStrategy, removedKeys := applyOpenAIWSRetryPayloadStrategy(payload, attempt)
+	if fallbackKey := strings.TrimSpace(clientPromptCacheKey); fallbackKey != "" {
+		rememberOpenAICodexTurnStateBodyFallbackValueIfUnset(c, fallbackKey)
+	} else if bodyKey := openAIWSPayloadString(reqBody, "prompt_cache_key"); bodyKey != "" {
+		rememberOpenAICodexTurnStateBodyFallbackValueIfUnset(c, bodyKey)
+	}
 	turnState := ""
 	turnMetadata := ""
 	if c != nil && c.Request != nil {
 		turnState = strings.TrimSpace(c.GetHeader(openAIWSTurnStateHeader))
 		turnMetadata = strings.TrimSpace(c.GetHeader(openAIWSTurnMetadataHeader))
+	}
+	if turnState != "" {
+		turnState = s.guardOpenAICodexClientTurnState(c, account, turnState, nil)
 	}
 	setOpenAIWSTurnMetadata(payload, turnMetadata)
 	applyStagedCodexFingerprintClientMetadata(c, account, payload)
@@ -151,7 +159,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	storeDisabledConnMode := s.openAIWSStoreDisabledConnMode()
 	forceNewConnByPolicy := shouldForceNewConnOnStoreDisabled(storeDisabledConnMode, lastFailureReason)
 	forceNewConn := forceNewConnByPolicy && storeDisabled && previousResponseID == "" && sessionHash != "" && preferredConnID == ""
-	wsHeaders, sessionResolution, buildHdrErr := s.buildOpenAIWSHeaders(
+	wsHeaders, sessionResolution, buildHdrErr := s.buildOpenAIWSHeadersWithTurnStateGuard(
 		ctx,
 		c,
 		account,
@@ -163,6 +171,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		promptCacheKey,
 		openAIWSPayloadString(payload, "model"),
 		openAIWSPayloadString(payload, "service_tier"),
+		false,
 	)
 	if buildHdrErr != nil {
 		return nil, fmt.Errorf("build ws headers: %w", buildHdrErr)
@@ -321,6 +330,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		if c != nil {
 			c.Header(http.CanonicalHeaderKey(openAIWSTurnStateHeader), handshakeTurnState)
 		}
+		s.noteOpenAICodexTurnStateProvenance(c, account)
 	}
 
 	if err := s.performOpenAIWSGeneratePrewarm(

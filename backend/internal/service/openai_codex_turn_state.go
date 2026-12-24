@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"net/http"
 	"strconv"
 	"strings"
@@ -16,6 +17,22 @@ import (
 // codex-api/src/sse/responses.rs 与 endpoint/compact.rs）。
 const openAICodexTurnStateHeader = "x-codex-turn-state"
 
+const (
+	openAICodexTurnStateOriginTTL             = openaiStickySessionTTL
+	openAICodexTurnStateOriginWriteTimeout    = 2 * time.Second
+	openAICodexTurnStateOriginReadTimeout     = 500 * time.Millisecond
+	openAICodexTurnStateOriginMaxAsyncPersist = 32
+)
+
+// OpenAICodexTurnStateOriginCache 是 GatewayCache 的可选 Redis 子接口，
+// 用于多副本共享 Codex x-codex-turn-state 铸造账号归属映射。
+// 不修改 GatewayCache 主接口，保持所有既有测试 mock 向后兼容。
+type OpenAICodexTurnStateOriginCache interface {
+	BindCodexTurnStateOrigin(ctx context.Context, seed string, accountID int64, ttl time.Duration) error
+	GetCodexTurnStateOrigin(ctx context.Context, seed string) (int64, error)
+	DeleteCodexTurnStateOrigin(ctx context.Context, seed string) error
+}
+
 // turn-state blob 是上游在"出站身份"（含 #5553 指纹收敛改写后的
 // installation/session/thread 标识）下铸造的，同账号回放自洽；跨账号回放
 // （failover 换号后客户端仍回带旧账号的 blob）是代理链独有、真实 Codex
@@ -27,6 +44,33 @@ type openAICodexTurnStateOrigin struct {
 }
 
 const openAICodexTurnStateBodyFallbackKey = "openai_codex_turn_state_body_fallback"
+
+func (s *OpenAIGatewayService) openAICodexTurnStateOriginTTL() time.Duration {
+	if s != nil {
+		if ttl := s.openAIWSSessionStickyTTL(); ttl > 0 {
+			return ttl
+		}
+	}
+	return openAICodexTurnStateOriginTTL
+}
+
+func (s *OpenAIGatewayService) codexTurnStateOriginPersistSem() chan struct{} {
+	s.openaiCodexTurnStatePersistSemOnce.Do(func() {
+		if s.openaiCodexTurnStatePersistSem == nil {
+			s.openaiCodexTurnStatePersistSem = make(chan struct{}, openAICodexTurnStateOriginMaxAsyncPersist)
+		}
+	})
+	return s.openaiCodexTurnStatePersistSem
+}
+
+// waitCodexTurnStatePersistForTest 等待已派发的异步 Redis turn_state 归属持久化全部完成，
+// 仅用于单测确定性校验。
+func (s *OpenAIGatewayService) waitCodexTurnStatePersistForTest() {
+	if s == nil {
+		return
+	}
+	s.openaiCodexTurnStatePersistWG.Wait()
+}
 
 // extractOpenAICodexTurnStatePromptCacheKey 从客户端原始请求体提取合法字符串型 prompt_cache_key。
 func extractOpenAICodexTurnStatePromptCacheKey(body []byte) string {
@@ -61,6 +105,16 @@ func rememberOpenAICodexTurnStateBodyFallbackIfUnset(c *gin.Context, body []byte
 	rememberOpenAICodexTurnStateBodyFallback(c, body)
 }
 
+func rememberOpenAICodexTurnStateBodyFallbackValueIfUnset(c *gin.Context, promptCacheKey string) {
+	if c == nil {
+		return
+	}
+	if _, exists := c.Get(openAICodexTurnStateBodyFallbackKey); exists {
+		return
+	}
+	c.Set(openAICodexTurnStateBodyFallbackKey, strings.TrimSpace(promptCacheKey))
+}
+
 // openAICodexTurnStateSeed 返回溯源表键：API Key + 客户端原始会话标识。
 // 客户端会话标识优先取自请求头（与指纹收敛的 thread 派生同源，见
 // extractClientSessionID）；请求头为空时兜底使用已记录的原始请求体
@@ -84,6 +138,28 @@ func openAICodexTurnStateSeedWithBody(c *gin.Context, body []byte) string {
 			}
 		} else if len(body) > 0 {
 			sessionID = extractOpenAICodexTurnStatePromptCacheKey(body)
+		}
+	}
+	if sessionID == "" {
+		return ""
+	}
+	return strconv.FormatInt(getAPIKeyIDFromContext(c), 10) + "\x00" + sessionID
+}
+
+// openAICodexTurnStateSeedWithFallback 与 openAICodexTurnStateSeed 一致；当请求头为空且
+// gin context 尚未记录原始请求体兜底键时，可回退使用调用方传入的 fallbackSessionID。
+func openAICodexTurnStateSeedWithFallback(c *gin.Context, fallbackSessionID string) string {
+	if c == nil || c.Request == nil {
+		return ""
+	}
+	sessionID := extractClientSessionID(c.Request.Header)
+	if sessionID == "" {
+		if raw, exists := c.Get(openAICodexTurnStateBodyFallbackKey); exists {
+			if fallback, ok := raw.(string); ok {
+				sessionID = strings.TrimSpace(fallback)
+			}
+		} else {
+			sessionID = strings.TrimSpace(fallbackSessionID)
 		}
 	}
 	if sessionID == "" {
@@ -152,6 +228,8 @@ func extractOpenAICodexTurnState(upstream http.Header) string {
 }
 
 // noteOpenAICodexTurnStateProvenance 记录（下游会话 → 铸造账号）。
+// 同步写入进程内 L1；若 GatewayCache 实现 OpenAICodexTurnStateOriginCache，
+// 通过有界非阻塞异步信号量（32 槽位 + 独立 2s 超时）落盘 Redis，实现多副本互通。
 func (s *OpenAIGatewayService) noteOpenAICodexTurnStateProvenance(c *gin.Context, account *Account) {
 	if s == nil || account == nil || account.ID <= 0 {
 		return
@@ -160,11 +238,33 @@ func (s *OpenAIGatewayService) noteOpenAICodexTurnStateProvenance(c *gin.Context
 	if seed == "" {
 		return
 	}
+	ttl := s.openAICodexTurnStateOriginTTL()
 	s.openaiCodexTurnStateOrigins.Store(seed, openAICodexTurnStateOrigin{
 		accountID: account.ID,
-		expiresAt: time.Now().Add(s.openAIWSSessionStickyTTL()),
+		expiresAt: time.Now().Add(ttl),
 	})
 	s.sweepOpenAICodexTurnStateOrigins()
+
+	originCache, ok := s.cache.(OpenAICodexTurnStateOriginCache)
+	if !ok || originCache == nil {
+		return
+	}
+	sem := s.codexTurnStateOriginPersistSem()
+	select {
+	case sem <- struct{}{}:
+		s.openaiCodexTurnStatePersistWG.Add(1)
+		go func(seedCopy string, ownerID int64, writeTTL time.Duration) {
+			defer func() {
+				<-sem
+				s.openaiCodexTurnStatePersistWG.Done()
+			}()
+			writeCtx, cancel := context.WithTimeout(context.Background(), openAICodexTurnStateOriginWriteTimeout)
+			defer cancel()
+			_ = originCache.BindCodexTurnStateOrigin(writeCtx, seedCopy, ownerID, writeTTL)
+		}(seed, account.ID, ttl)
+	default:
+		// 异步写槽位满载时优雅降级为仅 L1，不阻塞响应转发、不泄漏 goroutine。
+	}
 }
 
 // guardOpenAICodexTurnStateEcho 出站守卫：客户端回带的 turn-state 若已知由
@@ -183,25 +283,74 @@ func (s *OpenAIGatewayService) guardOpenAICodexTurnStateEchoWithBody(c *gin.Cont
 		return
 	}
 	seed := openAICodexTurnStateSeedWithBody(c, body)
-	if seed == "" {
+	s.guardOpenAICodexTurnStateEchoForSeed(c, account, h, seed)
+}
+
+func (s *OpenAIGatewayService) guardOpenAICodexTurnStateEchoWithFallback(c *gin.Context, account *Account, h http.Header, fallbackSessionID string) {
+	if s == nil || h == nil || account == nil {
 		return
 	}
-	raw, ok := s.openaiCodexTurnStateOrigins.Load(seed)
-	if !ok {
+	if strings.TrimSpace(h.Get(openAICodexTurnStateHeader)) == "" {
 		return
 	}
-	origin, ok := raw.(openAICodexTurnStateOrigin)
-	if !ok {
+	seed := openAICodexTurnStateSeedWithFallback(c, fallbackSessionID)
+	s.guardOpenAICodexTurnStateEchoForSeed(c, account, h, seed)
+}
+
+func (s *OpenAIGatewayService) guardOpenAICodexTurnStateEchoForSeed(c *gin.Context, account *Account, h http.Header, seed string) {
+	if s == nil || h == nil || account == nil || seed == "" {
+		return
+	}
+	now := time.Now()
+	if raw, ok := s.openaiCodexTurnStateOrigins.Load(seed); ok {
+		origin, valid := raw.(openAICodexTurnStateOrigin)
+		if valid && (origin.expiresAt.IsZero() || !now.After(origin.expiresAt)) {
+			if origin.accountID > 0 && origin.accountID != account.ID {
+				h.Del(openAICodexTurnStateHeader)
+			}
+			return
+		}
 		s.openaiCodexTurnStateOrigins.Delete(seed)
+	}
+
+	originCache, ok := s.cache.(OpenAICodexTurnStateOriginCache)
+	if !ok || originCache == nil {
 		return
 	}
-	if !origin.expiresAt.IsZero() && time.Now().After(origin.expiresAt) {
-		s.openaiCodexTurnStateOrigins.Delete(seed)
+	parentCtx := context.Background()
+	if c != nil && c.Request != nil && c.Request.Context() != nil {
+		parentCtx = c.Request.Context()
+	}
+	readCtx, cancel := context.WithTimeout(parentCtx, openAICodexTurnStateOriginReadTimeout)
+	ownerID, err := originCache.GetCodexTurnStateOrigin(readCtx, seed)
+	cancel()
+	if err != nil || ownerID <= 0 {
+		// Fail-Open：Redis 故障、超时或未命中时不误删客户端合法 turn-state。
 		return
 	}
-	if origin.accountID != account.ID {
+	s.openaiCodexTurnStateOrigins.Store(seed, openAICodexTurnStateOrigin{
+		accountID: ownerID,
+		expiresAt: time.Now().Add(s.openAICodexTurnStateOriginTTL()),
+	})
+	s.sweepOpenAICodexTurnStateOrigins()
+	if ownerID != account.ID {
 		h.Del(openAICodexTurnStateHeader)
 	}
+}
+
+// guardOpenAICodexClientTurnState 对来自客户端请求头的 x-codex-turn-state 执行
+// 跨账号回带守卫；已知由其他账号铸造时返回空串，避免写入发往当前账号的上游 WS 握手头。
+// 同账号由 stateStore.GetSessionTurnState 按 account.ID 隔离读取的本号 state 不经此函数，
+// 不会被误删。
+func (s *OpenAIGatewayService) guardOpenAICodexClientTurnState(c *gin.Context, account *Account, turnState string, body []byte) string {
+	state := strings.TrimSpace(turnState)
+	if state == "" {
+		return ""
+	}
+	h := http.Header{}
+	h.Set(openAICodexTurnStateHeader, state)
+	s.guardOpenAICodexTurnStateEchoWithBody(c, account, h, body)
+	return strings.TrimSpace(h.Get(openAICodexTurnStateHeader))
 }
 
 // sweepOpenAICodexTurnStateOrigins 机会式清扫过期溯源记录：每 256 次写入

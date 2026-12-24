@@ -701,6 +701,9 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	if err := validateOpenAIWSBearerToken(account, token); err != nil {
 		return err
 	}
+	if extractOpenAICodexTurnStatePromptCacheKey(firstClientMessage) != "" {
+		rememberOpenAICodexTurnStateBodyFallback(c, firstClientMessage)
+	}
 	if isOpenAIResponsesLiteWebSocketPayload(firstClientMessage) {
 		liteFirstMessage, _, liteErr := normalizeOpenAIResponsesLitePayloadForAccount(firstClientMessage, account)
 		if liteErr != nil {
@@ -858,7 +861,10 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		turnState = strings.TrimSpace(c.GetHeader(openAIWSTurnStateHeader))
 		turnMetadata = strings.TrimSpace(c.GetHeader(openAIWSTurnMetadataHeader))
 	}
-	headers, _, buildHdrErr := s.buildOpenAIWSHeaders(
+	if turnState != "" {
+		turnState = s.guardOpenAICodexClientTurnState(c, account, turnState, originalFirstClientMessage)
+	}
+	headers, _, buildHdrErr := s.buildOpenAIWSHeadersWithTurnStateGuard(
 		ctx,
 		c,
 		account,
@@ -870,6 +876,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		promptCacheKey,
 		gjson.GetBytes(firstClientMessage, "model").String(),
 		gjson.GetBytes(firstClientMessage, "service_tier").String(),
+		false,
 	)
 	if buildHdrErr != nil {
 		return fmt.Errorf("build ws headers: %w", buildHdrErr)
@@ -895,6 +902,9 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		cancelDial()
 		if err == nil {
 			recordOpenAIWSUpstreamMessageLimit(account.ID, handshakeHeaders)
+			if extractOpenAICodexTurnState(handshakeHeaders) != "" {
+				s.noteOpenAICodexTurnStateProvenance(c, account)
+			}
 			break
 		}
 		var handshakeErr *openAIWSHandshakeError

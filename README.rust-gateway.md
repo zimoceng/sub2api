@@ -71,10 +71,11 @@ Downstream Client / CLI
    - Hard-blocks outbound Go `coder/websocket` dials at the dialer layer so no misconfigured account or fallback path can leak a raw Go TLS handshake to `chatgpt.com`.
    - Paired by default in `docker-compose.rust-gateway.yml` with `GATEWAY_OPENAI_WS_MODE_ROUTER_V2_ENABLED=true` and `GATEWAY_OPENAI_WS_INGRESS_MODE_DEFAULT=http_bridge` so inbound Codex CLI WebSocket `/v1/responses` clients bridge cleanly onto HTTP/2 via `codex-tls-bridge` (avoiding WS `1013` close traps), including graceful fallback to `http_bridge` for accounts configured with `ctx_pool`/`passthrough`.
 8. **10-Persona Deterministic OS / Arch / Terminal Pool**
-   - Deterministically binds each account (via SHA-256) to one of 10 realistic Linux/macOS terminal personas and reuses it consistently across both inference (`chatgpt.com`) and auth (`auth.openai.com`) surfaces.
+   - Deterministically binds each account (via SHA-256) to one of 10 realistic Linux/macOS terminal personas (aligned with Rust `std::env::consts::ARCH`: Linux uses `x86_64` / `aarch64`, macOS keeps `arm64`) and reuses it consistently across both inference (`chatgpt.com`) and auth (`auth.openai.com`) surfaces.
 9. **Production Hardening & P0/P1 Guards**
    - Bound-proxy full-path **Fail-Closed** protection (refuses requests rather than falling back to direct VPS IP if a bound proxy is disabled/missing/expired).
    - Automatic proxy **IANA timezone alignment** & instant-preserving `<environment_context>` / `user_location` local time rewriting.
+   - **Multi-replica Redis `x-codex-turn-state` provenance & native WS/WSv2 echo guard**: Optional `OpenAICodexTurnStateOriginCache` sub-interface persists hashed session-to-account provenance in Redis (`openai:turn_state_origin:<sha256>`, bounded async writes + `500ms` Fail-Open reads with zero hot-path overhead on L1 hit) and guards foreign `x-codex-turn-state` echoes uniformly across HTTP, WS `http_bridge`, and native WS / WSv2 / passthrough handshakes.
    - **Cloudflare 403 edge-challenge exemption** (avoids false account strikes/cooldowns on CF interstitials while permitting failover).
    - **24h refresh throttling** on non-essential supplementary OAuth refresh queries, constant-time `X-Bridge-Auth` verification, strict HTTPS:443 host allowlist SSRF guard, credential redaction in logs, and `socks5://` -> `socks5h://` remote DNS enforcement.
 10. **Opt-In Session-Continuity-First OpenAI Scheduler (Milestones 1, 2 & 3)**

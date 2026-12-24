@@ -116,7 +116,7 @@ var codexAccountPersonaSuffixes = []string{
 	" (Mac OS 15.3.1; arm64) iTerm.app",
 	" (Mac OS 15.2.0; arm64) Apple_Terminal",
 	" (Mac OS 14.7.2; arm64) ghostty",
-	" (Ubuntu 24.4.0; arm64) xterm-256color",
+	" (Ubuntu 24.4.0; aarch64) xterm-256color",
 	" (Fedora 41; x86_64) xterm-256color",
 }
 

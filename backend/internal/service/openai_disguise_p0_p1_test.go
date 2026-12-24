@@ -1065,11 +1065,28 @@ func TestTier1_3_AccountPersonaPoolAll10ValidAndConsistentAcrossAll5Surfaces(t *
 	gin.SetMode(gin.TestMode)
 
 	// 1. Verify ALL 10 persona suffixes pass PairCodexClientIdentity and NormalizeCodexClientIdentityToCLI cleanly,
-	//    and Ubuntu entries match Rust os_info crate format (no leading-zero patch like 24.04.2 / 22.04.5).
+	//    Ubuntu entries match Rust os_info crate format (no leading-zero patch like 24.04.2 / 22.04.5),
+	//    all Linux entries use Rust std::env::consts::ARCH (x86_64 or aarch64, never arm64), and macOS entries keep arm64.
 	require.Len(t, codexAccountPersonaSuffixes, 10)
+	linuxCount := 0
+	linuxAarch64Count := 0
+	macOSCount := 0
 	for i, suffix := range codexAccountPersonaSuffixes {
 		require.NotContains(t, suffix, "Ubuntu 24.04.", "persona[%d] must use Rust os_info Ubuntu 24.4.0 format", i)
 		require.NotContains(t, suffix, "Ubuntu 22.04.", "persona[%d] must use Rust os_info Ubuntu 22.4.0 format", i)
+		if strings.Contains(suffix, "(Mac OS ") {
+			macOSCount++
+			require.Contains(t, suffix, "; arm64)", "macOS persona[%d] must keep arm64: %q", i, suffix)
+		} else {
+			linuxCount++
+			require.NotContains(t, suffix, "; arm64)", "Linux persona[%d] must not use arm64 (use aarch64): %q", i, suffix)
+			isX86 := strings.Contains(suffix, "; x86_64)")
+			isAarch64 := strings.Contains(suffix, "; aarch64)")
+			require.True(t, isX86 || isAarch64, "Linux persona[%d] must use x86_64 or aarch64: %q", i, suffix)
+			if isAarch64 {
+				linuxAarch64Count++
+			}
+		}
 		candidate := "codex_cli_rs/0.179.0" + suffix
 		orig, paired, ok := openai.PairCodexClientIdentity(candidate)
 		require.True(t, ok, "persona[%d] must pass PairCodexClientIdentity: %q", i, candidate)
@@ -1080,6 +1097,9 @@ func TestTier1_3_AccountPersonaPoolAll10ValidAndConsistentAcrossAll5Surfaces(t *
 		require.Equal(t, openai.CodexCLIOriginator, normOrig)
 		require.Equal(t, candidate, normUA)
 	}
+	require.Equal(t, 7, linuxCount)
+	require.Equal(t, 1, linuxAarch64Count)
+	require.Equal(t, 3, macOSCount)
 
 	// 2. Verify nil/anonymous fallback stays 100% compatible with CodexCanonicalUserAgent().
 	require.Equal(t, CodexCanonicalUserAgent(), ResolveAccountCodexUserAgent(nil))
