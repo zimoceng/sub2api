@@ -156,7 +156,7 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 	defer inflightDone()
 
 	sessionHash := h.gatewayService.GenerateExplicitSessionHash(c, body)
-	requestCtx := service.WithOpenAIImageSizeRouting(service.WithOpenAIImagesEndpoint(service.WithOpenAIImageGenerationIntent(c.Request.Context())), parsed.Size)
+	requestCtx := service.WithOpenAITransient5xxFailoverTracker(service.WithOpenAIImageSizeRouting(service.WithOpenAIImagesEndpoint(service.WithOpenAIImageGenerationIntent(c.Request.Context())), parsed.Size))
 
 	maxAccountSwitches := h.maxAccountSwitches
 	switchCount := 0
@@ -366,6 +366,9 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 					}
 					h.gatewayService.RecordOpenAISchedulerAccountSwitchOnly()
 					failedAccountIDs[account.ID] = struct{}{}
+					if service.IsOpenAITransient5xxFailoverError(failoverErr) {
+						service.NoteOpenAITransient5xxFailoverAccount(requestCtx, account.ID)
+					}
 					lastFailoverErr = failoverErr
 					if switchCount >= maxAccountSwitches {
 						h.handleFailoverExhausted(c, failoverErr, streamStarted)

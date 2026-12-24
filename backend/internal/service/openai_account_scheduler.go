@@ -507,6 +507,7 @@ func (s *defaultOpenAIAccountScheduler) Select(
 			decision.StickySessionHit = true
 			decision.SelectedAccountID = selection.Account.ID
 			decision.SelectedAccountType = selection.Account.Type
+			selection.PreserveStickyBinding = true
 			return selection, decision, nil
 		}
 	}
@@ -516,6 +517,9 @@ func (s *defaultOpenAIAccountScheduler) Select(
 		if prevStickyAccountID <= 0 && resolvedStickyID > 0 {
 			prevStickyAccountID = resolvedStickyID
 		}
+		if req.StickyAccountID <= 0 && resolvedStickyID > 0 {
+			req.StickyAccountID = resolvedStickyID
+		}
 		if err != nil {
 			return nil, decision, err
 		}
@@ -524,6 +528,9 @@ func (s *defaultOpenAIAccountScheduler) Select(
 			decision.StickySessionHit = true
 			decision.SelectedAccountID = selection.Account.ID
 			decision.SelectedAccountType = selection.Account.Type
+			if req.PreserveStickyBinding && !openAIImageSizeSpilloverPass(ctx) {
+				selection.PreserveStickyBinding = true
+			}
 			return selection, decision, nil
 		}
 		if escapedSticky {
@@ -1316,16 +1323,47 @@ func (s *defaultOpenAIAccountScheduler) tryAcquireOpenAISelectionOrderWithBudget
 				continue
 			}
 		}
-		if req.SessionHash != "" && !req.PreserveStickyBinding {
+		skipEagerBind, preserveSticky := s.shouldPreserveStickyBindingForCandidate(ctx, req, fresh)
+		if req.SessionHash != "" && !skipEagerBind {
 			_ = s.service.bindOpenAIStickySessionDuringSelection(ctx, req.GroupID, req.SessionHash, fresh.ID)
 		}
 		return attachSelectionProfitGate(ctx, &AccountSelectionResult{
-			Account:     fresh,
-			Acquired:    true,
-			ReleaseFunc: result.ReleaseFunc,
+			Account:               fresh,
+			Acquired:              true,
+			ReleaseFunc:           result.ReleaseFunc,
+			PreserveStickyBinding: preserveSticky,
 		}), compactBlocked, nil
 	}
 	return nil, compactBlocked, nil
+}
+
+func (s *defaultOpenAIAccountScheduler) shouldPreserveStickyBindingForCandidate(
+	ctx context.Context,
+	req OpenAIAccountScheduleRequest,
+	selected *Account,
+) (skipEagerBind bool, preserveResult bool) {
+	if req.PreserveStickyBinding {
+		skipEagerBind = true
+		if !openAIImageSizeSpilloverPass(ctx) {
+			preserveResult = true
+		}
+	}
+	if s != nil && s.service != nil && selected != nil {
+		stickyID := req.StickyAccountID
+		if stickyID <= 0 && req.StickyPreviousAccountID > 0 {
+			stickyID = req.StickyPreviousAccountID
+		}
+		if stickyID <= 0 && strings.TrimSpace(req.SessionHash) != "" && s.service.cache != nil && hasOpenAITransient5xxFailoverAccounts(ctx) {
+			if id, err := s.service.getStickySessionAccountID(ctx, req.GroupID, req.SessionHash); err == nil && id > 0 {
+				stickyID = id
+			}
+		}
+		if s.service.shouldPreserveAPIKeyStickyOn5xxSpillover(ctx, stickyID, req.ExcludedIDs, req.RequestedModel, selected) {
+			skipEagerBind = true
+			preserveResult = true
+		}
+	}
+	return skipEagerBind, preserveResult
 }
 
 func (s *defaultOpenAIAccountScheduler) tryAcquireOpenAIAccountSlot(
@@ -1412,16 +1450,19 @@ func (s *defaultOpenAIAccountScheduler) tryFallbackToWeightedSticky(
 			return nil, acquireErr
 		}
 		if result != nil && result.Acquired {
-			if req.SessionHash != "" && !req.PreserveStickyBinding {
+			skipEagerBind, preserveSticky := s.shouldPreserveStickyBindingForCandidate(ctx, req, account)
+			if req.SessionHash != "" && !skipEagerBind {
 				_ = s.service.bindOpenAIStickySessionDuringSelection(ctx, req.GroupID, req.SessionHash, account.ID)
 			}
 			return attachSelectionProfitGate(ctx, &AccountSelectionResult{
-				Account:     account,
-				Acquired:    true,
-				ReleaseFunc: result.ReleaseFunc,
+				Account:               account,
+				Acquired:              true,
+				ReleaseFunc:           result.ReleaseFunc,
+				PreserveStickyBinding: preserveSticky,
 			}), nil
 		}
 		if s.service.concurrencyService != nil {
+			_, preserveSticky := s.shouldPreserveStickyBindingForCandidate(ctx, req, account)
 			cfg := s.service.schedulingConfig()
 			return attachSelectionProfitGate(ctx, &AccountSelectionResult{
 				Account: account,
@@ -1431,6 +1472,7 @@ func (s *defaultOpenAIAccountScheduler) tryFallbackToWeightedSticky(
 					Timeout:        cfg.StickySessionWaitTimeout,
 					MaxWaiting:     cfg.StickySessionMaxWaiting,
 				},
+				PreserveStickyBinding: preserveSticky,
 			}), nil
 		}
 	}
@@ -1794,6 +1836,8 @@ func (s *defaultOpenAIAccountScheduler) finishLoadBalanceSelectionFallback(
 	}
 
 	cfg := s.service.schedulingConfig()
+	continuityCfg := s.service.openAISessionContinuityConfig()
+	now := time.Now()
 	compactBlocked := attempt.compactBlocked
 	// WaitPlan.MaxConcurrency 使用 Concurrency（非 EffectiveLoadFactor），因为 WaitPlan 控制的是 Redis 实际并发槽位等待。
 	passes := 1
@@ -1829,14 +1873,46 @@ func (s *defaultOpenAIAccountScheduler) finishLoadBalanceSelectionFallback(
 				compactBlocked = true
 				continue
 			}
+			effectiveStickyID := req.StickyAccountID
+			if req.StickyPreviousAccountID > 0 && req.StickyPreviousAccountID == fresh.ID {
+				effectiveStickyID = req.StickyPreviousAccountID
+			}
+			effectiveMaxWaiting, guarded := resolveOpenAIFallbackWaitCap(
+				ctx, continuityCfg, fresh, req.Workload, effectiveStickyID, cfg.FallbackMaxWaiting, now,
+			)
+			if guarded {
+				if effectiveMaxWaiting <= 0 {
+					filterStats.exclude("oauth_fallback_wait_capped")
+					slog.Debug("openai.fallback_wait_skipped_oauth_cap",
+						"account_id", fresh.ID,
+						"effective_max_waiting", effectiveMaxWaiting,
+						"workload_class", string(req.Workload.Class),
+					)
+					continue
+				}
+				if s.service.concurrencyService != nil {
+					if waitingCount, waitErr := s.service.concurrencyService.GetAccountWaitingCount(ctx, fresh.ID); waitErr == nil && waitingCount >= effectiveMaxWaiting {
+						filterStats.exclude("oauth_fallback_wait_full")
+						slog.Debug("openai.fallback_wait_skipped_oauth_queue_full",
+							"account_id", fresh.ID,
+							"waiting_count", waitingCount,
+							"effective_max_waiting", effectiveMaxWaiting,
+							"workload_class", string(req.Workload.Class),
+						)
+						continue
+					}
+				}
+			}
+			_, preserveSticky := s.shouldPreserveStickyBindingForCandidate(ctx, req, fresh)
 			return attachSelectionProfitGate(ctx, &AccountSelectionResult{
 				Account: fresh,
 				WaitPlan: &AccountWaitPlan{
 					AccountID:      fresh.ID,
 					MaxConcurrency: fresh.Concurrency,
 					Timeout:        cfg.FallbackWaitTimeout,
-					MaxWaiting:     cfg.FallbackMaxWaiting,
+					MaxWaiting:     effectiveMaxWaiting,
 				},
+				PreserveStickyBinding: preserveSticky,
 			}), candidateCount, topK, loadSkew, nil
 		}
 	}
@@ -2555,6 +2631,7 @@ func (s *OpenAIGatewayService) selectAccountWithSchedulerOnce(
 				decision.StickySessionHit = true
 				decision.SelectedAccountID = selection.Account.ID
 				decision.SelectedAccountType = selection.Account.Type
+				selection.PreserveStickyBinding = true
 				s.recordOpenAISessionContinuitySelection(ctx, selection.Account.ID, selection.Account, &decision, workload, sessionHash)
 				return selection, decision, nil
 			}
@@ -2605,6 +2682,9 @@ func (s *OpenAIGatewayService) selectAccountWithSchedulerOnce(
 				effectivePrevStickyID := prevStickyID
 				if legacyPrevRespOwnerID > 0 {
 					effectivePrevStickyID = legacyPrevRespOwnerID
+				}
+				if preserveOpenAIGuardianParentBinding(ctx, sessionHash) {
+					selection.PreserveStickyBinding = true
 				}
 				s.recordLegacySessionContinuitySelection(ctx, effectivePrevStickyID, selection, workload, legacySessionHash)
 				applyLegacySelectionDecision(&decision, selection)

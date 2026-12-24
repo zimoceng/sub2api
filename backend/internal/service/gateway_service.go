@@ -653,6 +653,10 @@ type AccountSelectionResult struct {
 	Acquired    bool
 	ReleaseFunc func()
 	WaitPlan    *AccountWaitPlan // nil means no wait allowed
+	// PreserveStickyBinding instructs post-selection admission handlers not to
+	// overwrite an existing durable sticky binding (e.g. capacity spillover,
+	// sticky escape, or transient 5xx spillover from an API-Key account to OAuth).
+	PreserveStickyBinding bool
 	// stickySessionHit 标记账号来自会话粘性绑定命中，供非高级调度路径回填决策标签。
 	stickySessionHit        bool
 	midwaySwitch            bool

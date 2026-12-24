@@ -135,7 +135,7 @@ func (h *OpenAIGatewayHandler) AlphaSearch(c *gin.Context) {
 	// 分组利润控制：alpha search 文本入口请求级装门并固定 pricingAt
 	//（记录路径经 service.OpenAIPricingAtFromContext 从请求 ctx 回读）。
 	asPricingCtx, _ := h.gatewayService.WithOpenAIRequestPricingContext(c.Request.Context(), apiKey.GroupID)
-	c.Request = c.Request.WithContext(asPricingCtx)
+	c.Request = c.Request.WithContext(service.WithOpenAITransient5xxFailoverTracker(asPricingCtx))
 
 	for {
 		selection, _, err := h.gatewayService.SelectAccountWithSchedulerForCapability(
@@ -275,6 +275,9 @@ func (h *OpenAIGatewayHandler) AlphaSearch(c *gin.Context) {
 		}
 		h.gatewayService.RecordOpenAISchedulerAccountSwitchOnly()
 		failedAccountIDs[account.ID] = struct{}{}
+		if service.IsOpenAITransient5xxFailoverError(failoverErr) {
+			service.NoteOpenAITransient5xxFailoverAccount(c.Request.Context(), account.ID)
+		}
 		lastFailoverErr = failoverErr
 		if switchCount >= h.maxAccountSwitches {
 			h.handleFailoverExhausted(c, failoverErr, false)

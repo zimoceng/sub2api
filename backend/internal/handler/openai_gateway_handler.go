@@ -776,7 +776,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	poolDenials := newCompositePoolPlatformDenials()
 	var lastPolicyFailure compositePoolAttemptPolicyFailure
 	workloadProfile := h.gatewayService.ClassifyOpenAIWorkload(sessionHashBody, previousResponseID, requireCompact)
-	c.Request = c.Request.WithContext(service.WithOpenAIRequestContinuityState(service.WithOpenAIWorkloadClassification(c.Request.Context(), workloadProfile)))
+	c.Request = c.Request.WithContext(service.WithOpenAITransient5xxFailoverTracker(service.WithOpenAIRequestContinuityState(service.WithOpenAIWorkloadClassification(c.Request.Context(), workloadProfile))))
 	selectionCtx := c.Request.Context()
 	var (
 		requestPayloadHashComputed bool
@@ -1232,6 +1232,9 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 					}
 					h.gatewayService.RecordOpenAIPlatformAccountSwitch(account.Platform)
 					failedAccountIDs[account.ID] = struct{}{}
+					if service.IsOpenAITransient5xxFailoverError(failoverErr) {
+						service.NoteOpenAITransient5xxFailoverAccount(selectionCtx, account.ID)
+					}
 					lastFailoverErr = failoverErr
 					if switchCount >= maxAccountSwitches {
 						h.handleFailoverExhausted(c, failoverErr, streamStarted)
@@ -1631,7 +1634,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 	// 分组利润控制：Messages 文本入口同样请求级装门并固定 pricingAt。
 	msgPricingCtx, pricingAt := h.gatewayService.WithOpenAIRequestPricingContext(c.Request.Context(), apiKey.GroupID)
 	msgWorkload := h.gatewayService.ClassifyOpenAIWorkload(body, "", false)
-	c.Request = c.Request.WithContext(service.WithOpenAIRequestContinuityState(service.WithOpenAIWorkloadClassification(msgPricingCtx, msgWorkload)))
+	c.Request = c.Request.WithContext(service.WithOpenAITransient5xxFailoverTracker(service.WithOpenAIRequestContinuityState(service.WithOpenAIWorkloadClassification(msgPricingCtx, msgWorkload))))
 
 	// composite 账号池 per-attempt 平台策略状态：被配额/渠道限制拒绝的平台记入
 	// deniedPlatforms，重选时以 filtered candidate ctx 传 selector 做整平台 mask；
@@ -1921,6 +1924,9 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 					}
 					h.gatewayService.RecordOpenAIPlatformAccountSwitch(account.Platform)
 					failedAccountIDs[account.ID] = struct{}{}
+					if service.IsOpenAITransient5xxFailoverError(failoverErr) {
+						service.NoteOpenAITransient5xxFailoverAccount(selectionCtx, account.ID)
+					}
 					lastFailoverErr = failoverErr
 					if switchCount >= maxAccountSwitches {
 						h.handleAnthropicFailoverExhausted(c, failoverErr, streamStarted)
@@ -2973,7 +2979,9 @@ func (h *OpenAIGatewayHandler) acquireOpenAIAccountSlot(
 		// 调度器已抢槽路径无门时由选号内部完成 eager 绑定；门下选号内部
 		// 推迟绑定，这里在终检通过后补准入后绑定。
 		if selection.ProfitGateActive() {
-			if err := h.gatewayService.BindStickySessionAfterProfitAdmission(ctx, groupID, sessionHash, account.ID); err != nil {
+			if selection.PreserveStickyBinding {
+				reqLog.Debug("openai.sticky_binding_preserved_on_spillover", zap.Int64("account_id", account.ID))
+			} else if err := h.gatewayService.BindStickySessionAfterProfitAdmission(ctx, groupID, sessionHash, account.ID); err != nil {
 				reqLog.Warn("openai.bind_sticky_session_after_profit_admission_failed", zap.Int64("account_id", account.ID), zap.Error(err))
 			}
 		}
@@ -3009,7 +3017,9 @@ func (h *OpenAIGatewayHandler) acquireOpenAIAccountSlot(
 		}
 		account = latest
 		selection.Account = latest
-		if err := h.gatewayService.BindStickySessionAfterProfitAdmission(ctx, groupID, sessionHash, account.ID); err != nil {
+		if selection.PreserveStickyBinding {
+			reqLog.Debug("openai.sticky_binding_preserved_on_spillover", zap.Int64("account_id", account.ID))
+		} else if err := h.gatewayService.BindStickySessionAfterProfitAdmission(ctx, groupID, sessionHash, account.ID); err != nil {
 			reqLog.Warn("openai.bind_sticky_session_after_profit_admission_failed", zap.Int64("account_id", account.ID), zap.Error(err))
 		}
 		return wrapReleaseOnDone(ctx, fastReleaseFunc), openAISlotAcquireOK
@@ -3080,7 +3090,9 @@ func (h *OpenAIGatewayHandler) acquireOpenAIAccountSlot(
 	}
 	account = latest
 	selection.Account = latest
-	if err := h.gatewayService.BindStickySessionAfterProfitAdmission(ctx, groupID, sessionHash, account.ID); err != nil {
+	if selection.PreserveStickyBinding {
+		reqLog.Debug("openai.sticky_binding_preserved_on_spillover", zap.Int64("account_id", account.ID))
+	} else if err := h.gatewayService.BindStickySessionAfterProfitAdmission(ctx, groupID, sessionHash, account.ID); err != nil {
 		reqLog.Warn("openai.bind_sticky_session_after_profit_admission_failed", zap.Int64("account_id", account.ID), zap.Error(err))
 	}
 	return wrapReleaseOnDone(ctx, accountReleaseFunc), openAISlotAcquireOK
@@ -3483,6 +3495,9 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			st.AdvanceForNextTurnAfterFailover(account.ID)
 		}
 		failedAccountIDs[account.ID] = struct{}{}
+		if service.IsOpenAITransient5xxFailoverError(failoverErr) {
+			service.NoteOpenAITransient5xxFailoverAccount(ctx, account.ID)
+		}
 		lastFailoverErr = failoverErr
 		if switchCount >= maxAccountSwitches {
 			closeOpenAIWSFailoverExhausted(c, wsConn, failoverErr)
@@ -3520,7 +3535,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 	// 继续按建连时刻的谷价计费。生图意图只影响能力路由与图片计费，不关门。
 	// 建连时刻只用于选号/准入，不作为任何 turn 的计费定价时刻。
 	wsPricingCtx, _ := h.gatewayService.WithOpenAIRequestPricingContext(ctx, apiKey.GroupID)
-	ctx = service.WithOpenAIRequestContinuityState(wsPricingCtx)
+	ctx = service.WithOpenAITransient5xxFailoverTracker(service.WithOpenAIRequestContinuityState(wsPricingCtx))
 	wsPoolDenials := newCompositePoolPlatformDenials()
 	wsSelectionCtx := ctx
 
@@ -3687,7 +3702,9 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		// captured by the previous failover account before credential lookup.
 		setOpsSelectedAccount(c, account.ID, account.Platform)
 		currentAccountRelease = wrapReleaseOnDone(ctx, accountReleaseFunc)
-		if err := h.gatewayService.BindStickySessionAfterProfitAdmission(ctx, apiKey.GroupID, sessionHash, account.ID); err != nil {
+		if selection.PreserveStickyBinding {
+			reqLog.Debug("openai.sticky_binding_preserved_on_spillover", zap.Int64("account_id", account.ID))
+		} else if err := h.gatewayService.BindStickySessionAfterProfitAdmission(ctx, apiKey.GroupID, sessionHash, account.ID); err != nil {
 			reqLog.Warn("openai.websocket_bind_sticky_session_after_profit_admission_failed", zap.Int64("account_id", account.ID), zap.Error(err))
 		}
 

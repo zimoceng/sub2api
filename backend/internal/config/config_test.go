@@ -3008,9 +3008,11 @@ func TestGatewayOpenAISessionContinuityConfigDefaultsAndEnv(t *testing.T) {
 		require.InDelta(t, 0.55, got.HandoffWarn5hThreshold, 1e-9)
 		require.Equal(t, 800, got.HandoffSummaryMaxTokens)
 		require.Equal(t, 86400, got.HandoffCacheTTLSeconds)
+		require.Equal(t, 1, got.OAuthHeavyColdStartFallbackMaxWaiting)
+		require.True(t, got.PreserveAPIKeyStickyOn5xxSpillover)
 	})
 
-	t.Run("env vars override all eleven keys including soft_drain_7d and handoff boundaries", func(t *testing.T) {
+	t.Run("env vars override all thirteen keys including soft_drain_7d, handoff, and P1-4 guards", func(t *testing.T) {
 		resetViperWithJWTSecret(t)
 		t.Setenv("GATEWAY_OPENAI_SESSION_CONTINUITY_ENABLED", "true")
 		t.Setenv("GATEWAY_OPENAI_SESSION_CONTINUITY_SOFT_DRAIN_5H_THRESHOLD", "0.35")
@@ -3023,6 +3025,8 @@ func TestGatewayOpenAISessionContinuityConfigDefaultsAndEnv(t *testing.T) {
 		t.Setenv("GATEWAY_OPENAI_SESSION_CONTINUITY_HANDOFF_WARN_5H_THRESHOLD", "0.60")
 		t.Setenv("GATEWAY_OPENAI_SESSION_CONTINUITY_HANDOFF_SUMMARY_MAX_TOKENS", "1024")
 		t.Setenv("GATEWAY_OPENAI_SESSION_CONTINUITY_HANDOFF_CACHE_TTL_SECONDS", "43200")
+		t.Setenv("GATEWAY_OPENAI_SESSION_CONTINUITY_OAUTH_HEAVY_COLD_START_FALLBACK_MAX_WAITING", "-1")
+		t.Setenv("GATEWAY_OPENAI_SESSION_CONTINUITY_PRESERVE_API_KEY_STICKY_ON_5XX_SPILLOVER", "false")
 
 		cfg, err := Load()
 		require.NoError(t, err)
@@ -3039,6 +3043,8 @@ func TestGatewayOpenAISessionContinuityConfigDefaultsAndEnv(t *testing.T) {
 		require.InDelta(t, 0.60, got.HandoffWarn5hThreshold, 1e-9)
 		require.Equal(t, 1024, got.HandoffSummaryMaxTokens)
 		require.Equal(t, 43200, got.HandoffCacheTTLSeconds)
+		require.Equal(t, -1, got.OAuthHeavyColdStartFallbackMaxWaiting)
+		require.False(t, got.PreserveAPIKeyStickyOn5xxSpillover)
 	})
 
 	t.Run("soft_drain_7d and handoff boundary values pass validation", func(t *testing.T) {

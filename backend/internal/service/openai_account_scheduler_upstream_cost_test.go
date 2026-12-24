@@ -46,6 +46,13 @@ func (c *upstreamCostTrackingConcurrencyCache) GetAccountsLoadBatch(_ context.Co
 	return out, nil
 }
 
+func (c *upstreamCostTrackingConcurrencyCache) GetAccountWaitingCount(_ context.Context, accountID int64) (int, error) {
+	if load := c.loadMap[accountID]; load != nil {
+		return load.WaitingCount, nil
+	}
+	return 0, nil
+}
+
 func (c *upstreamCostTrackingConcurrencyCache) limits(accountID int64) []int {
 	return append([]int(nil), c.acquireLimits[accountID]...)
 }

@@ -179,7 +179,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 	// 分组利润控制：chat completions 文本入口请求级装门并固定 pricingAt。
 	ccPricingCtx, pricingAt := h.gatewayService.WithOpenAIRequestPricingContext(c.Request.Context(), apiKey.GroupID)
 	ccWorkload := h.gatewayService.ClassifyOpenAIWorkload(body, "", false)
-	c.Request = c.Request.WithContext(service.WithOpenAIRequestContinuityState(service.WithOpenAIWorkloadClassification(ccPricingCtx, ccWorkload)))
+	c.Request = c.Request.WithContext(service.WithOpenAITransient5xxFailoverTracker(service.WithOpenAIRequestContinuityState(service.WithOpenAIWorkloadClassification(ccPricingCtx, ccWorkload))))
 
 	// composite 账号池 per-attempt 平台策略状态：被配额/渠道限制拒绝的平台记入
 	// deniedPlatforms，重选时以 filtered candidate ctx 传 selector 做整平台 mask；
@@ -476,6 +476,9 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 					}
 					h.gatewayService.RecordOpenAIPlatformAccountSwitch(account.Platform)
 					failedAccountIDs[account.ID] = struct{}{}
+					if service.IsOpenAITransient5xxFailoverError(failoverErr) {
+						service.NoteOpenAITransient5xxFailoverAccount(selectionCtx, account.ID)
+					}
 					lastFailoverErr = failoverErr
 					if switchCount >= maxAccountSwitches {
 						h.handleFailoverExhausted(c, failoverErr, streamStarted)

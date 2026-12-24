@@ -2,8 +2,10 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
+	"net/http"
 	"sort"
 	"strconv"
 	"strings"
@@ -23,9 +25,10 @@ const (
 	defaultOpenAIHeavyInputBytesThreshold = 24576
 	defaultOpenAIHeavyToolsThreshold      = 4
 	defaultOpenAIHighReasoningMinBytes    = 4096
-	defaultOpenAIHandoffWarn5hThreshold   = 0.55
-	defaultOpenAIHandoffSummaryMaxTokens  = 800
-	defaultOpenAIHandoffCacheTTLSeconds   = 86400
+	defaultOpenAIHandoffWarn5hThreshold                = 0.55
+	defaultOpenAIHandoffSummaryMaxTokens               = 800
+	defaultOpenAIHandoffCacheTTLSeconds                = 86400
+	defaultOpenAIOAuthHeavyColdStartFallbackMaxWaiting = 1
 
 	defaultOpenAIHeavyTrackerMaxAccounts           = 4096
 	defaultOpenAIHeavyTrackerMaxSessionsPerAccount = 64
@@ -59,10 +62,12 @@ func DefaultOpenAISessionContinuityConfig() config.GatewayOpenAISessionContinuit
 		HeavySessionTTLSeconds:   defaultOpenAIHeavySessionTTLSeconds,
 		HeavyInputBytesThreshold: defaultOpenAIHeavyInputBytesThreshold,
 		HeavyToolsThreshold:      defaultOpenAIHeavyToolsThreshold,
-		HandoffCheckpointEnabled: false,
-		HandoffWarn5hThreshold:   defaultOpenAIHandoffWarn5hThreshold,
-		HandoffSummaryMaxTokens:  defaultOpenAIHandoffSummaryMaxTokens,
-		HandoffCacheTTLSeconds:   defaultOpenAIHandoffCacheTTLSeconds,
+		HandoffCheckpointEnabled:              false,
+		HandoffWarn5hThreshold:                defaultOpenAIHandoffWarn5hThreshold,
+		HandoffSummaryMaxTokens:               defaultOpenAIHandoffSummaryMaxTokens,
+		HandoffCacheTTLSeconds:                defaultOpenAIHandoffCacheTTLSeconds,
+		OAuthHeavyColdStartFallbackMaxWaiting: defaultOpenAIOAuthHeavyColdStartFallbackMaxWaiting,
+		PreserveAPIKeyStickyOn5xxSpillover:    true,
 	}
 }
 
@@ -2084,6 +2089,9 @@ func (s *OpenAIGatewayService) openAISessionContinuityConfig() config.GatewayOpe
 	if cfg.HandoffCacheTTLSeconds == 0 {
 		cfg.HandoffCacheTTLSeconds = defaultOpenAIHandoffCacheTTLSeconds
 	}
+	if cfg.OAuthHeavyColdStartFallbackMaxWaiting == 0 {
+		cfg.OAuthHeavyColdStartFallbackMaxWaiting = defaultOpenAIOAuthHeavyColdStartFallbackMaxWaiting
+	}
 	return cfg
 }
 
@@ -2379,4 +2387,250 @@ func (s *OpenAIGatewayService) recordLegacySessionContinuitySelection(
 	}
 	selection.selectedAccountDraining = draining
 	selection.workloadClass = workload.Class
+}
+
+// resolveOpenAIFallbackWaitCap computes the effective FallbackWait queue cap for
+// a candidate account under session-continuity scheduling (P1-4 Defense A).
+//
+// When session continuity is disabled, the account is not an OpenAI OAuth-like
+// account, or OAuthHeavyColdStartFallbackMaxWaiting < 0, the base cap is
+// returned unchanged with guarded=false.
+//
+// Otherwise:
+//   - Dual high-risk (Heavy cold-start AND Soft-Drain): returns (0, true) so
+//     cold-start heavy storms never queue behind a draining OAuth account.
+//   - Single high-risk (Heavy cold-start OR Soft-Drain): caps waiting to
+//     min(baseMaxWaiting, heavyCap) (default heavyCap=1) with guarded=true.
+//   - Fresh OAuth + non-Heavy (or same-account sticky hit): returns
+//     (baseMaxWaiting, false).
+func resolveOpenAIFallbackWaitCap(
+	ctx context.Context,
+	cfg config.GatewayOpenAISessionContinuityConfig,
+	account *Account,
+	workload OpenAIWorkloadProfile,
+	stickyAccountID int64,
+	baseMaxWaiting int,
+	now time.Time,
+) (effectiveMaxWaiting int, guarded bool) {
+	if !cfg.Enabled || account == nil || !account.IsOpenAIOAuthLike() {
+		return baseMaxWaiting, false
+	}
+	if cfg.OAuthHeavyColdStartFallbackMaxWaiting < 0 {
+		return baseMaxWaiting, false
+	}
+	heavyCap := cfg.OAuthHeavyColdStartFallbackMaxWaiting
+	if heavyCap == 0 {
+		heavyCap = defaultOpenAIOAuthHeavyColdStartFallbackMaxWaiting
+	}
+
+	draining, _, _ := openAIQuotaDrainStatusWith7d(ctx, account, cfg.SoftDrain5hThreshold, cfg.SoftDrain7dThreshold, now)
+	isHeavyColdStart := workload.Class == OpenAIWorkloadHeavy && (stickyAccountID <= 0 || stickyAccountID != account.ID)
+
+	if isHeavyColdStart && draining {
+		return 0, true
+	}
+	if isHeavyColdStart || draining {
+		effective := heavyCap
+		if baseMaxWaiting > 0 && effective > baseMaxWaiting {
+			effective = baseMaxWaiting
+		}
+		return effective, true
+	}
+	return baseMaxWaiting, false
+}
+
+// OpenAITransient5xxFailoverTracker records account IDs that failed over during
+// the current request due to a transient upstream 5xx status (500/502/503/504).
+// Safe for concurrent use across goroutines.
+type OpenAITransient5xxFailoverTracker struct {
+	mu       sync.RWMutex
+	accounts map[int64]struct{}
+}
+
+type openAITransient5xxFailoverTrackerCtxKey struct{}
+
+// WithOpenAITransient5xxFailoverTracker attaches a fresh transient-5xx failover
+// tracker to ctx if one is not already present.
+func WithOpenAITransient5xxFailoverTracker(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, ok := ctx.Value(openAITransient5xxFailoverTrackerCtxKey{}).(*OpenAITransient5xxFailoverTracker); ok {
+		return ctx
+	}
+	return context.WithValue(ctx, openAITransient5xxFailoverTrackerCtxKey{}, &OpenAITransient5xxFailoverTracker{})
+}
+
+// NoteOpenAITransient5xxFailoverAccount records accountID as having failed over
+// due to a transient upstream 5xx error within ctx. If ctx has no tracker yet,
+// a derived context carrying a new tracker is returned.
+func NoteOpenAITransient5xxFailoverAccount(ctx context.Context, accountID int64) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if accountID <= 0 {
+		return ctx
+	}
+	tracker, ok := ctx.Value(openAITransient5xxFailoverTrackerCtxKey{}).(*OpenAITransient5xxFailoverTracker)
+	if !ok || tracker == nil {
+		tracker = &OpenAITransient5xxFailoverTracker{}
+		ctx = context.WithValue(ctx, openAITransient5xxFailoverTrackerCtxKey{}, tracker)
+	}
+	tracker.mu.Lock()
+	if tracker.accounts == nil {
+		tracker.accounts = make(map[int64]struct{}, 2)
+	}
+	tracker.accounts[accountID] = struct{}{}
+	tracker.mu.Unlock()
+	return ctx
+}
+
+// IsOpenAITransient5xxFailoverAccount reports whether accountID failed over due
+// to a transient upstream 5xx error during this request.
+func IsOpenAITransient5xxFailoverAccount(ctx context.Context, accountID int64) bool {
+	if ctx == nil || accountID <= 0 {
+		return false
+	}
+	tracker, ok := ctx.Value(openAITransient5xxFailoverTrackerCtxKey{}).(*OpenAITransient5xxFailoverTracker)
+	if !ok || tracker == nil {
+		return false
+	}
+	tracker.mu.RLock()
+	_, exists := tracker.accounts[accountID]
+	tracker.mu.RUnlock()
+	return exists
+}
+
+func hasOpenAITransient5xxFailoverAccounts(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	tracker, ok := ctx.Value(openAITransient5xxFailoverTrackerCtxKey{}).(*OpenAITransient5xxFailoverTracker)
+	if !ok || tracker == nil {
+		return false
+	}
+	tracker.mu.RLock()
+	hasAny := len(tracker.accounts) > 0
+	tracker.mu.RUnlock()
+	return hasAny
+}
+
+// IsOpenAITransient5xxFailoverError reports whether err is (or wraps) a
+// non-credential UpstreamFailoverError whose HTTP status is 500, 502, 503, or
+// 504. Overload 529, auth 401/403, rate-limit 429, and 4xx errors return false.
+func IsOpenAITransient5xxFailoverError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var failoverErr *UpstreamFailoverError
+	if !errors.As(err, &failoverErr) || failoverErr == nil {
+		return false
+	}
+	if failoverErr.IsCredentialFailure() {
+		return false
+	}
+	switch failoverErr.StatusCode {
+	case http.StatusInternalServerError,
+		http.StatusBadGateway,
+		http.StatusServiceUnavailable,
+		http.StatusGatewayTimeout:
+		return true
+	default:
+		return false
+	}
+}
+
+// shouldPreserveAPIKeyStickyOn5xxSpillover reports whether spilling over from a
+// previously bound healthy OpenAI API-Key account onto an OpenAI OAuth account
+// after a transient 5xx failover should keep the durable sticky binding on the
+// API-Key account (P1-4 Defense B).
+func shouldPreserveAPIKeyStickyOn5xxSpillover(
+	ctx context.Context,
+	cfg config.GatewayOpenAISessionContinuityConfig,
+	stickyAccountID int64,
+	excludedIDs map[int64]struct{},
+	requestedModel string,
+	selectedAccount *Account,
+	accountLookup func(ctx context.Context, accountID int64) *Account,
+	runtimeBlockedCheck func(account *Account, requestedModel string) bool,
+	schedulingThresholdBlockedCheck func(ctx context.Context, account *Account) bool,
+) bool {
+	if !cfg.Enabled || !cfg.PreserveAPIKeyStickyOn5xxSpillover {
+		return false
+	}
+	if stickyAccountID <= 0 || selectedAccount == nil || selectedAccount.ID <= 0 || selectedAccount.ID == stickyAccountID {
+		return false
+	}
+	if excludedIDs == nil {
+		return false
+	}
+	if _, excluded := excludedIDs[stickyAccountID]; !excluded {
+		return false
+	}
+	if !IsOpenAITransient5xxFailoverAccount(ctx, stickyAccountID) {
+		return false
+	}
+	if !selectedAccount.IsOpenAIOAuthLike() {
+		return false
+	}
+	if accountLookup == nil {
+		return false
+	}
+	stickyAcc := accountLookup(ctx, stickyAccountID)
+	if stickyAcc == nil || stickyAcc.Platform != PlatformOpenAI || stickyAcc.Type != AccountTypeAPIKey {
+		return false
+	}
+	if !stickyAcc.IsSchedulableForModelWithContext(ctx, requestedModel) {
+		return false
+	}
+	if runtimeBlockedCheck != nil && runtimeBlockedCheck(stickyAcc, requestedModel) {
+		return false
+	}
+	if schedulingThresholdBlockedCheck != nil && schedulingThresholdBlockedCheck(ctx, stickyAcc) {
+		return false
+	}
+	return true
+}
+
+func (s *OpenAIGatewayService) lookupOpenAIAccountForStickyPreservation(ctx context.Context, accountID int64) *Account {
+	if s == nil || accountID <= 0 {
+		return nil
+	}
+	if s.schedulerSnapshot != nil {
+		if acc, err := s.schedulerSnapshot.GetAccount(ctx, accountID); err == nil && acc != nil {
+			return acc
+		}
+		return nil
+	}
+	if s.accountRepo != nil {
+		if acc, err := s.accountRepo.GetByID(ctx, accountID); err == nil && acc != nil {
+			return acc
+		}
+	}
+	return nil
+}
+
+func (s *OpenAIGatewayService) shouldPreserveAPIKeyStickyOn5xxSpillover(
+	ctx context.Context,
+	stickyAccountID int64,
+	excludedIDs map[int64]struct{},
+	requestedModel string,
+	selectedAccount *Account,
+) bool {
+	if s == nil {
+		return false
+	}
+	return shouldPreserveAPIKeyStickyOn5xxSpillover(
+		ctx,
+		s.openAISessionContinuityConfig(),
+		stickyAccountID,
+		excludedIDs,
+		requestedModel,
+		selectedAccount,
+		s.lookupOpenAIAccountForStickyPreservation,
+		func(acc *Account, model string) bool {
+			return s.isOpenAIAccountRuntimeBlocked(acc) || s.isOpenAIAccountModelRuntimeBlocked(acc, model)
+		},
+		s.isOpenAIAccountBlockedBySchedulingThreshold,
+	)
 }

@@ -1561,6 +1561,13 @@ type GatewayOpenAISessionContinuityConfig struct {
 	HandoffSummaryMaxTokens int `mapstructure:"handoff_summary_max_tokens"`
 	// HandoffCacheTTLSeconds: TTL (seconds) for cached handoff checkpoint summaries [60, 604800] (default 86400).
 	HandoffCacheTTLSeconds int `mapstructure:"handoff_cache_ttl_seconds"`
+	// OAuthHeavyColdStartFallbackMaxWaiting: max FallbackWait waiters per OpenAI OAuth account
+	// for Heavy cold-start or Soft-Drain requests (default 1; <0 disables cap and inherits FallbackMaxWaiting).
+	// Dual high-risk (Heavy cold-start AND Soft-Drain) is always capped at 0 when >=0.
+	OAuthHeavyColdStartFallbackMaxWaiting int `mapstructure:"oauth_heavy_cold_start_fallback_max_waiting"`
+	// PreserveAPIKeyStickyOn5xxSpillover: keep durable sticky binding on a healthy OpenAI API-Key
+	// account when a transient 5xx (500/502/503/504) spills over to an OpenAI OAuth account (default true).
+	PreserveAPIKeyStickyOn5xxSpillover bool `mapstructure:"preserve_api_key_sticky_on_5xx_spillover"`
 }
 
 // GatewayUsageRecordConfig 使用量记录异步队列配置
@@ -2860,6 +2867,8 @@ func setEnvReachableDefaults() {
 	viper.SetDefault("gateway.openai_session_continuity.handoff_warn_5h_threshold", 0.55)
 	viper.SetDefault("gateway.openai_session_continuity.handoff_summary_max_tokens", 800)
 	viper.SetDefault("gateway.openai_session_continuity.handoff_cache_ttl_seconds", 86400)
+	viper.SetDefault("gateway.openai_session_continuity.oauth_heavy_cold_start_fallback_max_waiting", 1)
+	viper.SetDefault("gateway.openai_session_continuity.preserve_api_key_sticky_on_5xx_spillover", true)
 
 	// server.trusted_proxies and security.forwarded_client_ip_headers are the
 	// other exception: load() distinguishes explicit configuration from absence
