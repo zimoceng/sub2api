@@ -1365,6 +1365,10 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		}
 		defer func() { _ = resp.Body.Close() }()
 
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			s.ResetOpenAIAPIKey5xxSpilloverStreak(account.ID)
+		}
+
 		// HTTP 2xx 首包响应头到达即立刻更新 Codex 水位快照，不等 SSE/非流式响应体结束。
 		// 排除 spark 影子:其 codex_* 仅由 QueryUsage(/wham/usage bengalfox)更新(外审第7轮 P1)。
 		if account.UsesOpenAICodexProtocol() && !account.IsShadow() {

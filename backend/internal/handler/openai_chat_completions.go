@@ -171,6 +171,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 	switchCount := 0
 	profitVetoCount := 0
 	waitRecheckCount := 0
+	waitQueueFullCount := 0
 	failedAccountIDs := make(map[int64]struct{})
 	sameAccountRetryCount := make(map[int64]int)
 	var lastFailoverErr *service.UpstreamFailoverError
@@ -231,6 +232,8 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 					respondCompositePoolAttemptPolicyFailure(c, lastPolicyFailure, func(cc *gin.Context, status int, code, message string) {
 						h.handleStreamingAwareError(cc, status, code, message, streamStarted)
 					})
+				} else if waitQueueFullCount > 0 && waitRecheckCount == 0 && profitVetoCount == 0 {
+					h.handleOpenAIWaitQueueFullExhausted(c, streamStarted, reqLog, waitQueueFullCount)
 				} else if waitRecheckCount > 0 || profitVetoCount > 0 {
 					markOpsRoutingCapacityLimited(c)
 					h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", "No available accounts", streamStarted)
@@ -319,6 +322,13 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 		if slotResult == openAISlotAcquireAccountIneligible {
 			if !recordOpenAIWaitRecheckReject(failedAccountIDs, account.ID, &waitRecheckCount) {
 				h.handleOpenAIWaitRecheckExhausted(c, streamStarted, reqLog, waitRecheckCount)
+				return
+			}
+			continue
+		}
+		if slotResult == openAISlotAcquireWaitQueueFull {
+			if !recordOpenAIWaitQueueFullSpillover(failedAccountIDs, account.ID, &waitQueueFullCount) {
+				h.handleOpenAIWaitQueueFullExhausted(c, streamStarted, reqLog, waitQueueFullCount)
 				return
 			}
 			continue

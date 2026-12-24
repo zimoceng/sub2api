@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -326,17 +327,33 @@ func TestOpenAIP1DefenseA_LegacyLayer3_SkipsSaturatedAndDrainingOAuth(t *testing
 		require.Equal(t, 100, sel.WaitPlan.MaxWaiting, "API-Key accounts must retain full FallbackMaxWaiting")
 	})
 
-	t.Run("returns ErrNoAvailableAccounts when only draining 7d OAuth exists", func(t *testing.T) {
+	t.Run("only draining 7d OAuth allows bounded 1-waiter fallback when queue empty and rejects when waiting>=1", func(t *testing.T) {
 		oauthDraining7d := p1TestOAuthAccountWith7d(101, 1, 10, 72, now)
-		cc := schedulerTestConcurrencyCache{
+		// Empty queue: H-2 last-resort bounded fallback returns MaxWaiting=1, AllowSpilloverOnQueueFull=true.
+		ccEmpty := schedulerTestConcurrencyCache{
 			acquireResults: map[int64]bool{101: false},
 			waitCounts:     map[int64]int{101: 0},
 			loadMap:        map[int64]*AccountLoadInfo{101: {AccountID: 101, LoadRate: 100, WaitingCount: 0}},
 		}
-		svc := newSvc([]Account{oauthDraining7d}, true, &schedulerTestGatewayCache{}, cc)
-		sel, err := svc.SelectAccountWithLoadAwareness(heavyCtx, &groupID, "s-drain-only", "gpt-5.4", nil)
-		require.Nil(t, sel)
-		require.ErrorIs(t, err, ErrNoAvailableAccounts)
+		svcEmpty := newSvc([]Account{oauthDraining7d}, true, &schedulerTestGatewayCache{}, ccEmpty)
+		sel, err := svcEmpty.SelectAccountWithLoadAwareness(heavyCtx, &groupID, "s-drain-only-empty", "gpt-5.4", nil)
+		require.NoError(t, err)
+		require.NotNil(t, sel)
+		require.NotNil(t, sel.WaitPlan)
+		require.Equal(t, int64(101), sel.Account.ID)
+		require.Equal(t, 1, sel.WaitPlan.MaxWaiting)
+		require.True(t, sel.WaitPlan.AllowSpilloverOnQueueFull)
+
+		// Queue already has 1 waiter: 2nd storm request must be rejected.
+		ccFull := schedulerTestConcurrencyCache{
+			acquireResults: map[int64]bool{101: false},
+			waitCounts:     map[int64]int{101: 1},
+			loadMap:        map[int64]*AccountLoadInfo{101: {AccountID: 101, LoadRate: 100, WaitingCount: 1}},
+		}
+		svcFull := newSvc([]Account{oauthDraining7d}, true, &schedulerTestGatewayCache{}, ccFull)
+		selFull, errFull := svcFull.SelectAccountWithLoadAwareness(heavyCtx, &groupID, "s-drain-only-full", "gpt-5.4", nil)
+		require.Nil(t, selFull)
+		require.ErrorIs(t, errFull, ErrNoAvailableAccounts)
 	})
 
 	t.Run("same-account sticky hit stays on StickySessionMaxWaiting=3 untouched", func(t *testing.T) {
@@ -410,15 +427,26 @@ func TestOpenAIP1DefenseA_LegacyNonLoadBatch_CapsAndRejectsOAuthWait(t *testing.
 		require.Empty(t, cache.sessionBindings)
 	})
 
-	t.Run("draining OAuth heavy cold-start rejects immediately", func(t *testing.T) {
+	t.Run("draining OAuth heavy cold-start allows bounded 1-waiter when sole empty account and rejects when waiting>=1", func(t *testing.T) {
 		oauthDraining := p1TestOAuthAccountWith7d(201, 1, 50, 10, now)
-		svc, _ := newNonBatchSvc([]Account{oauthDraining}, true, schedulerTestConcurrencyCache{
+		svcEmpty, _ := newNonBatchSvc([]Account{oauthDraining}, true, schedulerTestConcurrencyCache{
 			acquireResults: map[int64]bool{201: false},
 			waitCounts:     map[int64]int{201: 0},
 		})
-		sel, err := svc.SelectAccountWithLoadAwareness(heavyCtx, &groupID, "nb-drain", "gpt-5.4", nil)
-		require.Nil(t, sel)
-		require.ErrorIs(t, err, ErrNoAvailableAccounts)
+		sel, err := svcEmpty.SelectAccountWithLoadAwareness(heavyCtx, &groupID, "nb-drain-empty", "gpt-5.4", nil)
+		require.NoError(t, err)
+		require.NotNil(t, sel.WaitPlan)
+		require.Equal(t, int64(201), sel.Account.ID)
+		require.Equal(t, 1, sel.WaitPlan.MaxWaiting)
+		require.True(t, sel.WaitPlan.AllowSpilloverOnQueueFull)
+
+		svcFull, _ := newNonBatchSvc([]Account{oauthDraining}, true, schedulerTestConcurrencyCache{
+			acquireResults: map[int64]bool{201: false},
+			waitCounts:     map[int64]int{201: 1},
+		})
+		selFull, errFull := svcFull.SelectAccountWithLoadAwareness(heavyCtx, &groupID, "nb-drain-full", "gpt-5.4", nil)
+		require.Nil(t, selFull)
+		require.ErrorIs(t, errFull, ErrNoAvailableAccounts)
 	})
 
 	t.Run("disabled continuity keeps FallbackMaxWaiting=100", func(t *testing.T) {
@@ -503,18 +531,30 @@ func TestOpenAIP1DefenseA_AdvancedFallbackWait_SkipsSaturatedAndDrainingOAuth(t 
 		require.Equal(t, 100, sel.WaitPlan.MaxWaiting)
 	})
 
-	t.Run("only draining OAuth returns ErrNoAvailableAccounts without penalizing runtime stats", func(t *testing.T) {
+	t.Run("only draining OAuth allows 1-waiter when empty and rejects waiting>=1 without penalizing runtime stats", func(t *testing.T) {
 		oauthDraining7d := p1TestOAuthAccountWith7d(301, 1, 10, 75, now)
-		svc := newAdvSvc([]Account{oauthDraining7d}, true, schedulerTestConcurrencyCache{
+		svcEmpty := newAdvSvc([]Account{oauthDraining7d}, true, schedulerTestConcurrencyCache{
 			acquireResults: map[int64]bool{301: false},
 			waitCounts:     map[int64]int{301: 0},
 			loadMap:        map[int64]*AccountLoadInfo{301: {AccountID: 301, LoadRate: 100, CurrentConcurrency: 1, WaitingCount: 0}},
 		})
-		sel, _, err := svc.SelectAccountWithScheduler(heavyCtx, &groupID, "", "adv-drain-only", "gpt-5.4", nil, OpenAIUpstreamTransportAny, false)
+		selEmpty, _, errEmpty := svcEmpty.SelectAccountWithScheduler(heavyCtx, &groupID, "", "adv-drain-empty", "gpt-5.4", nil, OpenAIUpstreamTransportAny, false)
+		require.NoError(t, errEmpty)
+		require.NotNil(t, selEmpty.WaitPlan)
+		require.Equal(t, int64(301), selEmpty.Account.ID)
+		require.Equal(t, 1, selEmpty.WaitPlan.MaxWaiting)
+		require.True(t, selEmpty.WaitPlan.AllowSpilloverOnQueueFull)
+
+		svcFull := newAdvSvc([]Account{oauthDraining7d}, true, schedulerTestConcurrencyCache{
+			acquireResults: map[int64]bool{301: false},
+			waitCounts:     map[int64]int{301: 1},
+			loadMap:        map[int64]*AccountLoadInfo{301: {AccountID: 301, LoadRate: 100, CurrentConcurrency: 1, WaitingCount: 1}},
+		})
+		sel, _, err := svcFull.SelectAccountWithScheduler(heavyCtx, &groupID, "", "adv-drain-full", "gpt-5.4", nil, OpenAIUpstreamTransportAny, false)
 		require.Nil(t, sel)
 		require.ErrorIs(t, err, ErrNoAvailableAccounts)
 		require.Contains(t, err.Error(), "oauth_fallback_wait_capped=1")
-		sched := svc.getOpenAIAccountScheduler(context.Background())
+		sched := svcFull.getOpenAIAccountScheduler(context.Background())
 		require.NotNil(t, sched)
 		require.Equal(t, 0, sched.SnapshotMetrics().RuntimeStatsAccountCount, "queue cap skip must not report failure into runtime stats")
 	})
@@ -820,6 +860,72 @@ func TestOpenAITransient5xxFailoverTracker_ConcurrentSafety(t *testing.T) {
 	require.False(t, IsOpenAITransient5xxFailoverAccount(context.Background(), 101))
 }
 
+type p1SnapshotCache struct {
+	SchedulerCache
+	accounts    []Account
+	accountByID map[int64]*Account
+}
+
+func newP1SnapshotCache(accounts []Account) *p1SnapshotCache {
+	byID := make(map[int64]*Account, len(accounts))
+	copied := make([]Account, len(accounts))
+	for i := range accounts {
+		copied[i] = accounts[i]
+		acc := copied[i]
+		byID[acc.ID] = &acc
+	}
+	return &p1SnapshotCache{
+		accounts:    copied,
+		accountByID: byID,
+	}
+}
+
+func (c *p1SnapshotCache) GetSnapshot(_ context.Context, _ SchedulerBucket) ([]*Account, bool, error) {
+	if c == nil || len(c.accounts) == 0 {
+		return nil, false, nil
+	}
+	out := make([]*Account, len(c.accounts))
+	for i := range c.accounts {
+		copied := c.accounts[i]
+		out[i] = &copied
+	}
+	return out, true, nil
+}
+
+func (c *p1SnapshotCache) GetAccount(_ context.Context, accountID int64) (*Account, error) {
+	if c == nil {
+		return nil, nil
+	}
+	if acc, ok := c.accountByID[accountID]; ok && acc != nil {
+		copied := *acc
+		return &copied, nil
+	}
+	return nil, nil
+}
+
+type p1CountingAccountRepo struct {
+	schedulerTestOpenAIAccountRepo
+	getByIDCalls   atomic.Int64
+	mu             sync.Mutex
+	getByIDTargets []int64
+}
+
+func (r *p1CountingAccountRepo) GetByID(ctx context.Context, id int64) (*Account, error) {
+	r.getByIDCalls.Add(1)
+	r.mu.Lock()
+	r.getByIDTargets = append(r.getByIDTargets, id)
+	r.mu.Unlock()
+	return r.schedulerTestOpenAIAccountRepo.GetByID(ctx, id)
+}
+
+func (r *p1CountingAccountRepo) recordedGetByIDTargets() []int64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]int64, len(r.getByIDTargets))
+	copy(out, r.getByIDTargets)
+	return out
+}
+
 func TestOpenAIP1DefenseB_SchedulerSnapshotZeroDBLookupAndUnschedulableCheck(t *testing.T) {
 	now := time.Now()
 	groupID := int64(9104)
@@ -834,12 +940,7 @@ func TestOpenAIP1DefenseB_SchedulerSnapshotZeroDBLookupAndUnschedulableCheck(t *
 	contCfg.Enabled = true
 
 	// Case 1: schedulerSnapshot reports #24 healthy -> preserves sticky #24 with zero DB hit for #24.
-	snapCacheHealthy := &r7SnapshotCache{
-		accountByID: map[int64]*Account{
-			24: &apiKeyHealthy,
-			46: &oauth,
-		},
-	}
+	snapCacheHealthy := newP1SnapshotCache([]Account{apiKeyHealthy, oauth})
 	snapSvcHealthy := &SchedulerSnapshotService{cache: snapCacheHealthy}
 	svcHealthy := newContinuityLegacyTestService([]Account{apiKeyHealthy, oauth}, &schedulerTestGatewayCache{
 		sessionBindings: map[string]int64{"openai:" + sessionHash: 24},
@@ -852,16 +953,465 @@ func TestOpenAIP1DefenseB_SchedulerSnapshotZeroDBLookupAndUnschedulableCheck(t *
 	// Case 2: schedulerSnapshot reports #24 schedulable=false -> returns false so sticky migrates!
 	apiKeyDisabled := apiKeyHealthy
 	apiKeyDisabled.Schedulable = false
-	snapCacheDisabled := &r7SnapshotCache{
-		accountByID: map[int64]*Account{
-			24: &apiKeyDisabled,
-			46: &oauth,
-		},
-	}
+	snapCacheDisabled := newP1SnapshotCache([]Account{apiKeyDisabled, oauth})
 	svcDisabled := newContinuityLegacyTestService([]Account{apiKeyHealthy, oauth}, &schedulerTestGatewayCache{
 		sessionBindings: map[string]int64{"openai:" + sessionHash: 24},
 	}, contCfg, true)
 	svcDisabled.schedulerSnapshot = &SchedulerSnapshotService{cache: snapCacheDisabled}
 	require.False(t, svcDisabled.shouldPreserveAPIKeyStickyOn5xxSpillover(ctx, 24, map[int64]struct{}{24: {}}, "gpt-5.4", &oauth))
+}
+
+// Regression Test 1 (C-1): 70 saturated/Draining OAuth (priority=50) ahead of
+// healthy API-Key #24 (priority=100) must incur <=1 DB GetByID (only #24) and
+// never exhaust the 64-probe recheck budget in either Legacy Layer 3 or Advanced.
+func TestOpenAIP1C1_70OAuthZeroDBAndProbeBudgetImmunity(t *testing.T) {
+	now := time.Now()
+	groupID := int64(9201)
+	heavyCtx := WithOpenAIWorkloadClassification(context.Background(), OpenAIWorkloadProfile{
+		Class:  OpenAIWorkloadHeavy,
+		Reason: "input_bytes",
+	})
+
+	scenarios := []struct {
+		name      string
+		makeOAuth func(idx int) (Account, *AccountLoadInfo, int)
+	}{
+		{
+			name: "70_draining_oauth_ahead_of_apikey_24",
+			makeOAuth: func(idx int) (Account, *AccountLoadInfo, int) {
+				id := int64(1000 + idx)
+				acc := p1TestOAuthAccountWith7d(id, 50, 45+float64(idx%10), 20, now)
+				acc.GroupIDs = []int64{groupID}
+				return acc, &AccountLoadInfo{AccountID: id, LoadRate: 100, CurrentConcurrency: 1, WaitingCount: 0}, 0
+			},
+		},
+		{
+			name: "70_saturated_fresh_oauth_ahead_of_apikey_24",
+			makeOAuth: func(idx int) (Account, *AccountLoadInfo, int) {
+				id := int64(2000 + idx)
+				acc := p1TestOAuthAccountWith7d(id, 50, 10, 10, now)
+				acc.GroupIDs = []int64{groupID}
+				return acc, &AccountLoadInfo{AccountID: id, LoadRate: 100, CurrentConcurrency: 1, WaitingCount: 1}, 1
+			},
+		},
+		{
+			name: "mixed_35_draining_35_saturated_fresh_ahead_of_apikey_24",
+			makeOAuth: func(idx int) (Account, *AccountLoadInfo, int) {
+				id := int64(3000 + idx)
+				if idx < 35 {
+					acc := p1TestOAuthAccountWith7d(id, 50, 50, 20, now)
+					acc.GroupIDs = []int64{groupID}
+					return acc, &AccountLoadInfo{AccountID: id, LoadRate: 100, CurrentConcurrency: 1, WaitingCount: 0}, 0
+				}
+				acc := p1TestOAuthAccountWith7d(id, 50, 10, 10, now)
+				acc.GroupIDs = []int64{groupID}
+				return acc, &AccountLoadInfo{AccountID: id, LoadRate: 100, CurrentConcurrency: 1, WaitingCount: 1}, 1
+			},
+		},
+	}
+
+	for _, sc := range scenarios {
+		for _, advanced := range []bool{false, true} {
+			engineName := "legacy_layer3"
+			if advanced {
+				engineName = "advanced_fallback"
+			}
+			t.Run(sc.name+"/"+engineName, func(t *testing.T) {
+				accounts := make([]Account, 0, 71)
+				acquireResults := make(map[int64]bool, 71)
+				waitCounts := make(map[int64]int, 71)
+				loadMap := make(map[int64]*AccountLoadInfo, 71)
+				for i := 0; i < 70; i++ {
+					acc, li, wc := sc.makeOAuth(i)
+					accounts = append(accounts, acc)
+					acquireResults[acc.ID] = false
+					waitCounts[acc.ID] = wc
+					loadMap[acc.ID] = li
+				}
+				apiKey24 := p1TestAPIKeyAccount(24, 100)
+				apiKey24.GroupIDs = []int64{groupID}
+				accounts = append(accounts, apiKey24)
+				acquireResults[24] = false
+				waitCounts[24] = 3
+				loadMap[24] = &AccountLoadInfo{AccountID: 24, LoadRate: 100, CurrentConcurrency: 2, WaitingCount: 3}
+
+				contCfg := DefaultOpenAISessionContinuityConfig()
+				contCfg.Enabled = true
+				repo := &p1CountingAccountRepo{
+					schedulerTestOpenAIAccountRepo: schedulerTestOpenAIAccountRepo{accounts: accounts},
+				}
+				snapCache := newP1SnapshotCache(accounts)
+				cc := schedulerTestConcurrencyCache{
+					acquireResults: acquireResults,
+					waitCounts:     waitCounts,
+					loadMap:        loadMap,
+				}
+				var svc *OpenAIGatewayService
+				if advanced {
+					svc = newContinuityAdvancedTestService(accounts, &schedulerTestGatewayCache{}, contCfg, false)
+				} else {
+					svc = newContinuityLegacyTestService(accounts, &schedulerTestGatewayCache{}, contCfg, true)
+				}
+				svc.accountRepo = repo
+				svc.schedulerSnapshot = &SchedulerSnapshotService{cache: snapCache}
+				svc.cfg.Gateway.Scheduling.FallbackMaxWaiting = 100
+				svc.cfg.Gateway.Scheduling.FallbackWaitTimeout = 10 * time.Second
+				svc.cfg.Gateway.Scheduling.StickySessionMaxWaiting = 3
+				svc.cfg.Gateway.Scheduling.StickySessionWaitTimeout = 10 * time.Second
+				svc.concurrencyService = NewConcurrencyService(cc)
+
+				sel, _, err := svc.SelectAccountWithScheduler(heavyCtx, &groupID, "", "c1-storm", "gpt-5.4", nil, OpenAIUpstreamTransportAny, false)
+				require.NoError(t, err, "70 skipped OAuths must NOT exhaust 64 probe budget or fail selection")
+				require.NotNil(t, sel)
+				require.NotNil(t, sel.WaitPlan)
+				require.Equal(t, int64(24), sel.Account.ID, "must skip all 70 OAuths and select API-Key #24")
+				require.Equal(t, 100, sel.WaitPlan.MaxWaiting)
+				require.False(t, sel.WaitPlan.AllowSpilloverOnQueueFull)
+				require.LessOrEqual(t, repo.getByIDCalls.Load(), int64(1), "skipped OAuths must incur 0 DB GetByID calls; got targets=%v", repo.recordedGetByIDTargets())
+				for _, targetID := range repo.recordedGetByIDTargets() {
+					require.Equal(t, int64(24), targetID, "DB GetByID may only touch selected API-Key #24")
+				}
+			})
+		}
+	}
+
+	// Post-DB secondary confirmation: snapshot shows OAuth #46 as Fresh (5h=10%, waiting=0),
+	// but DB latest shows OAuth #46 just crossed Soft-Drain (5h=48%) -> must still fall through to #24.
+	t.Run("post_db_confirmation_catches_newly_draining_oauth", func(t *testing.T) {
+		for _, advanced := range []bool{false, true} {
+			snapOAuth := p1TestOAuthAccountWith7d(46, 50, 10, 10, now)
+			snapOAuth.GroupIDs = []int64{groupID}
+			dbDrainingOAuth := p1TestOAuthAccountWith7d(46, 50, 48, 10, now)
+			dbDrainingOAuth.GroupIDs = []int64{groupID}
+			apiKey24 := p1TestAPIKeyAccount(24, 100)
+			apiKey24.GroupIDs = []int64{groupID}
+
+			contCfg := DefaultOpenAISessionContinuityConfig()
+			contCfg.Enabled = true
+			repo := &p1CountingAccountRepo{
+				schedulerTestOpenAIAccountRepo: schedulerTestOpenAIAccountRepo{accounts: []Account{dbDrainingOAuth, apiKey24}},
+			}
+			snapCache := newP1SnapshotCache([]Account{snapOAuth, apiKey24})
+			cc := schedulerTestConcurrencyCache{
+				acquireResults: map[int64]bool{46: false, 24: false},
+				waitCounts:     map[int64]int{46: 0, 24: 0},
+				loadMap: map[int64]*AccountLoadInfo{
+					46: {AccountID: 46, LoadRate: 100, CurrentConcurrency: 1, WaitingCount: 0},
+					24: {AccountID: 24, LoadRate: 100, CurrentConcurrency: 2, WaitingCount: 0},
+				},
+			}
+			var svc *OpenAIGatewayService
+			if advanced {
+				svc = newContinuityAdvancedTestService([]Account{dbDrainingOAuth, apiKey24}, &schedulerTestGatewayCache{}, contCfg, false)
+			} else {
+				svc = newContinuityLegacyTestService([]Account{dbDrainingOAuth, apiKey24}, &schedulerTestGatewayCache{}, contCfg, true)
+			}
+			svc.accountRepo = repo
+			svc.schedulerSnapshot = &SchedulerSnapshotService{cache: snapCache}
+			svc.cfg.Gateway.Scheduling.FallbackMaxWaiting = 100
+			svc.cfg.Gateway.Scheduling.FallbackWaitTimeout = 10 * time.Second
+			svc.concurrencyService = NewConcurrencyService(cc)
+
+			sel, _, err := svc.SelectAccountWithScheduler(heavyCtx, &groupID, "", "c1-postdb", "gpt-5.4", nil, OpenAIUpstreamTransportAny, false)
+			require.NoError(t, err)
+			require.Equal(t, int64(24), sel.Account.ID, "advanced=%v: post-DB confirmation must reject newly draining OAuth #46 and pick #24", advanced)
+		}
+	})
+}
+
+// Regression Test 3 (H-2): All-draining OAuth pool retains bounded 1-waiter
+// last-resort fallback (never spurious 503), rejects 2nd storm request when
+// waiting>=1, preserves API-Key sticky during #24 503 failover, and Legacy
+// Non-LoadBatch skips wait-capped OAuths to find other available accounts.
+func TestOpenAIP1H2_AllDrainingFallbackAndNonLoadBatchSkip(t *testing.T) {
+	now := time.Now()
+	groupID := int64(9203)
+	heavyCtx := WithOpenAIWorkloadClassification(context.Background(), OpenAIWorkloadProfile{
+		Class:  OpenAIWorkloadHeavy,
+		Reason: "input_bytes",
+	})
+	contCfg := DefaultOpenAISessionContinuityConfig()
+	contCfg.Enabled = true
+
+	t.Run("pure_draining_oauth_pool_picks_lowest_util_with_1_waiter_fallback", func(t *testing.T) {
+		for _, advanced := range []bool{false, true} {
+			drainHigh := p1TestOAuthAccountWith7d(501, 50, 62, 20, now)
+			drainHigh.GroupIDs = []int64{groupID}
+			drainLow := p1TestOAuthAccountWith7d(502, 50, 45, 20, now)
+			drainLow.GroupIDs = []int64{groupID}
+			accounts := []Account{drainHigh, drainLow}
+
+			repo := &p1CountingAccountRepo{
+				schedulerTestOpenAIAccountRepo: schedulerTestOpenAIAccountRepo{accounts: accounts},
+			}
+			cc := schedulerTestConcurrencyCache{
+				acquireResults: map[int64]bool{501: false, 502: false},
+				waitCounts:     map[int64]int{501: 0, 502: 0},
+				loadMap: map[int64]*AccountLoadInfo{
+					501: {AccountID: 501, LoadRate: 100, CurrentConcurrency: 1, WaitingCount: 0},
+					502: {AccountID: 502, LoadRate: 100, CurrentConcurrency: 1, WaitingCount: 0},
+				},
+			}
+			var svc *OpenAIGatewayService
+			if advanced {
+				svc = newContinuityAdvancedTestService(accounts, &schedulerTestGatewayCache{}, contCfg, false)
+			} else {
+				svc = newContinuityLegacyTestService(accounts, &schedulerTestGatewayCache{}, contCfg, true)
+			}
+			svc.accountRepo = repo
+			svc.schedulerSnapshot = &SchedulerSnapshotService{cache: newP1SnapshotCache(accounts)}
+			svc.cfg.Gateway.Scheduling.FallbackMaxWaiting = 100
+			svc.cfg.Gateway.Scheduling.FallbackWaitTimeout = 10 * time.Second
+			svc.concurrencyService = NewConcurrencyService(cc)
+
+			sel, _, err := svc.SelectAccountWithScheduler(heavyCtx, &groupID, "", "h2-pure-oauth", "gpt-5.4", nil, OpenAIUpstreamTransportAny, false)
+			require.NoError(t, err, "advanced=%v: all-draining empty-queue OAuth pool must not return 503", advanced)
+			require.NotNil(t, sel)
+			require.NotNil(t, sel.WaitPlan)
+			require.Equal(t, int64(502), sel.Account.ID, "must pick lowest utilization draining OAuth #502")
+			require.Equal(t, 1, sel.WaitPlan.MaxWaiting)
+			require.True(t, sel.WaitPlan.AllowSpilloverOnQueueFull)
+			require.Equal(t, int64(1), repo.getByIDCalls.Load(), "must only DB-recheck the single chosen draining fallback")
+		}
+	})
+
+	t.Run("mixed_pool_apikey_24_503_failover_into_all_draining_oauth_preserves_sticky_and_allows_1_waiter", func(t *testing.T) {
+		for _, advanced := range []bool{false, true} {
+			sessionHash := "h2-mixed-503"
+			apiKey24 := p1TestAPIKeyAccount(24, 10)
+			apiKey24.GroupIDs = []int64{groupID}
+			drainOAuth := p1TestOAuthAccountWith7d(510, 50, 45, 20, now)
+			drainOAuth.GroupIDs = []int64{groupID}
+			accounts := []Account{apiKey24, drainOAuth}
+
+			cache := &schedulerTestGatewayCache{sessionBindings: map[string]int64{"openai:" + sessionHash: 24}}
+			cc := schedulerTestConcurrencyCache{
+				acquireResults: map[int64]bool{510: false},
+				waitCounts:     map[int64]int{510: 0},
+				loadMap: map[int64]*AccountLoadInfo{
+					510: {AccountID: 510, LoadRate: 100, CurrentConcurrency: 1, WaitingCount: 0},
+				},
+			}
+			var svc *OpenAIGatewayService
+			if advanced {
+				svc = newContinuityAdvancedTestService(accounts, cache, contCfg, false)
+			} else {
+				svc = newContinuityLegacyTestService(accounts, cache, contCfg, true)
+			}
+			svc.cfg.Gateway.Scheduling.FallbackMaxWaiting = 100
+			svc.cfg.Gateway.Scheduling.FallbackWaitTimeout = 10 * time.Second
+			svc.concurrencyService = NewConcurrencyService(cc)
+
+			ctx := NoteOpenAITransient5xxFailoverAccount(heavyCtx, 24)
+			sel, _, err := svc.SelectAccountWithScheduler(ctx, &groupID, "", sessionHash, "gpt-5.4", map[int64]struct{}{24: {}}, OpenAIUpstreamTransportAny, false)
+			require.NoError(t, err, "advanced=%v: failover from #24 into empty draining OAuth must succeed with 1-waiter fallback", advanced)
+			require.NotNil(t, sel)
+			require.NotNil(t, sel.WaitPlan)
+			require.Equal(t, int64(510), sel.Account.ID)
+			require.Equal(t, 1, sel.WaitPlan.MaxWaiting)
+			require.True(t, sel.WaitPlan.AllowSpilloverOnQueueFull)
+			require.True(t, sel.PreserveStickyBinding, "must preserve sticky #24 on transient 5xx spillover")
+			require.Equal(t, int64(24), cache.sessionBindings["openai:"+sessionHash])
+		}
+	})
+
+	t.Run("draining_fallback_rejects_second_storm_request_when_waiting_is_1", func(t *testing.T) {
+		for _, advanced := range []bool{false, true} {
+			drainOAuth := p1TestOAuthAccountWith7d(520, 50, 45, 20, now)
+			drainOAuth.GroupIDs = []int64{groupID}
+			accounts := []Account{drainOAuth}
+			repo := &p1CountingAccountRepo{
+				schedulerTestOpenAIAccountRepo: schedulerTestOpenAIAccountRepo{accounts: accounts},
+			}
+			// Even if loadMap is stale (WaitingCount=0), real-time GetAccountWaitingCount=1 must reject with 0 DB hits.
+			cc := schedulerTestConcurrencyCache{
+				acquireResults: map[int64]bool{520: false},
+				waitCounts:     map[int64]int{520: 1},
+				loadMap: map[int64]*AccountLoadInfo{
+					520: {AccountID: 520, LoadRate: 100, CurrentConcurrency: 1, WaitingCount: 0},
+				},
+			}
+			var svc *OpenAIGatewayService
+			if advanced {
+				svc = newContinuityAdvancedTestService(accounts, &schedulerTestGatewayCache{}, contCfg, false)
+			} else {
+				svc = newContinuityLegacyTestService(accounts, &schedulerTestGatewayCache{}, contCfg, true)
+			}
+			svc.accountRepo = repo
+			svc.schedulerSnapshot = &SchedulerSnapshotService{cache: newP1SnapshotCache(accounts)}
+			svc.cfg.Gateway.Scheduling.FallbackMaxWaiting = 100
+			svc.cfg.Gateway.Scheduling.FallbackWaitTimeout = 10 * time.Second
+			svc.concurrencyService = NewConcurrencyService(cc)
+
+			sel, _, err := svc.SelectAccountWithScheduler(heavyCtx, &groupID, "", "h2-drain-second", "gpt-5.4", nil, OpenAIUpstreamTransportAny, false)
+			require.Nil(t, sel)
+			require.ErrorIs(t, err, ErrNoAvailableAccounts)
+			require.Zero(t, repo.getByIDCalls.Load(), "real-time waiting>=1 rejection must incur 0 DB GetByID calls")
+		}
+	})
+
+	t.Run("legacy_non_loadbatch_skips_wait_capped_oauth_and_selects_next_account", func(t *testing.T) {
+		drainingOAuth := p1TestOAuthAccountWith7d(531, 1, 50, 20, now)
+		saturatedFreshOAuth := p1TestOAuthAccountWith7d(532, 2, 10, 10, now)
+		apiKey24 := p1TestAPIKeyAccount(24, 3)
+		accounts := []Account{drainingOAuth, saturatedFreshOAuth, apiKey24}
+
+		svc := newContinuityLegacyTestService(accounts, &schedulerTestGatewayCache{}, contCfg, false)
+		svc.cfg.Gateway.Scheduling.FallbackMaxWaiting = 100
+		svc.cfg.Gateway.Scheduling.FallbackWaitTimeout = 10 * time.Second
+		svc.concurrencyService = NewConcurrencyService(schedulerTestConcurrencyCache{
+			acquireResults: map[int64]bool{531: false, 532: false, 24: false},
+			waitCounts:     map[int64]int{531: 0, 532: 1, 24: 4},
+		})
+
+		sel, err := svc.SelectAccountWithLoadAwareness(heavyCtx, &groupID, "h2-nonbatch-skip", "gpt-5.4", nil)
+		require.NoError(t, err)
+		require.NotNil(t, sel)
+		require.NotNil(t, sel.WaitPlan)
+		require.Equal(t, int64(24), sel.Account.ID, "Legacy Non-LoadBatch must skip draining #531 and saturated #532 to pick #24")
+		require.Equal(t, 100, sel.WaitPlan.MaxWaiting)
+		require.False(t, sel.WaitPlan.AllowSpilloverOnQueueFull)
+	})
+}
+
+// Regression Test 4 (M-1): Pool-mode API-Key consecutive 503 spillovers stop
+// preserving sticky on the 2nd consecutive failure within 60s (allowing migration
+// to #46), single-request repeated evaluations do not double-count, and any 2xx
+// response immediately clears the streak and restores protection.
+func TestOpenAIP1M1_PoolModeAPIKeyConsecutive5xxStreakAnd2xxReset(t *testing.T) {
+	now := time.Now()
+	groupID := int64(9204)
+	sessionHash := "m1-pool-5xx-loop"
+	contCfg := DefaultOpenAISessionContinuityConfig()
+	contCfg.Enabled = true
+
+	for _, advanced := range []bool{false, true} {
+		mode := "legacy"
+		if advanced {
+			mode = "advanced"
+		}
+		t.Run(mode, func(t *testing.T) {
+			poolAPIKey := p1TestAPIKeyAccount(24, 1)
+			poolAPIKey.GroupIDs = []int64{groupID}
+			poolAPIKey.Extra = map[string]any{"pool_mode": true}
+			oauth46 := p1TestOAuthAccountWith7d(46, 2, 10, 10, now)
+			oauth46.GroupIDs = []int64{groupID}
+			accounts := []Account{poolAPIKey, oauth46}
+
+			cache := &schedulerTestGatewayCache{sessionBindings: map[string]int64{"openai:" + sessionHash: 24}}
+			var svc *OpenAIGatewayService
+			if advanced {
+				svc = newContinuityAdvancedTestService(accounts, cache, contCfg, false)
+			} else {
+				svc = newContinuityLegacyTestService(accounts, cache, contCfg, true)
+			}
+
+			// Request 1: first transient 503 spillover -> preserves sticky #24.
+			ctxReq1 := NoteOpenAITransient5xxFailoverAccount(context.Background(), 24)
+			sel1, _, err := svc.SelectAccountWithScheduler(ctxReq1, &groupID, "", sessionHash, "gpt-5.4", map[int64]struct{}{24: {}}, OpenAIUpstreamTransportAny, false)
+			require.NoError(t, err)
+			require.Equal(t, int64(46), sel1.Account.ID)
+			require.True(t, sel1.PreserveStickyBinding, "1st 503 spillover must preserve sticky #24")
+			require.Equal(t, int64(24), cache.sessionBindings["openai:"+sessionHash])
+			// Repeated check within the SAME logical request (same ctxReq1) must NOT double-count.
+			require.True(t, svc.shouldPreserveAPIKeyStickyOn5xxSpillover(ctxReq1, 24, map[int64]struct{}{24: {}}, "gpt-5.4", &oauth46))
+
+			// Request 2 (within 60s, no intervening 2xx on #24): 2nd consecutive 503 spillover
+			// must stop preserving sticky so the session migrates cleanly to #46.
+			ctxReq2 := NoteOpenAITransient5xxFailoverAccount(context.Background(), 24)
+			sel2, _, err := svc.SelectAccountWithScheduler(ctxReq2, &groupID, "", sessionHash, "gpt-5.4", map[int64]struct{}{24: {}}, OpenAIUpstreamTransportAny, false)
+			require.NoError(t, err)
+			require.Equal(t, int64(46), sel2.Account.ID)
+			require.False(t, sel2.PreserveStickyBinding, "2nd consecutive 503 spillover within 60s must NOT lock onto broken pool API-Key #24")
+			require.Equal(t, int64(46), cache.sessionBindings["openai:"+sessionHash], "sticky binding must migrate to healthy #46")
+
+			// Simulate one successful 2xx response on #24 -> streak resets immediately.
+			svc.ReportOpenAIAccountScheduleResult(&poolAPIKey, "gpt-5.4", true, nil)
+			cache.sessionBindings["openai:"+sessionHash] = 24
+
+			// Request 3: next isolated transient 503 restores sticky preservation.
+			ctxReq3 := NoteOpenAITransient5xxFailoverAccount(context.Background(), 24)
+			sel3, _, err := svc.SelectAccountWithScheduler(ctxReq3, &groupID, "", sessionHash, "gpt-5.4", map[int64]struct{}{24: {}}, OpenAIUpstreamTransportAny, false)
+			require.NoError(t, err)
+			require.Equal(t, int64(46), sel3.Account.ID)
+			require.True(t, sel3.PreserveStickyBinding, "after 2xx reset, next transient 503 must preserve sticky #24 again")
+			require.Equal(t, int64(24), cache.sessionBindings["openai:"+sessionHash])
+		})
+	}
+
+	t.Run("tracker_ttl_expiry_and_bounded_capacity", func(t *testing.T) {
+		tr := newOpenAIAPIKey5xxSpilloverTracker()
+		t0 := time.Now()
+		require.True(t, tr.RecordAndAllowPreserve(24, t0))
+		require.False(t, tr.RecordAndAllowPreserve(24, t0.Add(30*time.Second)))
+		// Sliding TTL: another failure 40s after the 2nd (70s after 1st) still stays blocked.
+		require.False(t, tr.RecordAndAllowPreserve(24, t0.Add(70*time.Second)))
+		// Quiet gap >= 60s expires the streak.
+		require.True(t, tr.RecordAndAllowPreserve(24, t0.Add(131*time.Second)))
+		// Explicit reset clears immediately.
+		tr.Reset(24)
+		require.True(t, tr.RecordAndAllowPreserve(24, t0.Add(132*time.Second)))
+
+		// Bounded capacity: inserting > 4096 distinct account IDs never exceeds cap.
+		for id := int64(1); id <= openAIAPIKey5xxSpilloverMaxAccounts+50; id++ {
+			tr.RecordAndAllowPreserve(id, t0.Add(time.Duration(id)*time.Millisecond))
+		}
+		require.LessOrEqual(t, tr.activeCount.Load(), int64(openAIAPIKey5xxSpilloverMaxAccounts))
+	})
+}
+
+// Regression Test 5 (H-3 + L-1 + L-2): insufficient-balance 502 / 402 is never
+// classified as transient 5xx; proxy-stream-quarantined API-Key never preserves
+// sticky binding; and this entire file compiles and passes WITHOUT `-tags unit`.
+func TestOpenAIP1L1L2_InsufficientBalanceAndProxyStreamQuarantineGuards(t *testing.T) {
+	// L-1: OpenAIImagesInsufficientBalanceReason or ClientStatusCode==402 must return false even with 502/503.
+	require.False(t, IsOpenAITransient5xxFailoverError(&UpstreamFailoverError{
+		StatusCode:       http.StatusBadGateway,
+		Reason:           OpenAIImagesInsufficientBalanceReason,
+		ClientStatusCode: http.StatusPaymentRequired,
+	}))
+	require.False(t, IsOpenAITransient5xxFailoverError(&UpstreamFailoverError{
+		StatusCode: http.StatusBadGateway,
+		Reason:     OpenAIImagesInsufficientBalanceReason,
+	}))
+	require.False(t, IsOpenAITransient5xxFailoverError(&UpstreamFailoverError{
+		StatusCode:       http.StatusServiceUnavailable,
+		ClientStatusCode: http.StatusPaymentRequired,
+	}))
+
+	// L-2: Proxy-stream-quarantined API-Key #24 must NOT preserve sticky on 503 spillover.
+	now := time.Now()
+	groupID := int64(9205)
+	sessionHash := "l2-proxy-quarantine"
+	proxyID := int64(777)
+
+	apiKey24 := p1TestAPIKeyAccount(24, 1)
+	apiKey24.GroupIDs = []int64{groupID}
+	apiKey24.ProxyID = &proxyID
+	oauth46 := p1TestOAuthAccountWith7d(46, 2, 10, 10, now)
+	oauth46.GroupIDs = []int64{groupID}
+
+	contCfg := DefaultOpenAISessionContinuityConfig()
+	contCfg.Enabled = true
+
+	for _, advanced := range []bool{false, true} {
+		cache := &schedulerTestGatewayCache{sessionBindings: map[string]int64{"openai:" + sessionHash: 24}}
+		var svc *OpenAIGatewayService
+		if advanced {
+			svc = newContinuityAdvancedTestService([]Account{apiKey24, oauth46}, cache, contCfg, false)
+		} else {
+			svc = newContinuityLegacyTestService([]Account{apiKey24, oauth46}, cache, contCfg, true)
+		}
+		svc.cfg.Gateway.OpenAIProxyStreamCircuit.FailureThreshold = 1
+		svc.recordOpenAIProxyStreamDisconnect(&apiKey24, errors.New("unexpected EOF"), "req-1")
+		require.True(t, svc.isOpenAIProxyStreamQuarantined(context.Background(), &apiKey24))
+
+		ctx := NoteOpenAITransient5xxFailoverAccount(context.Background(), 24)
+		sel, _, err := svc.SelectAccountWithScheduler(ctx, &groupID, "", sessionHash, "gpt-5.4", map[int64]struct{}{24: {}}, OpenAIUpstreamTransportAny, false)
+		require.NoError(t, err)
+		require.Equal(t, int64(46), sel.Account.ID)
+		require.False(t, sel.PreserveStickyBinding, "advanced=%v: proxy-stream-quarantined API-Key must NOT preserve sticky binding", advanced)
+		require.Equal(t, int64(46), cache.sessionBindings["openai:"+sessionHash])
+	}
 }
 

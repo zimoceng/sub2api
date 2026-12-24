@@ -125,6 +125,7 @@ func (h *OpenAIGatewayHandler) AlphaSearch(c *gin.Context) {
 	sessionHash := h.gatewayService.GenerateSessionHashWithFallback(c, nil, searchID)
 	profitVetoCount := 0
 	waitRecheckCount := 0
+	waitQueueFullCount := 0
 	failedAccountIDs := make(map[int64]struct{})
 	sameAccountRetryCount := make(map[int64]int)
 	var lastFailoverErr *service.UpstreamFailoverError
@@ -167,6 +168,8 @@ func (h *OpenAIGatewayHandler) AlphaSearch(c *gin.Context) {
 			}
 			if lastFailoverErr != nil {
 				h.handleFailoverExhausted(c, lastFailoverErr, false)
+			} else if waitQueueFullCount > 0 && waitRecheckCount == 0 && profitVetoCount == 0 {
+				h.handleOpenAIWaitQueueFullExhausted(c, streamStarted, reqLog, waitQueueFullCount)
 			} else if waitRecheckCount > 0 || profitVetoCount > 0 {
 				markOpsRoutingCapacityLimited(c)
 				h.errorResponse(c, http.StatusServiceUnavailable, "api_error", "No available accounts")
@@ -193,6 +196,13 @@ func (h *OpenAIGatewayHandler) AlphaSearch(c *gin.Context) {
 		if slotResult == openAISlotAcquireAccountIneligible {
 			if !recordOpenAIWaitRecheckReject(failedAccountIDs, account.ID, &waitRecheckCount) {
 				h.handleOpenAIWaitRecheckExhausted(c, streamStarted, reqLog, waitRecheckCount)
+				return
+			}
+			continue
+		}
+		if slotResult == openAISlotAcquireWaitQueueFull {
+			if !recordOpenAIWaitQueueFullSpillover(failedAccountIDs, account.ID, &waitQueueFullCount) {
+				h.handleOpenAIWaitQueueFullExhausted(c, streamStarted, reqLog, waitQueueFullCount)
 				return
 			}
 			continue

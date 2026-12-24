@@ -744,6 +744,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	firstOutputTimeoutSwitchCount := 0
 	profitVetoCount := 0
 	waitRecheckCount := 0
+	waitQueueFullCount := 0
 	failedAccountIDs := make(map[int64]struct{})
 	sameAccountRetryCount := make(map[int64]int)
 	var lastFailoverErr *service.UpstreamFailoverError
@@ -865,6 +866,8 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 				respondCompositePoolAttemptPolicyFailure(c, lastPolicyFailure, func(cc *gin.Context, status int, code, message string) {
 					h.handleStreamingAwareError(cc, status, code, message, streamStarted)
 				})
+			} else if waitQueueFullCount > 0 && waitRecheckCount == 0 && profitVetoCount == 0 {
+				h.handleOpenAIWaitQueueFullExhausted(c, streamStarted, reqLog, waitQueueFullCount)
 			} else if waitRecheckCount > 0 || profitVetoCount > 0 {
 				markOpsRoutingCapacityLimited(c)
 				h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", "No available accounts", streamStarted)
@@ -1030,6 +1033,15 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			// WaitPlan 排队唤醒终检发现账号已不可调度：排除该账号并按有界预算重选。
 			if !recordOpenAIWaitRecheckReject(failedAccountIDs, account.ID, &waitRecheckCount) {
 				h.handleOpenAIWaitRecheckExhausted(c, streamStarted, reqLog, waitRecheckCount)
+				return
+			}
+			continue
+		}
+		if slotResult == openAISlotAcquireWaitQueueFull {
+			// WaitPlan 携带 AllowSpilloverOnQueueFull=true 且 1-slot 排队竞态队满：
+			// 不写 429、不扣健康分，排除该账号在有界预算内平滑溢流重选。
+			if !recordOpenAIWaitQueueFullSpillover(failedAccountIDs, account.ID, &waitQueueFullCount) {
+				h.handleOpenAIWaitQueueFullExhausted(c, streamStarted, reqLog, waitQueueFullCount)
 				return
 			}
 			continue
@@ -1625,6 +1637,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 	switchCount := 0
 	profitVetoCount := 0
 	waitRecheckCount := 0
+	waitQueueFullCount := 0
 	failedAccountIDs := make(map[int64]struct{})
 	sameAccountRetryCount := make(map[int64]int)
 	var lastFailoverErr *service.UpstreamFailoverError
@@ -1691,6 +1704,8 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 					respondCompositePoolAttemptPolicyFailure(c, lastPolicyFailure, func(cc *gin.Context, status int, code, message string) {
 						h.anthropicStreamingAwareError(cc, status, code, message, streamStarted)
 					})
+				} else if waitQueueFullCount > 0 && waitRecheckCount == 0 && profitVetoCount == 0 {
+					h.handleOpenAIWaitQueueFullExhausted(c, streamStarted, reqLog, waitQueueFullCount)
 				} else if waitRecheckCount > 0 || profitVetoCount > 0 {
 					markOpsRoutingCapacityLimited(c)
 					h.anthropicStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", "No available accounts", streamStarted)
@@ -1765,6 +1780,13 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 				reqLog.Warn("openai.wait_recheck_attempts_exhausted", zap.Int("wait_recheck_count", waitRecheckCount))
 				markOpsRoutingCapacityLimited(c)
 				h.anthropicStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", "No available accounts", streamStarted)
+				return
+			}
+			continue
+		}
+		if slotResult == openAISlotAcquireWaitQueueFull {
+			if !recordOpenAIWaitQueueFullSpillover(failedAccountIDs, account.ID, &waitQueueFullCount) {
+				h.handleOpenAIWaitQueueFullExhausted(c, streamStarted, reqLog, waitQueueFullCount)
 				return
 			}
 			continue
@@ -2751,6 +2773,11 @@ const (
 	// （被停用/限流/超配额自动暂停/调度阈值锁定）。槽位已释放、未写任何响应；调用方
 	// 应经 recordOpenAIWaitRecheckReject 把该账号加入本请求排除集后按有界预算重选。
 	openAISlotAcquireAccountIneligible
+	// openAISlotAcquireWaitQueueFull：WaitPlan 带有 AllowSpilloverOnQueueFull=true 且
+	// IncrementAccountWaitCount 触发队满竞态（例如防线 A 将 OAuth MaxWaiting 收紧为 1）。
+	// 未占槽、未写任何响应、未扣减账号健康分；调用方应经 recordOpenAIWaitQueueFullSpillover
+	// 把该账号加入本请求排除集并在有界预算内平滑溢流重选，预算耗尽时返回标准 429 响应。
+	openAISlotAcquireWaitQueueFull
 )
 
 // openAIWSTurnPricing 持有 WebSocket 连接内「当前 turn」的计费定价时刻。
@@ -2898,6 +2925,24 @@ func recordOpenAIWaitRecheckReject(failedAccountIDs map[int64]struct{}, accountI
 	return *recheckCount < maxOpenAIWaitRecheckAttempts
 }
 
+const maxOpenAIWaitQueueFullAttempts = 5
+
+func recordOpenAIWaitQueueFullSpillover(failedAccountIDs map[int64]struct{}, accountID int64, queueFullCount *int) bool {
+	failedAccountIDs[accountID] = struct{}{}
+	*queueFullCount++
+	return *queueFullCount <= maxOpenAIWaitQueueFullAttempts
+}
+
+func (h *OpenAIGatewayHandler) handleOpenAIWaitQueueFullExhausted(
+	c *gin.Context,
+	streamStarted bool,
+	reqLog *zap.Logger,
+	queueFullCount int,
+) {
+	reqLog.Info("openai.wait_queue_full_spillover_exhausted", zap.Int("wait_queue_full_count", queueFullCount))
+	h.handleStreamingAwareErrorWithCode(c, http.StatusTooManyRequests, "rate_limit_error", gatewayQueueFullCode, "Too many pending requests, please retry later", streamStarted, false)
+}
+
 func (h *OpenAIGatewayHandler) handleOpenAIWaitRecheckExhausted(
 	c *gin.Context,
 	streamStarted bool,
@@ -3029,6 +3074,13 @@ func (h *OpenAIGatewayHandler) acquireOpenAIAccountSlot(
 	if waitErr != nil {
 		reqLog.Warn("openai.account_wait_counter_increment_failed", zap.Int64("account_id", account.ID), zap.Error(waitErr))
 	} else if !canWait {
+		if selection.WaitPlan.AllowSpilloverOnQueueFull {
+			reqLog.Info("openai.account_wait_queue_full_spillover",
+				zap.Int64("account_id", account.ID),
+				zap.Int("max_waiting", selection.WaitPlan.MaxWaiting),
+			)
+			return nil, openAISlotAcquireWaitQueueFull
+		}
 		reqLog.Info("openai.account_wait_queue_full",
 			zap.Int64("account_id", account.ID),
 			zap.Int("max_waiting", selection.WaitPlan.MaxWaiting),

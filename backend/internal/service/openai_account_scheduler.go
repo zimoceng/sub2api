@@ -1839,6 +1839,7 @@ func (s *defaultOpenAIAccountScheduler) finishLoadBalanceSelectionFallback(
 	continuityCfg := s.service.openAISessionContinuityConfig()
 	now := time.Now()
 	compactBlocked := attempt.compactBlocked
+	var bestDrainingFallback *openAIDrainingFallbackCandidate
 	// WaitPlan.MaxConcurrency 使用 Concurrency（非 EffectiveLoadFactor），因为 WaitPlan 控制的是 Redis 实际并发槽位等待。
 	passes := 1
 	if budget != nil && budget.limited {
@@ -1862,6 +1863,54 @@ func (s *defaultOpenAIAccountScheduler) finishLoadBalanceSelectionFallback(
 			if fresh == nil || !s.isAccountTransportCompatible(fresh, req.RequiredTransport) || !s.isAccountRequestCompatible(ctx, fresh, req) {
 				continue
 			}
+			effectiveStickyID := req.StickyAccountID
+			if req.StickyPreviousAccountID > 0 && req.StickyPreviousAccountID == fresh.ID {
+				effectiveStickyID = req.StickyPreviousAccountID
+			}
+			// Phase 1 (C-1): 0-DB pre-filter BEFORE consuming probe budget or calling DB GetByID.
+			preMaxWaiting, preGuarded := resolveOpenAIFallbackWaitCap(
+				ctx, continuityCfg, fresh, req.Workload, effectiveStickyID, cfg.FallbackMaxWaiting, now,
+			)
+			if preGuarded {
+				if preMaxWaiting <= 0 {
+					if (!req.RequireCompact || openAICompactSupportTier(fresh) > 0) &&
+						(candidate.loadInfo == nil || candidate.loadInfo.WaitingCount <= 0) {
+						_, drainUtil, _ := openAIQuotaDrainStatusWith7d(ctx, fresh, continuityCfg.SoftDrain5hThreshold, continuityCfg.SoftDrain7dThreshold, now)
+						bestDrainingFallback = pickBetterDrainingFallback(bestDrainingFallback, fresh, effectiveStickyID, drainUtil, false)
+					}
+					filterStats.exclude("oauth_fallback_wait_capped")
+					slog.Debug("openai.fallback_wait_skipped_oauth_cap",
+						"account_id", fresh.ID,
+						"effective_max_waiting", preMaxWaiting,
+						"workload_class", string(req.Workload.Class),
+					)
+					continue
+				}
+				if candidate.loadInfo != nil && candidate.loadInfo.WaitingCount >= preMaxWaiting {
+					filterStats.exclude("oauth_fallback_wait_full")
+					slog.Debug("openai.fallback_wait_skipped_oauth_queue_full",
+						"account_id", fresh.ID,
+						"waiting_count", candidate.loadInfo.WaitingCount,
+						"effective_max_waiting", preMaxWaiting,
+						"workload_class", string(req.Workload.Class),
+					)
+					continue
+				}
+				if s.service.concurrencyService != nil {
+					if waitingCount, waitErr := s.service.concurrencyService.GetAccountWaitingCount(ctx, fresh.ID); waitErr == nil && waitingCount >= preMaxWaiting {
+						filterStats.exclude("oauth_fallback_wait_full")
+						slog.Debug("openai.fallback_wait_skipped_oauth_queue_full",
+							"account_id", fresh.ID,
+							"waiting_count", waitingCount,
+							"effective_max_waiting", preMaxWaiting,
+							"workload_class", string(req.Workload.Class),
+						)
+						continue
+					}
+				}
+			}
+
+			// Phase 2: DB recheck (only for candidates that survived the 0-DB pre-filter).
 			if !s.consumeOpenAISelectionDBRecheck(budget) {
 				return nil, candidateCount, topK, loadSkew, noAvailableOpenAISelectionError(req.RequestedModel, compactBlocked, filterStats.summary("selection_order_exhausted"))
 			}
@@ -1873,15 +1922,17 @@ func (s *defaultOpenAIAccountScheduler) finishLoadBalanceSelectionFallback(
 				compactBlocked = true
 				continue
 			}
-			effectiveStickyID := req.StickyAccountID
-			if req.StickyPreviousAccountID > 0 && req.StickyPreviousAccountID == fresh.ID {
-				effectiveStickyID = req.StickyPreviousAccountID
-			}
+
+			// Phase 3: Post-DB confirmation (catches OAuth accounts that just crossed Soft-Drain in DB).
 			effectiveMaxWaiting, guarded := resolveOpenAIFallbackWaitCap(
 				ctx, continuityCfg, fresh, req.Workload, effectiveStickyID, cfg.FallbackMaxWaiting, now,
 			)
 			if guarded {
 				if effectiveMaxWaiting <= 0 {
+					if candidate.loadInfo == nil || candidate.loadInfo.WaitingCount <= 0 {
+						_, drainUtil, _ := openAIQuotaDrainStatusWith7d(ctx, fresh, continuityCfg.SoftDrain5hThreshold, continuityCfg.SoftDrain7dThreshold, now)
+						bestDrainingFallback = pickBetterDrainingFallback(bestDrainingFallback, fresh, effectiveStickyID, drainUtil, true)
+					}
 					filterStats.exclude("oauth_fallback_wait_capped")
 					slog.Debug("openai.fallback_wait_skipped_oauth_cap",
 						"account_id", fresh.ID,
@@ -1890,30 +1941,86 @@ func (s *defaultOpenAIAccountScheduler) finishLoadBalanceSelectionFallback(
 					)
 					continue
 				}
-				if s.service.concurrencyService != nil {
-					if waitingCount, waitErr := s.service.concurrencyService.GetAccountWaitingCount(ctx, fresh.ID); waitErr == nil && waitingCount >= effectiveMaxWaiting {
+				if !preGuarded || effectiveMaxWaiting < preMaxWaiting {
+					if candidate.loadInfo != nil && candidate.loadInfo.WaitingCount >= effectiveMaxWaiting {
 						filterStats.exclude("oauth_fallback_wait_full")
 						slog.Debug("openai.fallback_wait_skipped_oauth_queue_full",
 							"account_id", fresh.ID,
-							"waiting_count", waitingCount,
+							"waiting_count", candidate.loadInfo.WaitingCount,
 							"effective_max_waiting", effectiveMaxWaiting,
 							"workload_class", string(req.Workload.Class),
 						)
 						continue
 					}
+					if s.service.concurrencyService != nil {
+						if waitingCount, waitErr := s.service.concurrencyService.GetAccountWaitingCount(ctx, fresh.ID); waitErr == nil && waitingCount >= effectiveMaxWaiting {
+							filterStats.exclude("oauth_fallback_wait_full")
+							slog.Debug("openai.fallback_wait_skipped_oauth_queue_full",
+								"account_id", fresh.ID,
+								"waiting_count", waitingCount,
+								"effective_max_waiting", effectiveMaxWaiting,
+								"workload_class", string(req.Workload.Class),
+							)
+							continue
+						}
+					}
 				}
 			}
 			_, preserveSticky := s.shouldPreserveStickyBindingForCandidate(ctx, req, fresh)
+			allowSpillover := guarded && (cfg.FallbackMaxWaiting <= 0 || effectiveMaxWaiting < cfg.FallbackMaxWaiting)
 			return attachSelectionProfitGate(ctx, &AccountSelectionResult{
 				Account: fresh,
 				WaitPlan: &AccountWaitPlan{
-					AccountID:      fresh.ID,
-					MaxConcurrency: fresh.Concurrency,
-					Timeout:        cfg.FallbackWaitTimeout,
-					MaxWaiting:     effectiveMaxWaiting,
+					AccountID:                 fresh.ID,
+					MaxConcurrency:            fresh.Concurrency,
+					Timeout:                   cfg.FallbackWaitTimeout,
+					MaxWaiting:                effectiveMaxWaiting,
+					AllowSpilloverOnQueueFull: allowSpillover,
 				},
 				PreserveStickyBinding: preserveSticky,
 			}), candidateCount, topK, loadSkew, nil
+		}
+	}
+
+	// H-2 last-resort bounded fallback: if the entire pool has no Fresh OAuth or API-Key
+	// available, allow at most 1 waiter on the single lowest-utilization empty-queue Draining OAuth.
+	if bestDrainingFallback != nil && bestDrainingFallback.account != nil {
+		canUseFallback := true
+		if s.service.concurrencyService != nil {
+			if waitingCount, waitErr := s.service.concurrencyService.GetAccountWaitingCount(ctx, bestDrainingFallback.account.ID); waitErr == nil && waitingCount >= 1 {
+				canUseFallback = false
+			}
+		}
+		if canUseFallback {
+			drainingAcc := bestDrainingFallback.account
+			if !bestDrainingFallback.alreadyDBRechecked {
+				if !s.consumeOpenAISelectionDBRecheck(budget) {
+					drainingAcc = nil
+				} else {
+					drainingAcc = s.service.recheckSelectedOpenAIAccountFromDB(ctx, drainingAcc, req.GroupID, req.Platform, req.RequestedModel, false, req.RequiredCapability)
+					if drainingAcc != nil && (!s.isAccountTransportCompatible(drainingAcc, req.RequiredTransport) || !s.isAccountRequestCompatible(ctx, drainingAcc, req)) {
+						drainingAcc = nil
+					}
+					if drainingAcc != nil && req.RequireCompact && openAICompactSupportTier(drainingAcc) == 0 {
+						compactBlocked = true
+						drainingAcc = nil
+					}
+				}
+			}
+			if drainingAcc != nil {
+				_, preserveSticky := s.shouldPreserveStickyBindingForCandidate(ctx, req, drainingAcc)
+				return attachSelectionProfitGate(ctx, &AccountSelectionResult{
+					Account: drainingAcc,
+					WaitPlan: &AccountWaitPlan{
+						AccountID:                 drainingAcc.ID,
+						MaxConcurrency:            drainingAcc.Concurrency,
+						Timeout:                   cfg.FallbackWaitTimeout,
+						MaxWaiting:                1,
+						AllowSpilloverOnQueueFull: true,
+					},
+					PreserveStickyBinding: preserveSticky,
+				}), candidateCount, topK, loadSkew, nil
+			}
 		}
 	}
 
@@ -2807,6 +2914,7 @@ func (s *OpenAIGatewayService) ReportOpenAIAccountScheduleResult(account *Accoun
 	if success {
 		s.openaiOAuth429RetryStartedAt.Delete(accountID)
 		s.clearOpenAIAccountModelTransientState(accountID, normalizeOpenAIAccountModelTransientModel(model))
+		s.ResetOpenAIAPIKey5xxSpilloverStreak(accountID)
 	}
 	scheduler := s.getOpenAIAccountScheduler(context.Background())
 	if scheduler == nil {

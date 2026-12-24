@@ -73,6 +73,7 @@ func (h *OpenAIGatewayHandler) GrokRealtime(c *gin.Context) {
 	var upstreamFailed bool
 	waitRecheckCount := 0
 	profitVetoCount := 0
+	waitQueueFullCount := 0
 	for attempts := 0; attempts < 4; attempts++ {
 		// Realtime's voice model is not a text-model capability. Passing a
 		// concrete text model here would reject accounts mapped only to an
@@ -101,6 +102,8 @@ func (h *OpenAIGatewayHandler) GrokRealtime(c *gin.Context) {
 				waitRecheckCount++
 			} else if slotStatus == openAISlotAcquireProfitVetoed {
 				profitVetoCount++
+			} else if slotStatus == openAISlotAcquireWaitQueueFull {
+				waitQueueFullCount++
 			}
 			failed[account.ID] = struct{}{}
 			continue
@@ -138,7 +141,9 @@ func (h *OpenAIGatewayHandler) GrokRealtime(c *gin.Context) {
 		break
 	}
 	if selection == nil || selection.Account == nil || release == nil || upstream == nil {
-		if !candidateSeen || (!upstreamFailed && (waitRecheckCount > 0 || profitVetoCount > 0)) {
+		if !upstreamFailed && waitQueueFullCount > 0 && waitRecheckCount == 0 && profitVetoCount == 0 {
+			h.handleOpenAIWaitQueueFullExhausted(c, false, reqLog, waitQueueFullCount)
+		} else if !candidateSeen || (!upstreamFailed && (waitRecheckCount > 0 || profitVetoCount > 0)) {
 			markOpsRoutingCapacityLimited(c)
 			h.errorResponse(c, http.StatusServiceUnavailable, "api_error", "No available Grok accounts")
 		} else {
@@ -268,6 +273,7 @@ func (h *OpenAIGatewayHandler) GrokVoice(c *gin.Context, endpoint string) {
 	var last *service.UpstreamFailoverError
 	waitRecheckCount := 0
 	profitVetoCount := 0
+	waitQueueFullCount := 0
 	reqLog := requestLogger(c, "handler.openai_gateway.grok_voice", zap.String("endpoint", endpoint))
 	selectionModel := "grok-4.5"
 
@@ -289,6 +295,8 @@ func (h *OpenAIGatewayHandler) GrokVoice(c *gin.Context, endpoint string) {
 		if selectErr != nil || selection == nil || selection.Account == nil {
 			if last != nil {
 				h.handleFailoverExhausted(c, last, false)
+			} else if waitQueueFullCount > 0 && waitRecheckCount == 0 && profitVetoCount == 0 {
+				h.handleOpenAIWaitQueueFullExhausted(c, false, reqLog, waitQueueFullCount)
 			} else {
 				markOpsRoutingCapacityLimited(c)
 				h.errorResponse(c, http.StatusServiceUnavailable, "api_error", "No available Grok accounts")
@@ -308,6 +316,11 @@ func (h *OpenAIGatewayHandler) GrokVoice(c *gin.Context, endpoint string) {
 		}
 		if status == openAISlotAcquireAccountIneligible {
 			waitRecheckCount++
+			failed[account.ID] = struct{}{}
+			continue
+		}
+		if status == openAISlotAcquireWaitQueueFull {
+			waitQueueFullCount++
 			failed[account.ID] = struct{}{}
 			continue
 		}
@@ -341,6 +354,10 @@ func (h *OpenAIGatewayHandler) GrokVoice(c *gin.Context, endpoint string) {
 	}
 	if last != nil {
 		h.handleFailoverExhausted(c, last, false)
+		return
+	}
+	if waitQueueFullCount > 0 && waitRecheckCount == 0 && profitVetoCount == 0 {
+		h.handleOpenAIWaitQueueFullExhausted(c, false, reqLog, waitQueueFullCount)
 		return
 	}
 	_ = waitRecheckCount

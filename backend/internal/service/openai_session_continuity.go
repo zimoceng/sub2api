@@ -1417,6 +1417,111 @@ func reorderAccountsBySessionContinuity(
 	}
 }
 
+// reorderAccountsBySessionContinuityForFallbackWait stably reorders Legacy Layer 3
+// fallback candidates by (Priority, ContinuityTier) and applies a lightweight atomic
+// round-robin rotation within contiguous runs that tie on Priority, ContinuityMeta,
+// WaitingCount, upstream rate order, OAuth/API-Key kind, and compact tier so
+// concurrent storms fan out across peers instead of piling onto the first account.
+func reorderAccountsBySessionContinuityForFallbackWait(
+	ctx context.Context,
+	accounts []*Account,
+	workloadClass OpenAIWorkloadClass,
+	selfSessionHash string,
+	cfg config.GatewayOpenAISessionContinuityConfig,
+	tracker *openAIActiveHeavySessionTracker,
+	now time.Time,
+	waitingCountOf func(*Account) int,
+	rateOrder openAILegacyUpstreamRateOrder,
+	requireCompact bool,
+	rrCursor *atomic.Uint64,
+) {
+	if !cfg.Enabled || workloadClass == OpenAIWorkloadUnknown || len(accounts) <= 1 {
+		return
+	}
+	var activeHeavyMap map[int64]int
+	if tracker != nil && workloadClass == OpenAIWorkloadHeavy {
+		accountIDs := make([]int64, 0, len(accounts))
+		for _, acc := range accounts {
+			if acc != nil && acc.ID > 0 {
+				accountIDs = append(accountIDs, acc.ID)
+			}
+		}
+		activeHeavyMap = tracker.BatchCountExcluding(ctx, accountIDs, selfSessionHash, now)
+	}
+	type item struct {
+		account *Account
+		meta    openAISessionContinuityCandidateMeta
+	}
+	items := make([]item, len(accounts))
+	for i, acc := range accounts {
+		activeHeavy := 0
+		if acc != nil {
+			activeHeavy = activeHeavyMap[acc.ID]
+		}
+		items[i] = item{
+			account: acc,
+			meta: openAISessionContinuityTierWithCount(
+				ctx, acc, workloadClass,
+				cfg.SoftDrain5hThreshold, cfg.SoftDrain7dThreshold, cfg.MaxActiveHeavySessions, activeHeavy, now,
+			),
+		}
+	}
+	sort.SliceStable(items, func(i, j int) bool {
+		if decided, better := isContinuityMetaBetter(items[i].meta, items[j].meta, workloadClass); decided {
+			return better
+		}
+		return false
+	})
+	if rrCursor != nil {
+		sameBand := func(a, b item) bool {
+			if a.account == nil || b.account == nil {
+				return false
+			}
+			if a.meta.priority != b.meta.priority || a.meta.tier != b.meta.tier {
+				return false
+			}
+			if workloadClass == OpenAIWorkloadHeavy && a.meta.tier == openAIContinuityTierHeavyDraining {
+				if a.meta.drainUtil != b.meta.drainUtil || a.meta.activeHeavy != b.meta.activeHeavy {
+					return false
+				}
+			}
+			if a.account.IsOpenAIOAuthLike() != b.account.IsOpenAIOAuthLike() {
+				return false
+			}
+			if waitingCountOf != nil && waitingCountOf(a.account) != waitingCountOf(b.account) {
+				return false
+			}
+			if rateOrder.enabled && rateOrder.compare(a.account, b.account) != 0 {
+				return false
+			}
+			if requireCompact && openAICompactSupportTier(a.account) != openAICompactSupportTier(b.account) {
+				return false
+			}
+			return true
+		}
+		for i := 0; i < len(items); {
+			j := i + 1
+			for j < len(items) && sameBand(items[i], items[j]) {
+				j++
+			}
+			runLen := j - i
+			if runLen > 1 {
+				offset := int((rrCursor.Add(1) - 1) % uint64(runLen))
+				if offset > 0 {
+					rotated := make([]item, runLen)
+					copy(rotated, items[i+offset:j])
+					copy(rotated[runLen-offset:], items[i:i+offset])
+					copy(items[i:j], rotated)
+				}
+			}
+			i = j
+		}
+	}
+	for i := range items {
+		accounts[i] = items[i].account
+	}
+}
+
 // reorderAccountWithLoadBySessionContinuity stably reorders legacy load-aware candidates
 // by (Priority, ContinuityTier) while strictly preserving priority bands and existing
 // load/LRU/shuffle order within each tier.
@@ -2392,13 +2497,20 @@ func (s *OpenAIGatewayService) recordLegacySessionContinuitySelection(
 // resolveOpenAIFallbackWaitCap computes the effective FallbackWait queue cap for
 // a candidate account under session-continuity scheduling (P1-4 Defense A).
 //
+// Semantics of cfg.OAuthHeavyColdStartFallbackMaxWaiting:
+//   - >= 1: explicit per-OAuth-account max waiters for single high-risk requests.
+//   - 0: normalized to the default cap of 1 (defaultOpenAIOAuthHeavyColdStartFallbackMaxWaiting).
+//   - < 0: disables the cap and inherits baseMaxWaiting (fallback_max_waiting) with guarded=false.
+//
 // When session continuity is disabled, the account is not an OpenAI OAuth-like
-// account, or OAuthHeavyColdStartFallbackMaxWaiting < 0, the base cap is
+// account, or OAuthHeavyColdStartFallbackMaxWaiting < 0, baseMaxWaiting is
 // returned unchanged with guarded=false.
 //
 // Otherwise:
 //   - Dual high-risk (Heavy cold-start AND Soft-Drain): returns (0, true) so
-//     cold-start heavy storms never queue behind a draining OAuth account.
+//     primary FallbackWait passes skip draining OAuths in favor of Fresh OAuths
+//     and API-Key accounts (callers may still permit a single bounded 1-waiter
+//     last-resort fallback if the entire pool is draining and empty-queued).
 //   - Single high-risk (Heavy cold-start OR Soft-Drain): caps waiting to
 //     min(baseMaxWaiting, heavyCap) (default heavyCap=1) with guarded=true.
 //   - Fresh OAuth + non-Heavy (or same-account sticky hit): returns
@@ -2439,12 +2551,158 @@ func resolveOpenAIFallbackWaitCap(
 	return baseMaxWaiting, false
 }
 
+// openAIDrainingFallbackCandidate tracks the single best empty-queue Draining
+// OAuth account skipped by Defense A so that if the entire pool contains only
+// Draining OAuth accounts (e.g. a small OAuth-only pool or after an API-Key
+// 503 failover), the scheduler can still admit at most 1 bounded waiter
+// instead of returning spurious 503s.
+type openAIDrainingFallbackCandidate struct {
+	account            *Account
+	effectiveStickyID  int64
+	drainUtil          float64
+	alreadyDBRechecked bool
+}
+
+func pickBetterDrainingFallback(
+	current *openAIDrainingFallbackCandidate,
+	account *Account,
+	effectiveStickyID int64,
+	drainUtil float64,
+	alreadyDBRechecked bool,
+) *openAIDrainingFallbackCandidate {
+	if account == nil {
+		return current
+	}
+	if current == nil || drainUtil < current.drainUtil ||
+		(drainUtil == current.drainUtil && account.ID < current.account.ID) {
+		return &openAIDrainingFallbackCandidate{
+			account:            account,
+			effectiveStickyID:  effectiveStickyID,
+			drainUtil:          drainUtil,
+			alreadyDBRechecked: alreadyDBRechecked,
+		}
+	}
+	return current
+}
+
+const (
+	openAIAPIKey5xxSpilloverMaxAccounts    = 4096
+	openAIAPIKey5xxSpilloverWindowTTL      = 60 * time.Second
+	openAIAPIKey5xxSpilloverMaxConsecutive = 2
+)
+
+type openAIAPIKey5xxSpilloverEntry struct {
+	count           int
+	lastSpilloverAt time.Time
+}
+
+// openAIAPIKey5xxSpilloverTracker tracks consecutive transient-5xx sticky
+// spillover attempts per API-Key account within a sliding 60s window (bounded
+// to 4096 accounts). Once an API-Key suffers >=2 consecutive 5xx spillovers
+// without any intervening 2xx response, Defense B stops preserving sticky
+// binding so sessions migrate away from a persistently failing pool-mode
+// API-Key instead of looping indefinitely.
+type openAIAPIKey5xxSpilloverTracker struct {
+	activeCount atomic.Int64
+	mu          sync.Mutex
+	entries     map[int64]openAIAPIKey5xxSpilloverEntry
+}
+
+func newOpenAIAPIKey5xxSpilloverTracker() *openAIAPIKey5xxSpilloverTracker {
+	return &openAIAPIKey5xxSpilloverTracker{
+		entries: make(map[int64]openAIAPIKey5xxSpilloverEntry, 16),
+	}
+}
+
+func (t *openAIAPIKey5xxSpilloverTracker) RecordAndAllowPreserve(accountID int64, now time.Time) bool {
+	if t == nil || accountID <= 0 {
+		return true
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.entries == nil {
+		t.entries = make(map[int64]openAIAPIKey5xxSpilloverEntry, 16)
+	}
+	entry, exists := t.entries[accountID]
+	if exists && now.Sub(entry.lastSpilloverAt) >= openAIAPIKey5xxSpilloverWindowTTL {
+		exists = false
+		delete(t.entries, accountID)
+	}
+	if !exists && len(t.entries) >= openAIAPIKey5xxSpilloverMaxAccounts {
+		for id, e := range t.entries {
+			if now.Sub(e.lastSpilloverAt) >= openAIAPIKey5xxSpilloverWindowTTL {
+				delete(t.entries, id)
+			}
+		}
+		if len(t.entries) >= openAIAPIKey5xxSpilloverMaxAccounts {
+			var oldestID int64
+			var oldestAt time.Time
+			first := true
+			for id, e := range t.entries {
+				if first || e.lastSpilloverAt.Before(oldestAt) {
+					oldestID = id
+					oldestAt = e.lastSpilloverAt
+					first = false
+				}
+			}
+			if !first {
+				delete(t.entries, oldestID)
+			}
+		}
+	}
+	newCount := 1
+	if exists {
+		newCount = entry.count + 1
+	}
+	t.entries[accountID] = openAIAPIKey5xxSpilloverEntry{
+		count:           newCount,
+		lastSpilloverAt: now,
+	}
+	t.activeCount.Store(int64(len(t.entries)))
+	return newCount < openAIAPIKey5xxSpilloverMaxConsecutive
+}
+
+func (t *openAIAPIKey5xxSpilloverTracker) Reset(accountID int64) {
+	if t == nil || accountID <= 0 || t.activeCount.Load() == 0 {
+		return
+	}
+	t.mu.Lock()
+	if _, ok := t.entries[accountID]; ok {
+		delete(t.entries, accountID)
+		t.activeCount.Store(int64(len(t.entries)))
+	}
+	t.mu.Unlock()
+}
+
+func (s *OpenAIGatewayService) apiKey5xxSpilloverTracker() *openAIAPIKey5xxSpilloverTracker {
+	if s == nil {
+		return nil
+	}
+	s.openaiAPIKey5xxSpilloverOnce.Do(func() {
+		s.openaiAPIKey5xxSpillover = newOpenAIAPIKey5xxSpilloverTracker()
+	})
+	return s.openaiAPIKey5xxSpillover
+}
+
+// ResetOpenAIAPIKey5xxSpilloverStreak clears an account's consecutive
+// transient-5xx spillover count after any successful 2xx upstream response.
+func (s *OpenAIGatewayService) ResetOpenAIAPIKey5xxSpilloverStreak(accountID int64) {
+	if s == nil || accountID <= 0 {
+		return
+	}
+	s.apiKey5xxSpilloverTracker().Reset(accountID)
+}
+
 // OpenAITransient5xxFailoverTracker records account IDs that failed over during
 // the current request due to a transient upstream 5xx status (500/502/503/504).
 // Safe for concurrent use across goroutines.
 type OpenAITransient5xxFailoverTracker struct {
-	mu       sync.RWMutex
-	accounts map[int64]struct{}
+	mu                     sync.RWMutex
+	accounts               map[int64]struct{}
+	stickySpilloverResults map[int64]bool
 }
 
 type openAITransient5xxFailoverTrackerCtxKey struct{}
@@ -2501,6 +2759,31 @@ func IsOpenAITransient5xxFailoverAccount(ctx context.Context, accountID int64) b
 	return exists
 }
 
+func openAITransient5xxFailoverTrackerFromContext(ctx context.Context) *OpenAITransient5xxFailoverTracker {
+	if ctx == nil {
+		return nil
+	}
+	tracker, _ := ctx.Value(openAITransient5xxFailoverTrackerCtxKey{}).(*OpenAITransient5xxFailoverTracker)
+	return tracker
+}
+
+func (t *OpenAITransient5xxFailoverTracker) resolveStickySpilloverDecision(accountID int64, evaluate func() bool) bool {
+	if t == nil || accountID <= 0 {
+		return evaluate()
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if decision, ok := t.stickySpilloverResults[accountID]; ok {
+		return decision
+	}
+	decision := evaluate()
+	if t.stickySpilloverResults == nil {
+		t.stickySpilloverResults = make(map[int64]bool, 2)
+	}
+	t.stickySpilloverResults[accountID] = decision
+	return decision
+}
+
 func hasOpenAITransient5xxFailoverAccounts(ctx context.Context) bool {
 	if ctx == nil {
 		return false
@@ -2516,8 +2799,9 @@ func hasOpenAITransient5xxFailoverAccounts(ctx context.Context) bool {
 }
 
 // IsOpenAITransient5xxFailoverError reports whether err is (or wraps) a
-// non-credential UpstreamFailoverError whose HTTP status is 500, 502, 503, or
-// 504. Overload 529, auth 401/403, rate-limit 429, and 4xx errors return false.
+// non-credential, non-billing UpstreamFailoverError whose HTTP status is
+// 500, 502, 503, or 504. Overload 529, auth 401/403, rate-limit 429,
+// payment/balance errors, and 4xx errors return false.
 func IsOpenAITransient5xxFailoverError(err error) bool {
 	if err == nil {
 		return false
@@ -2527,6 +2811,10 @@ func IsOpenAITransient5xxFailoverError(err error) bool {
 		return false
 	}
 	if failoverErr.IsCredentialFailure() {
+		return false
+	}
+	if failoverErr.Reason == OpenAIImagesInsufficientBalanceReason ||
+		failoverErr.ClientStatusCode == http.StatusPaymentRequired {
 		return false
 	}
 	switch failoverErr.StatusCode {
@@ -2554,6 +2842,7 @@ func shouldPreserveAPIKeyStickyOn5xxSpillover(
 	accountLookup func(ctx context.Context, accountID int64) *Account,
 	runtimeBlockedCheck func(account *Account, requestedModel string) bool,
 	schedulingThresholdBlockedCheck func(ctx context.Context, account *Account) bool,
+	proxyStreamQuarantinedCheck func(ctx context.Context, account *Account) bool,
 ) bool {
 	if !cfg.Enabled || !cfg.PreserveAPIKeyStickyOn5xxSpillover {
 		return false
@@ -2589,6 +2878,9 @@ func shouldPreserveAPIKeyStickyOn5xxSpillover(
 	if schedulingThresholdBlockedCheck != nil && schedulingThresholdBlockedCheck(ctx, stickyAcc) {
 		return false
 	}
+	if proxyStreamQuarantinedCheck != nil && proxyStreamQuarantinedCheck(ctx, stickyAcc) {
+		return false
+	}
 	return true
 }
 
@@ -2620,7 +2912,7 @@ func (s *OpenAIGatewayService) shouldPreserveAPIKeyStickyOn5xxSpillover(
 	if s == nil {
 		return false
 	}
-	return shouldPreserveAPIKeyStickyOn5xxSpillover(
+	if !shouldPreserveAPIKeyStickyOn5xxSpillover(
 		ctx,
 		s.openAISessionContinuityConfig(),
 		stickyAccountID,
@@ -2632,5 +2924,12 @@ func (s *OpenAIGatewayService) shouldPreserveAPIKeyStickyOn5xxSpillover(
 			return s.isOpenAIAccountRuntimeBlocked(acc) || s.isOpenAIAccountModelRuntimeBlocked(acc, model)
 		},
 		s.isOpenAIAccountBlockedBySchedulingThreshold,
-	)
+		s.isOpenAIProxyStreamQuarantined,
+	) {
+		return false
+	}
+	reqTracker := openAITransient5xxFailoverTrackerFromContext(ctx)
+	return reqTracker.resolveStickySpilloverDecision(stickyAccountID, func() bool {
+		return s.apiKey5xxSpilloverTracker().RecordAndAllowPreserve(stickyAccountID, time.Now())
+	})
 }

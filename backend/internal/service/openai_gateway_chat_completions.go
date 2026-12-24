@@ -482,6 +482,10 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 		return s.handleChatCompletionsErrorResponse(resp, c, account, billingModel)
 	}
 
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		s.ResetOpenAIAPIKey5xxSpilloverStreak(account.ID)
+	}
+
 	// HTTP 2xx 首包响应头到达即立刻更新 Codex 水位快照，不等流式响应结束。
 	// 排除 spark 影子:其 codex_* 仅由 QueryUsage(/wham/usage bengalfox)更新(外审第7轮 P1)。
 	if account.Type == AccountTypeOAuth && !account.IsShadow() {

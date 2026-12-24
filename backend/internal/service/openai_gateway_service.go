@@ -1247,6 +1247,7 @@ type OpenAIGatewayService struct {
 	openaiWSStateStoreOnce         sync.Once
 	openaiSchedulerOnce            sync.Once
 	openaiContinuityOnce           sync.Once
+	openaiAPIKey5xxSpilloverOnce   sync.Once
 	openaiProxyStreamCircuitOnce   sync.Once
 	openaiWSPassthroughDialerOnce  sync.Once
 	openaiModelTransientOnce       sync.Once
@@ -1256,6 +1257,8 @@ type OpenAIGatewayService struct {
 	openaiWSStateStore             OpenAIWSStateStore
 	openaiScheduler                OpenAIAccountScheduler
 	openaiContinuity               *openAISessionContinuityCoordinator
+	openaiAPIKey5xxSpillover       *openAIAPIKey5xxSpilloverTracker
+	openaiFallbackWaitRR           atomic.Uint64
 	openaiWSPassthroughDialer      openAIWSClientDialer
 	openaiWSSessionPreemptions     openAIWSSessionPreemptRegistry
 	openaiAccountStats             *openAIAccountRuntimeStats

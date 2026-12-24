@@ -455,6 +455,10 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			return nil, s.handleErrorResponsePassthrough(ctx, resp, c, account, body, probeBody)
 		}
 
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			s.ResetOpenAIAPIKey5xxSpilloverStreak(account.ID)
+		}
+
 		// HTTP 2xx 首包响应头到达即立刻更新 Codex 水位快照，不等流式/非流式响应体结束。
 		// 仅对走 Codex 协议的非影子账号生效，防止 APIKey 账号透传上游 x-codex-* 头被误写入/误锁。
 		// 排除 spark 影子:其 codex_* 仅由 QueryUsage(/wham/usage bengalfox)更新(外审第7轮 P1)。

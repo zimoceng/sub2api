@@ -122,6 +122,7 @@ func (h *OpenAIGatewayHandler) Embeddings(c *gin.Context) {
 
 	profitVetoCount := 0
 	waitRecheckCount := 0
+	waitQueueFullCount := 0
 	failedAccountIDs := make(map[int64]struct{})
 	var lastFailoverErr *service.UpstreamFailoverError
 	switchCount := 0
@@ -168,6 +169,8 @@ func (h *OpenAIGatewayHandler) Embeddings(c *gin.Context) {
 			}
 			if lastFailoverErr != nil {
 				h.handleFailoverExhausted(c, lastFailoverErr, false)
+			} else if waitQueueFullCount > 0 && waitRecheckCount == 0 && profitVetoCount == 0 {
+				h.handleOpenAIWaitQueueFullExhausted(c, streamStarted, reqLog, waitQueueFullCount)
 			} else if waitRecheckCount > 0 || profitVetoCount > 0 {
 				markOpsRoutingCapacityLimited(c)
 				h.errorResponse(c, http.StatusServiceUnavailable, "api_error", "No available accounts")
@@ -202,6 +205,13 @@ func (h *OpenAIGatewayHandler) Embeddings(c *gin.Context) {
 		if slotResult == openAISlotAcquireAccountIneligible {
 			if !recordOpenAIWaitRecheckReject(failedAccountIDs, account.ID, &waitRecheckCount) {
 				h.handleOpenAIWaitRecheckExhausted(c, streamStarted, reqLog, waitRecheckCount)
+				return
+			}
+			continue
+		}
+		if slotResult == openAISlotAcquireWaitQueueFull {
+			if !recordOpenAIWaitQueueFullSpillover(failedAccountIDs, account.ID, &waitQueueFullCount) {
+				h.handleOpenAIWaitQueueFullExhausted(c, streamStarted, reqLog, waitQueueFullCount)
 				return
 			}
 			continue

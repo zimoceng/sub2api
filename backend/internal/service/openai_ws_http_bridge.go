@@ -758,6 +758,9 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurnWithTurnState(
 	if account.Platform == PlatformGrok {
 		s.updateGrokUsageFromResponse(withGrokTeamRateLimitModel(ctx, resolveGrokWSUpstreamModel(account, body, originalModel)), account, resp.Header, resp.StatusCode)
 	} else {
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			s.ResetOpenAIAPIKey5xxSpilloverStreak(account.ID)
+		}
 		setOpenAIWSHTTPBridgeLastTurnAccountID(c, account.ID)
 		if state := extractOpenAICodexTurnState(resp.Header); state != "" {
 			// 登记 x-codex-turn-state 归属账号，防止客户端或后续请求跨账号回带旧 blob。

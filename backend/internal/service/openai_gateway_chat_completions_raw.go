@@ -277,6 +277,10 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithStartTime(
 		return s.handleChatCompletionsErrorResponse(resp, c, account, billingModel)
 	}
 
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		s.ResetOpenAIAPIKey5xxSpilloverStreak(account.ID)
+	}
+
 	if account.Platform == PlatformGrok {
 		s.updateGrokUsageFromResponse(withGrokTeamRateLimitModel(ctx, upstreamModel), account, resp.Header, resp.StatusCode)
 	}

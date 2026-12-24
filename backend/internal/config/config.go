@@ -1562,8 +1562,11 @@ type GatewayOpenAISessionContinuityConfig struct {
 	// HandoffCacheTTLSeconds: TTL (seconds) for cached handoff checkpoint summaries [60, 604800] (default 86400).
 	HandoffCacheTTLSeconds int `mapstructure:"handoff_cache_ttl_seconds"`
 	// OAuthHeavyColdStartFallbackMaxWaiting: max FallbackWait waiters per OpenAI OAuth account
-	// for Heavy cold-start or Soft-Drain requests (default 1; <0 disables cap and inherits FallbackMaxWaiting).
-	// Dual high-risk (Heavy cold-start AND Soft-Drain) is always capped at 0 when >=0.
+	// for Heavy cold-start or Soft-Drain requests (>=1 sets an explicit per-account queue cap;
+	// 0 uses the default value 1; <0 disables the cap and inherits fallback_max_waiting).
+	// Dual high-risk (Heavy cold-start AND Soft-Drain) skips draining OAuths during primary
+	// selection and only permits a single bounded 1-waiter last-resort fallback if the entire
+	// pool is draining and empty-queued.
 	OAuthHeavyColdStartFallbackMaxWaiting int `mapstructure:"oauth_heavy_cold_start_fallback_max_waiting"`
 	// PreserveAPIKeyStickyOn5xxSpillover: keep durable sticky binding on a healthy OpenAI API-Key
 	// account when a transient 5xx (500/502/503/504) spills over to an OpenAI OAuth account (default true).
