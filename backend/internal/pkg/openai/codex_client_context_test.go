@@ -42,3 +42,19 @@ func TestCodexUserAgentContext(t *testing.T) {
 	require.Equal(t, "", CodexUserAgentFromContext(WithCodexUserAgent(context.Background(), "bad\nua")))
 	require.Equal(t, "", CodexUserAgentFromContext(WithCodexUserAgent(context.Background(), "   ")))
 }
+
+func TestCodexChatGPTAccountIDContext(t *testing.T) {
+	require.Equal(t, "", CodexChatGPTAccountIDFromContext(nil))
+	require.Equal(t, "", CodexChatGPTAccountIDFromContext(context.Background()))
+
+	ctx := WithCodexChatGPTAccountID(context.Background(), "  acct-12345  ")
+	require.Equal(t, "acct-12345", CodexChatGPTAccountIDFromContext(ctx))
+
+	// Nil base context is accepted safely.
+	require.Equal(t, "acct-12345", CodexChatGPTAccountIDFromContext(WithCodexChatGPTAccountID(nil, "acct-12345")))
+
+	// CRLF/whitespace values are ignored and do not overwrite valid value.
+	require.Equal(t, "acct-12345", CodexChatGPTAccountIDFromContext(WithCodexChatGPTAccountID(ctx, "acct-evil\r\nX-Inject: 1")))
+	require.Equal(t, "", CodexChatGPTAccountIDFromContext(WithCodexChatGPTAccountID(context.Background(), "bad\nid")))
+	require.Equal(t, "", CodexChatGPTAccountIDFromContext(WithCodexChatGPTAccountID(context.Background(), "   ")))
+}

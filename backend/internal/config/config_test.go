@@ -3069,3 +3069,20 @@ func TestGatewayOpenAISessionContinuityConfigDefaultsAndEnv(t *testing.T) {
 		require.ErrorContains(t, cfg.Validate(), "must be > 0 and < 0.95")
 	})
 }
+
+func TestGatewayOpenAICodexRequestCompressionDefaultConfig(t *testing.T) {
+	t.Run("defaults to false for upstream compatibility", func(t *testing.T) {
+		resetViperWithJWTSecret(t)
+		cfg, err := Load()
+		require.NoError(t, err)
+		require.False(t, cfg.Gateway.OpenAICodexRequestCompressionDefault)
+	})
+
+	t.Run("env var GATEWAY_OPENAI_CODEX_REQUEST_COMPRESSION_DEFAULT overrides to true", func(t *testing.T) {
+		resetViperWithJWTSecret(t)
+		t.Setenv("GATEWAY_OPENAI_CODEX_REQUEST_COMPRESSION_DEFAULT", "true")
+		cfg, err := Load()
+		require.NoError(t, err)
+		require.True(t, cfg.Gateway.OpenAICodexRequestCompressionDefault)
+	})
+}

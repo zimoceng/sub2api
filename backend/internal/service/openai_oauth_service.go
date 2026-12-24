@@ -2,7 +2,9 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -10,8 +12,27 @@ import (
 	"time"
 
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/httpclient"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 )
+
+// OpenAIOAuthBridgeAccountTag derives a deterministic non-secret Rust TLS bridge
+// account pool tag (e.g. "oauth-code-<16hex>" or "oauth-rt-<16hex>") from an
+// OAuth secret so cold-start ExchangeCode (/oauth/token) and subsequent
+// enrichTokenInfo (accounts/check, subscriptions, settings) share one isolated
+// connection pool and Cloudflare CookieJar instead of falling back to auth:<hash>.
+func OpenAIOAuthBridgeAccountTag(prefix, secret string) string {
+	trimmed := strings.TrimSpace(secret)
+	if trimmed == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(trimmed))
+	encoded := hex.EncodeToString(sum[:])
+	if len(encoded) > 16 {
+		encoded = encoded[:16]
+	}
+	return prefix + encoded
+}
 
 // OpenAIOAuthService handles OpenAI OAuth authentication flows
 type OpenAIOAuthService struct {
@@ -166,6 +187,16 @@ func (s *OpenAIOAuthService) ExchangeCode(ctx context.Context, input *OpenAIExch
 		clientID = openai.ClientID
 	}
 
+	// Unify the Rust TLS bridge pool tag across ExchangeCode (/oauth/token) and
+	// the immediately following enrichTokenInfo (accounts/check, subscriptions,
+	// settings). Preserve any existing canonical tag (e.g. sub2api-<id> on
+	// re-auth), or derive the deterministic pre-DB tag from the auth code.
+	if httpclient.BridgeAccountIDFromContext(ctx) == "" {
+		if preDBTag := OpenAIOAuthBridgeAccountTag("oauth-code-", input.Code); preDBTag != "" {
+			ctx = httpclient.WithBridgeAccountID(ctx, preDBTag)
+		}
+	}
+
 	// Exchange code for token
 	tokenResp, err := s.oauthClient.ExchangeCode(ctx, input.Code, session.CodeVerifier, redirectURI, proxyURL, clientID)
 	if err != nil {
@@ -217,6 +248,11 @@ func (s *OpenAIOAuthService) RefreshToken(ctx context.Context, refreshToken stri
 
 // RefreshTokenWithClientID refreshes an OpenAI OAuth token with optional client_id.
 func (s *OpenAIOAuthService) RefreshTokenWithClientID(ctx context.Context, refreshToken string, proxyURL string, clientID string) (*OpenAITokenInfo, error) {
+	if httpclient.BridgeAccountIDFromContext(ctx) == "" {
+		if rtTag := OpenAIOAuthBridgeAccountTag("oauth-rt-", refreshToken); rtTag != "" {
+			ctx = httpclient.WithBridgeAccountID(ctx, rtTag)
+		}
+	}
 	tokenResp, err := s.oauthClient.RefreshTokenWithClientID(ctx, refreshToken, proxyURL, clientID)
 	if err != nil {
 		return nil, err
@@ -324,11 +360,28 @@ func (s *OpenAIOAuthService) enrichTokenInfo(ctx context.Context, tokenInfo *Ope
 			orgID = atClaims.OpenAIAuth.POID
 		}
 	}
+
+	// Ensure privacy/account endpoints emit a coherent Codex CLI identity and
+	// ChatGPT-Account-ID even during cold-start ExchangeCode before a DB Account exists.
+	if openai.CodexUserAgentFromContext(ctx) == "" {
+		ctx = openai.WithCodexUserAgent(ctx, CodexCanonicalUserAgent())
+	}
+	if openai.CodexChatGPTAccountIDFromContext(ctx) == "" {
+		if acctID := strings.TrimSpace(tokenInfo.ChatGPTAccountID); acctID != "" {
+			ctx = openai.WithCodexChatGPTAccountID(ctx, acctID)
+		}
+	}
+
 	// accounts/check 命中的记录不属于个人账号时，必须改用个人订阅端点拿到期时间，
 	// 否则会把 workspace 权益的 expires_at 当成个人订阅到期日展示。
 	forcePersonalSubscriptionLookup := false
 	if info := fetchChatGPTAccountInfo(ctx, s.privacyClientFactory, tokenInfo.AccessToken, proxyURL, orgID); info != nil {
 		succeeded = true
+		if openai.CodexChatGPTAccountIDFromContext(ctx) == "" {
+			if acctID := strings.TrimSpace(info.AccountID); acctID != "" {
+				ctx = openai.WithCodexChatGPTAccountID(ctx, acctID)
+			}
+		}
 		// chatgpt_plan_type from the ID token is the canonical personal-plan value.
 		// accounts/check is a multi-account/workspace endpoint; inactive team or
 		// business workspaces can otherwise overwrite Pro/Free with internal
@@ -351,6 +404,11 @@ func (s *OpenAIOAuthService) enrichTokenInfo(ctx context.Context, tokenInfo *Ope
 		}
 		if tokenInfo.Email == "" && info.Email != "" {
 			tokenInfo.Email = info.Email
+		}
+	}
+	if openai.CodexChatGPTAccountIDFromContext(ctx) == "" {
+		if acctID := resolveChatGPTSubscriptionAccountID(tokenInfo, orgID); acctID != "" {
+			ctx = openai.WithCodexChatGPTAccountID(ctx, acctID)
 		}
 	}
 	if forcePersonalSubscriptionLookup || strings.TrimSpace(tokenInfo.SubscriptionExpiresAt) == "" {

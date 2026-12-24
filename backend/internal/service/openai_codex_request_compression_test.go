@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/httpclient"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	"github.com/gin-gonic/gin"
 	"github.com/klauspost/compress/zstd"
@@ -203,4 +205,153 @@ func TestDoOpenAIUpstreamKeepsCodexBodyWhenAccountSwitchOff(t *testing.T) {
 
 	require.Empty(t, upstream.header.Get("Content-Encoding"))
 	require.Equal(t, body, upstream.body)
+}
+
+func TestAccountHasExplicitCodexRequestCompressionSetting(t *testing.T) {
+	var nilAccount *Account
+	enabled, explicit := nilAccount.HasExplicitCodexRequestCompressionSetting()
+	require.False(t, enabled)
+	require.False(t, explicit)
+
+	enabled, explicit = newCodexCompressionAccount(AccountTypeOAuth, nil).HasExplicitCodexRequestCompressionSetting()
+	require.False(t, enabled)
+	require.False(t, explicit)
+
+	enabled, explicit = newCodexCompressionAccount(AccountTypeOAuth, map[string]any{"codex_request_compression": "true"}).HasExplicitCodexRequestCompressionSetting()
+	require.False(t, enabled)
+	require.False(t, explicit)
+
+	enabled, explicit = newCodexCompressionAccount(AccountTypeOAuth, map[string]any{"codex_request_compression": false}).HasExplicitCodexRequestCompressionSetting()
+	require.False(t, enabled)
+	require.True(t, explicit)
+
+	enabled, explicit = newCodexCompressionAccount(AccountTypeOAuth, map[string]any{"codex_request_compression": true}).HasExplicitCodexRequestCompressionSetting()
+	require.True(t, enabled)
+	require.True(t, explicit)
+}
+
+func TestDoOpenAIUpstreamGlobalDefaultCodexRequestCompression(t *testing.T) {
+	body := codexCompressionTestBody()
+	cfgEnabled := &config.Config{}
+	cfgEnabled.Gateway.OpenAICodexRequestCompressionDefault = true
+
+	t.Run("global default true compresses unconfigured OAuth account", func(t *testing.T) {
+		account := newCodexCompressionAccount(AccountTypeOAuth, nil)
+		upstream := &codexCompressionCaptureUpstream{}
+		svc := &OpenAIGatewayService{cfg: cfgEnabled, httpUpstream: upstream}
+
+		resp, err := svc.doOpenAIUpstream(newCodexUpstreamTestRequest(t, chatgptCodexURL, body), "", account)
+		require.NoError(t, err)
+		_ = resp.Body.Close()
+
+		require.Equal(t, "zstd", upstream.header.Get("Content-Encoding"))
+		require.Equal(t, int64(len(upstream.body)), upstream.length)
+		require.Less(t, len(upstream.body), len(body)/4)
+		require.Equal(t, body, decodeZstd(t, upstream.body))
+	})
+
+	t.Run("global default true compresses unconfigured SetupToken account", func(t *testing.T) {
+		account := newCodexCompressionAccount(AccountTypeSetupToken, nil)
+		upstream := &codexCompressionCaptureUpstream{}
+		svc := &OpenAIGatewayService{cfg: cfgEnabled, httpUpstream: upstream}
+
+		resp, err := svc.doOpenAIUpstream(newCodexUpstreamTestRequest(t, chatgptCodexURL, body), "", account)
+		require.NoError(t, err)
+		_ = resp.Body.Close()
+
+		require.Equal(t, "zstd", upstream.header.Get("Content-Encoding"))
+		require.Equal(t, body, decodeZstd(t, upstream.body))
+	})
+
+	t.Run("explicit account false overrides global default true", func(t *testing.T) {
+		account := newCodexCompressionAccount(AccountTypeOAuth, map[string]any{"codex_request_compression": false})
+		upstream := &codexCompressionCaptureUpstream{}
+		svc := &OpenAIGatewayService{cfg: cfgEnabled, httpUpstream: upstream}
+
+		resp, err := svc.doOpenAIUpstream(newCodexUpstreamTestRequest(t, chatgptCodexURL, body), "", account)
+		require.NoError(t, err)
+		_ = resp.Body.Close()
+
+		require.Empty(t, upstream.header.Get("Content-Encoding"))
+		require.Equal(t, int64(len(body)), upstream.length)
+		require.Equal(t, body, upstream.body)
+	})
+
+	t.Run("compact sub-path is never compressed even with global default true", func(t *testing.T) {
+		account := newCodexCompressionAccount(AccountTypeOAuth, nil)
+		upstream := &codexCompressionCaptureUpstream{}
+		svc := &OpenAIGatewayService{cfg: cfgEnabled, httpUpstream: upstream}
+
+		resp, err := svc.doOpenAIUpstream(newCodexUpstreamTestRequest(t, chatgptCodexURL+"/compact", body), "", account)
+		require.NoError(t, err)
+		_ = resp.Body.Close()
+
+		require.Empty(t, upstream.header.Get("Content-Encoding"))
+		require.Equal(t, int64(len(body)), upstream.length)
+		require.Equal(t, body, upstream.body)
+	})
+
+	t.Run("API key account is never compressed even with global default true", func(t *testing.T) {
+		account := newCodexCompressionAccount(AccountTypeAPIKey, map[string]any{"codex_request_compression": true})
+		upstream := &codexCompressionCaptureUpstream{}
+		svc := &OpenAIGatewayService{cfg: cfgEnabled, httpUpstream: upstream}
+
+		resp, err := svc.doOpenAIUpstream(newCodexUpstreamTestRequest(t, chatgptCodexURL, body), "", account)
+		require.NoError(t, err)
+		_ = resp.Body.Close()
+
+		require.Empty(t, upstream.header.Get("Content-Encoding"))
+		require.Equal(t, int64(len(body)), upstream.length)
+		require.Equal(t, body, upstream.body)
+	})
+
+	t.Run("preserves Content-Encoding zstd and Content-Length through Rust TLS bridge request preparation", func(t *testing.T) {
+		var gotEncoding string
+		var gotContentLength int64
+		var gotHeaderOrder string
+		var gotBody []byte
+
+		bridgeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotEncoding = r.Header.Get("Content-Encoding")
+			gotContentLength = r.ContentLength
+			gotHeaderOrder = r.Header.Get(httpclient.HeaderBridgeHeaderOrder)
+			var readErr error
+			gotBody, readErr = io.ReadAll(r.Body)
+			require.NoError(t, readErr)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer bridgeSrv.Close()
+
+		t.Setenv(httpclient.EnvOpenAIRustTLSBridgeURL, bridgeSrv.URL)
+		t.Setenv(httpclient.EnvOpenAIRustTLSBridgeAuth, "zstd-bridge-secret")
+		t.Setenv(httpclient.EnvOpenAIRustTLSBridgeHosts, "chatgpt.com")
+		t.Setenv(httpclient.EnvOpenAIRustTLSBridgePathPrefix, "/backend-api/codex")
+
+		account := newCodexCompressionAccount(AccountTypeOAuth, nil)
+		req := newCodexUpstreamTestRequest(t, chatgptCodexURL, body)
+		req.Header.Set("Authorization", "Bearer tok-zstd")
+		req.Header.Set("User-Agent", CodexCanonicalUserAgent())
+		req.Header.Set("Originator", "codex_cli_rs")
+		req.Header.Set("Accept", "text/event-stream")
+
+		require.NoError(t, applyCodexRequestCompressionWithDefault(req, account, true))
+
+		bridgeReq, handled, err := httpclient.PrepareRustTLSBridgeRequestWithAccountTag(req, "", "sub2api-41")
+		require.NoError(t, err)
+		require.True(t, handled)
+		require.Equal(t, "zstd", bridgeReq.Header.Get("Content-Encoding"))
+		require.Equal(t, req.ContentLength, bridgeReq.ContentLength)
+		require.Contains(t, bridgeReq.Header.Get(httpclient.HeaderBridgeHeaderOrder), "content-type,content-encoding,originator")
+
+		resp, err := httpclient.GetRustTLSBridgeClient(0).Do(bridgeReq)
+		require.NoError(t, err)
+		_ = resp.Body.Close()
+
+		require.Equal(t, "zstd", gotEncoding)
+		require.Equal(t, int64(len(gotBody)), gotContentLength)
+		require.Positive(t, gotContentLength)
+		require.Less(t, gotContentLength, int64(len(body)/4))
+		require.Contains(t, gotHeaderOrder, "content-type,content-encoding,originator")
+		require.Equal(t, body, decodeZstd(t, gotBody))
+	})
 }

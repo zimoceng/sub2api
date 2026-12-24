@@ -2,10 +2,12 @@ package httpclient
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -285,4 +287,268 @@ func TestRustTLSBridge_SharedHTTPClientDoesNotFollowRedirectsOutOfBridge(t *test
 	_ = plainResp.Body.Close()
 	require.Equal(t, http.StatusOK, plainResp.StatusCode)
 	require.Equal(t, "ok-followed", string(plainBody))
+}
+
+func TestRustTLSBridge_HeaderOrderHintsAcrossAll5EndpointClasses(t *testing.T) {
+	t.Setenv(EnvOpenAIRustTLSBridgeURL, "http://127.0.0.1:8090/bridge")
+	t.Setenv(EnvOpenAIRustTLSBridgeAuth, "order-secret")
+	t.Setenv(EnvOpenAIRustTLSBridgeHosts, "chatgpt.com,auth.openai.com")
+	t.Setenv(
+		EnvOpenAIRustTLSBridgePathPrefix,
+		"/backend-api/codex,/backend-api/wham,/backend-api/referrals,/backend-api/accounts,/backend-api/subscriptions,/backend-api/settings,/oauth/token,/api/accounts/v1/user-auth-credential/whoami",
+	)
+
+	cases := []struct {
+		name      string
+		method    string
+		targetURL string
+		headers   http.Header
+		wantOrder string
+	}{
+		{
+			name:      "codex_responses_full_and_extra_custom",
+			method:    http.MethodPost,
+			targetURL: "https://chatgpt.com/backend-api/codex/responses",
+			headers: http.Header{
+				"User-Agent":             {"codex_cli_rs/0.179.0"},
+				"Authorization":          {"Bearer tok"},
+				"Chatgpt-Account-Id":     {"acct-1"},
+				"Originator":             {"codex_cli_rs"},
+				"Content-Encoding":       {"zstd"},
+				"Content-Type":           {"application/json"},
+				"Accept":                 {"text/event-stream"},
+				"X-Codex-Beta-Features":  {"f1"},
+				"X-Codex-Turn-State":     {"ts-1"},
+				"X-Codex-Turn-Metadata":  {`{"k":"v"}`},
+				"X-Codex-Window-Id":      {"win:0"},
+				"X-Client-Request-Id":    {"req-1"},
+				"Thread-Id":              {"thr-1"},
+				"session_id":             {"legacy-sid"},
+				"Session-Id":             {"sid-1"},
+				"Openai-Beta":            {"responses=experimental"},
+				"Version":                {"0.179.0"},
+				"X-Zebra-Custom":         {"z"},
+				"X-Alpha-Custom":         {"a"},
+				"X-Codex-Parent-Thread":  {"p"},
+				"Connection":             {"keep-alive, X-Custom-Hop"},
+				"Keep-Alive":             {"timeout=5"},
+				"X-Custom-Hop":           {"hop-val"},
+				"Host":                   {"chatgpt.com"},
+				"Te":                     {"trailers"},
+				"Transfer-Encoding":      {"chunked"},
+				"Proxy-Authorization":    {"Basic secret"},
+				"x-bridge-header-order":  {"spoofed-order"},
+				"X-Bridge-Header-Order":  {"spoofed-canonical"},
+				"x-bridge-account-id":    {"spoofed-acct"},
+			},
+			wantOrder: "version,openai-beta,session-id,session_id,thread-id,x-client-request-id,x-codex-window-id,x-codex-turn-metadata,x-codex-turn-state,x-codex-beta-features,accept,content-type,content-encoding,originator,chatgpt-account-id,authorization,user-agent,x-alpha-custom,x-codex-parent-thread,x-zebra-custom",
+		},
+		{
+			name:      "codex_responses_compact_subset_never_fabricates_missing",
+			method:    http.MethodPost,
+			targetURL: "https://chatgpt.com/backend-api/codex/responses/compact",
+			headers: http.Header{
+				"User-Agent":    {"codex_cli_rs/0.179.0"},
+				"Authorization": {"Bearer tok"},
+				"Content-Type":  {"application/json"},
+				"Accept":        {"application/json"},
+				"Version":       {"0.179.0"},
+			},
+			wantOrder: "version,accept,content-type,authorization,user-agent",
+		},
+		{
+			name:      "codex_models",
+			method:    http.MethodGet,
+			targetURL: "https://chatgpt.com/backend-api/codex/models?client_version=0.179.0",
+			headers: http.Header{
+				"User-Agent":         {"codex_cli_rs/0.179.0"},
+				"Version":            {"0.179.0"},
+				"Originator":         {"codex_cli_rs"},
+				"If-None-Match":      {`"etag-1"`},
+				"Accept":             {"application/json"},
+				"Chatgpt-Account-Id": {"acct-1"},
+				"Authorization":      {"Bearer tok"},
+			},
+			wantOrder: "authorization,chatgpt-account-id,accept,if-none-match,originator,version,user-agent",
+		},
+		{
+			name:      "wham_usage",
+			method:    http.MethodGet,
+			targetURL: "https://chatgpt.com/backend-api/wham/usage",
+			headers: http.Header{
+				"User-Agent":         {"codex_cli_rs/0.179.0"},
+				"X-Openai-Fedramp":   {"true"},
+				"Accept":             {"application/json"},
+				"Originator":         {"codex_cli_rs"},
+				"Chatgpt-Account-Id": {"acct-1"},
+				"Authorization":      {"Bearer tok"},
+			},
+			wantOrder: "authorization,chatgpt-account-id,originator,accept,x-openai-fedramp,user-agent",
+		},
+		{
+			name:      "referrals_eligibility_subset",
+			method:    http.MethodGet,
+			targetURL: "https://chatgpt.com/backend-api/referrals/invite/eligibility",
+			headers: http.Header{
+				"User-Agent":         {"codex_cli_rs/0.179.0"},
+				"Accept":             {"application/json"},
+				"Originator":         {"codex_cli_rs"},
+				"Chatgpt-Account-Id": {"acct-1"},
+				"Authorization":      {"Bearer tok"},
+			},
+			wantOrder: "authorization,chatgpt-account-id,originator,accept,user-agent",
+		},
+		{
+			name:      "accounts_check",
+			method:    http.MethodGet,
+			targetURL: "https://chatgpt.com/backend-api/accounts/check/v4-2023-04-27",
+			headers: http.Header{
+				"User-Agent":         {"codex_cli_rs/0.179.0"},
+				"Accept":             {"application/json"},
+				"Originator":         {"codex_cli_rs"},
+				"Chatgpt-Account-Id": {"acct-1"},
+				"Authorization":      {"Bearer tok"},
+			},
+			wantOrder: "authorization,chatgpt-account-id,originator,accept,user-agent",
+		},
+		{
+			name:      "subscriptions",
+			method:    http.MethodGet,
+			targetURL: "https://chatgpt.com/backend-api/subscriptions?account_id=acct-1",
+			headers: http.Header{
+				"User-Agent":         {"codex_cli_rs/0.179.0"},
+				"Accept":             {"application/json"},
+				"Originator":         {"codex_cli_rs"},
+				"Chatgpt-Account-Id": {"acct-1"},
+				"Authorization":      {"Bearer tok"},
+			},
+			wantOrder: "authorization,chatgpt-account-id,originator,accept,user-agent",
+		},
+		{
+			name:      "settings_patch",
+			method:    http.MethodPatch,
+			targetURL: "https://chatgpt.com/backend-api/settings/account_user_setting",
+			headers: http.Header{
+				"User-Agent":         {"codex_cli_rs/0.179.0"},
+				"Content-Type":       {"application/json"},
+				"Accept":             {"application/json"},
+				"Originator":         {"codex_cli_rs"},
+				"Chatgpt-Account-Id": {"acct-1"},
+				"Authorization":      {"Bearer tok"},
+			},
+			wantOrder: "authorization,chatgpt-account-id,originator,accept,content-type,user-agent",
+		},
+		{
+			name:      "oauth_token_refresh",
+			method:    http.MethodPost,
+			targetURL: "https://auth.openai.com/oauth/token",
+			headers: http.Header{
+				"User-Agent":   {"codex_cli_rs/0.179.0"},
+				"originator":   {"codex_cli_rs"},
+				"Content-Type": {"application/json"},
+			},
+			wantOrder: "content-type,originator,user-agent",
+		},
+		{
+			name:      "oauth_token_exchange_omits_suppressed_empty_user_agent",
+			method:    http.MethodPost,
+			targetURL: "https://auth.openai.com/oauth/token",
+			headers: http.Header{
+				"Content-Type": {"application/x-www-form-urlencoded"},
+				"User-Agent":   {""},
+			},
+			wantOrder: "content-type",
+		},
+		{
+			name:      "other_endpoint_deterministic_alpha_order",
+			method:    http.MethodGet,
+			targetURL: "https://auth.openai.com/api/accounts/v1/user-auth-credential/whoami",
+			headers: http.Header{
+				"originator":    {"codex_cli_rs"},
+				"Authorization": {"Bearer pat"},
+				"Accept":        {"application/json"},
+			},
+			wantOrder: "accept,authorization,originator",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := http.NewRequest(tc.method, tc.targetURL, nil)
+			require.NoError(t, err)
+			for k, vals := range tc.headers {
+				req.Header[k] = append([]string(nil), vals...)
+			}
+			origSpoofLower := append([]string(nil), req.Header["x-bridge-header-order"]...)
+
+			cloned, handled, err := PrepareRustTLSBridgeRequestWithAccountTag(req, "", "sub2api-5")
+			require.NoError(t, err)
+			require.True(t, handled)
+			require.Equal(t, []string{tc.wantOrder}, cloned.Header.Values(HeaderBridgeHeaderOrder))
+			require.Empty(t, cloned.Header["x-bridge-header-order"], "non-canonical spoofed X-Bridge-Header-Order must be stripped")
+			if len(origSpoofLower) > 0 {
+				require.Equal(t, origSpoofLower, req.Header["x-bridge-header-order"], "caller request must not be mutated")
+			}
+		})
+	}
+}
+
+func TestRustTLSBridge_HeaderOrderDeduplicatesCapsAt64AndRefreshes(t *testing.T) {
+	t.Setenv(EnvOpenAIRustTLSBridgeURL, "http://127.0.0.1:8090")
+	t.Setenv(EnvOpenAIRustTLSBridgeAuth, "cap-secret")
+	t.Setenv(EnvOpenAIRustTLSBridgeHosts, "chatgpt.com")
+	t.Setenv(EnvOpenAIRustTLSBridgePathPrefix, "/backend-api/codex")
+
+	req, err := http.NewRequest(http.MethodPost, "https://chatgpt.com/backend-api/codex/responses", nil)
+	require.NoError(t, err)
+	// Duplicate non-canonical keys for authorization + 70 extra custom headers.
+	req.Header["authorization"] = []string{"Bearer dup1"}
+	req.Header["Authorization"] = []string{"Bearer dup2"}
+	req.Header.Set("Version", "0.179.0")
+	req.Header.Set("User-Agent", "codex_cli_rs/0.179.0")
+	for i := 0; i < 70; i++ {
+		req.Header.Set(fmt.Sprintf("X-Extra-%02d", i), "v")
+	}
+
+	cloned, handled, err := PrepareRustTLSBridgeRequestWithAccountTag(req, "", "sub2api-9")
+	require.NoError(t, err)
+	require.True(t, handled)
+
+	parts := strings.Split(cloned.Header.Get(HeaderBridgeHeaderOrder), ",")
+	require.Len(t, parts, maxBridgeHeaderOrderEntries)
+	require.Equal(t, []string{"version", "authorization", "user-agent"}, parts[:3])
+	require.Equal(t, "x-extra-00", parts[3])
+	require.Equal(t, "x-extra-60", parts[63])
+
+	// Verify deduplication: every entry must be unique.
+	seen := make(map[string]struct{}, len(parts))
+	for _, p := range parts {
+		_, dup := seen[p]
+		require.False(t, dup, "duplicate entry in X-Bridge-Header-Order: %s", p)
+		seen[p] = struct{}{}
+	}
+
+	// Verify ApplyRustTLSBridgeHeaderOrder refreshes cleanly after mutating headers.
+	h := http.Header{
+		"Origin":                {"https://chatgpt.com"},
+		"Authorization":         {"Bearer tok"},
+		"x-bridge-header-order": {"stale-value"},
+	}
+	ApplyRustTLSBridgeHeaderOrder(h, "/backend-api/accounts/check")
+	require.Equal(t, "authorization,origin", h.Get(HeaderBridgeHeaderOrder))
+	h.Del("Origin")
+	h.Set("Originator", "codex_cli_rs")
+	h.Set("Accept", "application/json")
+	h.Set("User-Agent", "codex_cli_rs/0.179.0")
+	ApplyRustTLSBridgeHeaderOrder(h, "/backend-api/accounts/check")
+	require.Equal(t, []string{"authorization,originator,accept,user-agent"}, h.Values(HeaderBridgeHeaderOrder))
+	require.Empty(t, h["x-bridge-header-order"])
+
+	// Empty header map must not emit an empty X-Bridge-Header-Order header.
+	emptyReq, err := http.NewRequest(http.MethodPost, "https://chatgpt.com/backend-api/codex/responses", nil)
+	require.NoError(t, err)
+	emptyCloned, handled, err := PrepareRustTLSBridgeRequestWithAccountTag(emptyReq, "", "")
+	require.NoError(t, err)
+	require.True(t, handled)
+	require.Empty(t, emptyCloned.Header.Values(HeaderBridgeHeaderOrder))
 }

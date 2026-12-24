@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -61,6 +59,10 @@ func (s *openaiOAuthService) ExchangeCode(ctx context.Context, code, codeVerifie
 	}
 
 	formBody := encodeOpenAIOAuthCodeExchangeForm(clientID, code, redirectURI, codeVerifier)
+	accountTag := httpclient.BridgeAccountIDFromContext(ctx)
+	if accountTag == "" {
+		accountTag = openAIOAuthBridgeAccountTag("oauth-code-", code)
+	}
 	// Official Codex login OAuthClient sends WHATWG-ordered form body with ONLY
 	// Content-Type: application/x-www-form-urlencoded (no User-Agent, no originator,
 	// no Accept: application/json).
@@ -69,7 +71,7 @@ func (s *openaiOAuthService) ExchangeCode(ctx context.Context, code, codeVerifie
 		[]byte(formBody),
 		"application/x-www-form-urlencoded",
 		proxyURL,
-		openAIOAuthBridgeAccountTag("oauth-code-", code),
+		accountTag,
 		"",
 		"",
 		true,
@@ -301,24 +303,7 @@ func decodeOpenAIOAuthResponseBody(rawBody []byte, contentEncoding string) ([]by
 }
 
 func openAIOAuthBridgeAccountTag(prefix, secret string) string {
-	hashPrefix := sha256HexPrefix(secret, 16)
-	if hashPrefix == "" {
-		return ""
-	}
-	return prefix + hashPrefix
-}
-
-func sha256HexPrefix(value string, hexLen int) string {
-	trimmed := strings.TrimSpace(value)
-	if trimmed == "" || hexLen <= 0 {
-		return ""
-	}
-	sum := sha256.Sum256([]byte(trimmed))
-	encoded := hex.EncodeToString(sum[:])
-	if hexLen >= len(encoded) {
-		return encoded
-	}
-	return encoded[:hexLen]
+	return service.OpenAIOAuthBridgeAccountTag(prefix, secret)
 }
 
 func createOpenAIReqClient(proxyURL string) (*req.Client, error) {

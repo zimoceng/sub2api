@@ -124,6 +124,7 @@ func getSharedReqClient(opts reqClientOptions) (*req.Client, error) {
 					return nil, bridgeErr
 				}
 				sanitizePrivacyBridgeRequestHeaders(bridgeReq.Header, r.Context())
+				httpclient.ApplyRustTLSBridgeHeaderOrder(bridgeReq.Header, r.URL.Path)
 				resp, rtErr := httpclient.GetRustTLSBridgeTransport(timeout).RoundTrip(bridgeReq)
 				if rtErr != nil || resp == nil {
 					return resp, rtErr
@@ -195,6 +196,21 @@ func sanitizePrivacyBridgeRequestHeaders(h http.Header, ctx context.Context) {
 			}
 		}
 	}
+	getHeaderCaseInsensitive := func(name string) string {
+		if v := strings.TrimSpace(h.Get(name)); v != "" {
+			return v
+		}
+		for k, vals := range h {
+			if strings.EqualFold(k, name) {
+				for _, v := range vals {
+					if trimmed := strings.TrimSpace(v); trimmed != "" {
+						return trimmed
+					}
+				}
+			}
+		}
+		return ""
+	}
 	for _, name := range []string{
 		"Accept-Encoding",
 		"Cookie",
@@ -213,10 +229,27 @@ func sanitizePrivacyBridgeRequestHeaders(h http.Header, ctx context.Context) {
 	} {
 		deleteHeaderCaseInsensitive(name)
 	}
-	if ua := strings.TrimSpace(h.Get("User-Agent")); ua == "" || strings.HasPrefix(ua, "req/v3") || strings.HasPrefix(ua, "Mozilla/") {
-		resolvedUA, _ := service.ResolveCodexAuthIdentity(openai.CodexUserAgentFromContext(ctx))
+
+	existingUA := getHeaderCaseInsensitive("User-Agent")
+	candidateUA := openai.CodexUserAgentFromContext(ctx)
+	if candidateUA == "" && existingUA != "" && !strings.HasPrefix(existingUA, "req/v3") && !strings.HasPrefix(existingUA, "Mozilla/") {
+		candidateUA = existingUA
+	}
+	resolvedUA, resolvedOriginator := service.ResolveCodexAuthIdentity(candidateUA)
+	if existingUA == "" || strings.HasPrefix(existingUA, "req/v3") || strings.HasPrefix(existingUA, "Mozilla/") {
 		deleteHeaderCaseInsensitive("User-Agent")
 		h.Set("User-Agent", resolvedUA)
+	}
+	if getHeaderCaseInsensitive("Originator") == "" && resolvedOriginator != "" {
+		deleteHeaderCaseInsensitive("Originator")
+		h.Set("Originator", resolvedOriginator)
+	}
+	h.Set("Accept", "application/json")
+	if getHeaderCaseInsensitive("ChatGPT-Account-ID") == "" {
+		if accountID := openai.CodexChatGPTAccountIDFromContext(ctx); accountID != "" {
+			deleteHeaderCaseInsensitive("ChatGPT-Account-ID")
+			h.Set("ChatGPT-Account-ID", accountID)
+		}
 	}
 }
 

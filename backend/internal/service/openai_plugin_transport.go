@@ -18,7 +18,8 @@ func (s *OpenAIGatewayService) doOpenAIUpstream(request *http.Request, proxyURL 
 	}
 	// Compress only what goes over the wire, after every step that reads or
 	// rewrites the body (including plugins) has run.
-	if err := applyCodexRequestCompression(request, account); err != nil {
+	defaultCompression := s.cfg != nil && s.cfg.Gateway.OpenAICodexRequestCompressionDefault
+	if err := applyCodexRequestCompressionWithDefault(request, account, defaultCompression); err != nil {
 		return nil, err
 	}
 	// Spark shadow accounts share their parent credential account's upstream

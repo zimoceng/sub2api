@@ -198,14 +198,18 @@ func withOpenAIBridgeAccountID(ctx context.Context, account *Account) context.Co
 	return httpclient.WithBridgeAccountID(ctx, fmt.Sprintf("sub2api-%d", id))
 }
 
-// withOpenAICodexAccountContext attaches both the canonical per-account Rust
-// TLS bridge pool tag ("sub2api-<id>") and the account's deterministic Codex
-// User-Agent to ctx for downstream OAuth refresh, privacy, and account endpoints.
+// withOpenAICodexAccountContext attaches the canonical per-account Rust TLS
+// bridge pool tag ("sub2api-<id>"), ChatGPT-Account-ID (when present), and
+// deterministic Codex User-Agent to ctx for downstream OAuth refresh, privacy,
+// and account endpoints.
 func withOpenAICodexAccountContext(ctx context.Context, account *Account) context.Context {
 	if account == nil {
 		return ctx
 	}
 	ctx = withOpenAIBridgeAccountID(ctx, account)
+	if chatgptAccountID := strings.TrimSpace(account.GetCredential("chatgpt_account_id")); chatgptAccountID != "" {
+		ctx = openai.WithCodexChatGPTAccountID(ctx, chatgptAccountID)
+	}
 	return openai.WithCodexUserAgent(ctx, ResolveAccountCodexUserAgent(account))
 }
 

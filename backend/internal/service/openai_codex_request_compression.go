@@ -44,6 +44,22 @@ func isCodexResponsesUpstreamRequest(req *http.Request) bool {
 		strings.TrimSuffix(req.URL.Path, "/") == endpoint.Path
 }
 
+// shouldApplyCodexRequestCompression resolves whether zstd request-body
+// compression should be applied for account:
+//   - Only OpenAI OAuth-like accounts are eligible (API key accounts never compress).
+//   - An explicit boolean account.Extra["codex_request_compression"] (true or false)
+//     always takes precedence over defaultEnabled.
+//   - Otherwise, defaultEnabled (from gateway.openai_codex_request_compression_default) applies.
+func shouldApplyCodexRequestCompression(account *Account, defaultEnabled bool) bool {
+	if account == nil || !account.IsOpenAIOAuthLike() {
+		return false
+	}
+	if enabled, explicit := account.HasExplicitCodexRequestCompressionSetting(); explicit {
+		return enabled
+	}
+	return defaultEnabled
+}
+
 // applyCodexRequestCompression compresses the final body of an upstream request
 // to the ChatGPT Codex Responses endpoint with zstd when the account enables it,
 // as the official Codex client does when signed in with ChatGPT. It must run
@@ -51,7 +67,14 @@ func isCodexResponsesUpstreamRequest(req *http.Request) bool {
 // already carry a Content-Encoding, have no body, or target other endpoints are
 // left unchanged.
 func applyCodexRequestCompression(req *http.Request, account *Account) error {
-	if !account.IsCodexRequestCompressionEnabled() || !isCodexResponsesUpstreamRequest(req) {
+	return applyCodexRequestCompressionWithDefault(req, account, false)
+}
+
+// applyCodexRequestCompressionWithDefault behaves like applyCodexRequestCompression
+// while falling back to defaultEnabled when the account does not explicitly set
+// extra["codex_request_compression"].
+func applyCodexRequestCompressionWithDefault(req *http.Request, account *Account, defaultEnabled bool) error {
+	if !shouldApplyCodexRequestCompression(account, defaultEnabled) || !isCodexResponsesUpstreamRequest(req) {
 		return nil
 	}
 	if req.GetBody == nil || strings.TrimSpace(req.Header.Get("Content-Encoding")) != "" {

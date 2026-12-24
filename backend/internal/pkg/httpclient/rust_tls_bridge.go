@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -28,10 +29,13 @@ const (
 	// prefix filter (default: /backend-api/codex).
 	EnvOpenAIRustTLSBridgePathPrefix = "GATEWAY_OPENAI_RUST_TLS_BRIDGE_PATH_PREFIX"
 
-	HeaderBridgeTargetURL = "X-Bridge-Target-URL"
-	HeaderBridgeProxyURL  = "X-Bridge-Proxy-URL"
-	HeaderBridgeAuth      = "X-Bridge-Auth"
-	HeaderBridgeAccountID = "X-Bridge-Account-Id"
+	HeaderBridgeTargetURL   = "X-Bridge-Target-URL"
+	HeaderBridgeProxyURL    = "X-Bridge-Proxy-URL"
+	HeaderBridgeAuth        = "X-Bridge-Auth"
+	HeaderBridgeAccountID   = "X-Bridge-Account-Id"
+	HeaderBridgeHeaderOrder = "X-Bridge-Header-Order"
+
+	maxBridgeHeaderOrderEntries = 64
 
 	defaultRustTLSBridgeHost       = "chatgpt.com"
 	defaultRustTLSBridgePathPrefix = "/backend-api/codex"
@@ -264,6 +268,7 @@ func PrepareRustTLSBridgeRequestWithAccountTag(req *http.Request, proxyURL strin
 	}
 
 	targetURL := req.URL.String()
+	targetPath := req.URL.Path
 	cloned := req.Clone(req.Context())
 	cloned.RequestURI = ""
 	if cloned.Header == nil {
@@ -272,7 +277,7 @@ func PrepareRustTLSBridgeRequestWithAccountTag(req *http.Request, proxyURL strin
 
 	// Remove any caller-supplied X-Bridge-* control headers (case-insensitively
 	// to cover non-canonical header keys preserved by passthrough paths,
-	// including X-Bridge-Account-Id).
+	// including X-Bridge-Account-Id and X-Bridge-Header-Order).
 	for key := range cloned.Header {
 		if isBridgeControlHeaderKey(key) {
 			delete(cloned.Header, key)
@@ -289,6 +294,7 @@ func PrepareRustTLSBridgeRequestWithAccountTag(req *http.Request, proxyURL strin
 	if tag := sanitizeBridgeAccountTag(accountTag); tag != "" {
 		cloned.Header.Set(HeaderBridgeAccountID, tag)
 	}
+	ApplyRustTLSBridgeHeaderOrder(cloned.Header, targetPath)
 
 	cloned.URL.Scheme = cfg.bridgeURL.Scheme
 	cloned.URL.Host = cfg.bridgeURL.Host
@@ -319,6 +325,204 @@ func sanitizeBridgeAccountTag(accountTag string) string {
 		return ""
 	}
 	return trimmed
+}
+
+var (
+	bridgeHeaderOrderCodexResponses = []string{
+		"version",
+		"openai-beta",
+		"session-id",
+		"session_id",
+		"thread-id",
+		"x-client-request-id",
+		"x-codex-window-id",
+		"x-codex-turn-metadata",
+		"x-codex-turn-state",
+		"x-codex-beta-features",
+		"accept",
+		"content-type",
+		"content-encoding",
+		"originator",
+		"chatgpt-account-id",
+		"authorization",
+		"user-agent",
+	}
+	bridgeHeaderOrderCodexModels = []string{
+		"authorization",
+		"chatgpt-account-id",
+		"accept",
+		"if-none-match",
+		"originator",
+		"version",
+		"user-agent",
+	}
+	bridgeHeaderOrderWhamOrReferrals = []string{
+		"authorization",
+		"chatgpt-account-id",
+		"originator",
+		"accept",
+		"x-openai-fedramp",
+		"user-agent",
+	}
+	bridgeHeaderOrderChatGPTAccount = []string{
+		"authorization",
+		"chatgpt-account-id",
+		"originator",
+		"accept",
+		"content-type",
+		"user-agent",
+	}
+	bridgeHeaderOrderOAuthToken = []string{
+		"content-type",
+		"accept",
+		"originator",
+		"user-agent",
+	}
+)
+
+func bridgePreferredHeaderOrderForPath(targetPath string) []string {
+	trimmed := strings.TrimRight(strings.TrimSpace(targetPath), "/")
+	switch {
+	case trimmed == "/backend-api/codex/responses" || trimmed == "/backend-api/codex/responses/compact":
+		return bridgeHeaderOrderCodexResponses
+	case trimmed == "/backend-api/codex/models" || strings.HasPrefix(trimmed, "/backend-api/codex/models/"):
+		return bridgeHeaderOrderCodexModels
+	case trimmed == "/backend-api/wham" || strings.HasPrefix(trimmed, "/backend-api/wham/") ||
+		trimmed == "/backend-api/referrals" || strings.HasPrefix(trimmed, "/backend-api/referrals/"):
+		return bridgeHeaderOrderWhamOrReferrals
+	case trimmed == "/backend-api/accounts" || strings.HasPrefix(trimmed, "/backend-api/accounts/") ||
+		trimmed == "/backend-api/subscriptions" || strings.HasPrefix(trimmed, "/backend-api/subscriptions/") ||
+		trimmed == "/backend-api/settings" || strings.HasPrefix(trimmed, "/backend-api/settings/"):
+		return bridgeHeaderOrderChatGPTAccount
+	case trimmed == "/oauth/token" || strings.HasPrefix(trimmed, "/oauth/token/"):
+		return bridgeHeaderOrderOAuthToken
+	default:
+		return nil
+	}
+}
+
+func isBridgeStaticHopByHopHeader(lower string) bool {
+	switch lower {
+	case "connection",
+		"keep-alive",
+		"proxy-authenticate",
+		"proxy-authorization",
+		"proxy-connection",
+		"te",
+		"trailers",
+		"transfer-encoding",
+		"upgrade":
+		return true
+	default:
+		return false
+	}
+}
+
+func extractBridgeConnectionTokens(h http.Header) map[string]struct{} {
+	var tokens map[string]struct{}
+	for key, vals := range h {
+		if !strings.EqualFold(strings.TrimSpace(key), "connection") {
+			continue
+		}
+		for _, val := range vals {
+			for _, raw := range strings.Split(val, ",") {
+				token := strings.ToLower(strings.TrimSpace(raw))
+				if token == "" {
+					continue
+				}
+				if tokens == nil {
+					tokens = make(map[string]struct{})
+				}
+				tokens[token] = struct{}{}
+			}
+		}
+	}
+	return tokens
+}
+
+func hasNonEmptyHeaderValue(vals []string) bool {
+	for _, v := range vals {
+		if v != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func buildBridgeHeaderOrder(h http.Header, targetPath string) string {
+	if len(h) == 0 {
+		return ""
+	}
+	connTokens := extractBridgeConnectionTokens(h)
+	present := make(map[string]struct{}, len(h))
+	for key, vals := range h {
+		if len(vals) == 0 {
+			continue
+		}
+		lower := strings.ToLower(strings.TrimSpace(key))
+		if lower == "" || strings.ContainsAny(lower, ",\r\n") {
+			continue
+		}
+		if lower == "host" || isBridgeControlHeaderKey(lower) || isBridgeStaticHopByHopHeader(lower) {
+			continue
+		}
+		if _, isConnToken := connTokens[lower]; isConnToken {
+			continue
+		}
+		// In Go net/http, Header["User-Agent"] = []string{""} explicitly suppresses
+		// User-Agent on the wire (e.g. OAuth authorization_code exchange). Never emit
+		// user-agent in X-Bridge-Header-Order when no non-empty User-Agent will be sent.
+		if lower == "user-agent" && !hasNonEmptyHeaderValue(vals) {
+			continue
+		}
+		present[lower] = struct{}{}
+	}
+	if len(present) == 0 {
+		return ""
+	}
+
+	preferred := bridgePreferredHeaderOrderForPath(targetPath)
+	ordered := make([]string, 0, min(len(present), maxBridgeHeaderOrderEntries))
+	for _, name := range preferred {
+		if len(ordered) >= maxBridgeHeaderOrderEntries {
+			break
+		}
+		if _, ok := present[name]; ok {
+			ordered = append(ordered, name)
+			delete(present, name)
+		}
+	}
+	if len(present) > 0 && len(ordered) < maxBridgeHeaderOrderEntries {
+		extras := make([]string, 0, len(present))
+		for name := range present {
+			extras = append(extras, name)
+		}
+		sort.Strings(extras)
+		remaining := maxBridgeHeaderOrderEntries - len(ordered)
+		if len(extras) > remaining {
+			extras = extras[:remaining]
+		}
+		ordered = append(ordered, extras...)
+	}
+	return strings.Join(ordered, ",")
+}
+
+// ApplyRustTLSBridgeHeaderOrder strips any pre-existing X-Bridge-Header-Order
+// header (case-insensitively) and computes a deterministic comma-separated
+// lowercase header-order hint from the headers actually present in h for
+// targetPath. Safe to re-invoke after downstream header sanitization.
+func ApplyRustTLSBridgeHeaderOrder(h http.Header, targetPath string) {
+	if h == nil {
+		return
+	}
+	for key := range h {
+		if strings.EqualFold(strings.TrimSpace(key), HeaderBridgeHeaderOrder) {
+			delete(h, key)
+		}
+	}
+	if order := buildBridgeHeaderOrder(h, targetPath); order != "" {
+		h.Set(HeaderBridgeHeaderOrder, order)
+	}
 }
 
 // GetRustTLSBridgeTransport returns a shared lightweight local-loopback

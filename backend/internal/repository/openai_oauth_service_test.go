@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -620,23 +622,26 @@ func TestOpenAIOAuthService_RustTLSBridge_RefreshTokenUnifiedAccountPoolAndConte
 	wantUA, wantOrig := service.ResolveCodexAuthIdentity(customMacUA)
 
 	var seen []struct {
-		tag        string
-		userAgent  string
-		hasUA      bool
-		originator string
+		tag         string
+		userAgent   string
+		hasUA       bool
+		originator  string
+		headerOrder string
 	}
 	bridgeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, hasUA := r.Header["User-Agent"]
 		seen = append(seen, struct {
-			tag        string
-			userAgent  string
-			hasUA      bool
-			originator string
+			tag         string
+			userAgent   string
+			hasUA       bool
+			originator  string
+			headerOrder string
 		}{
-			tag:        r.Header.Get(httpclient.HeaderBridgeAccountID),
-			userAgent:  r.Header.Get("User-Agent"),
-			hasUA:      hasUA,
-			originator: r.Header.Get("originator"),
+			tag:         r.Header.Get(httpclient.HeaderBridgeAccountID),
+			userAgent:   r.Header.Get("User-Agent"),
+			hasUA:       hasUA,
+			originator:  r.Header.Get("originator"),
+			headerOrder: r.Header.Get(httpclient.HeaderBridgeHeaderOrder),
 		})
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"access_token":"at-unified","refresh_token":"rt-unified","token_type":"Bearer","expires_in":3600}`)
@@ -658,16 +663,205 @@ func TestOpenAIOAuthService_RustTLSBridge_RefreshTokenUnifiedAccountPoolAndConte
 	require.NoError(t, err)
 	require.Equal(t, "at-unified", resp.AccessToken)
 
-	// 2. ExchangeCode keeps oauth-code-<hash> and omits User-Agent/originator completely.
+	// 2. ExchangeCode respects unified sub2api-77 pool tag (e.g. re-auth of existing account)
+	// while still omitting User-Agent/originator completely on /oauth/token code exchange.
 	resp, err = svc.ExchangeCode(ctx, "auth-code-77", "pkce-ver", "", sharedProxy, "")
 	require.NoError(t, err)
 	require.Equal(t, "at-unified", resp.AccessToken)
 
-	require.Len(t, seen, 2)
+	// 3. ExchangeCode without BridgeAccountID in ctx falls back to oauth-code-<16hex>.
+	resp, err = svc.ExchangeCode(context.Background(), "auth-code-cold-start", "pkce-ver", "", sharedProxy, "")
+	require.NoError(t, err)
+	require.Equal(t, "at-unified", resp.AccessToken)
+
+	require.Len(t, seen, 3)
 	require.Equal(t, "sub2api-77", seen[0].tag)
 	require.Equal(t, wantUA, seen[0].userAgent)
 	require.Equal(t, wantOrig, seen[0].originator)
-	require.True(t, strings.HasPrefix(seen[1].tag, "oauth-code-"))
+	require.Equal(t, "content-type,originator,user-agent", seen[0].headerOrder)
+
+	require.Equal(t, "sub2api-77", seen[1].tag)
 	require.False(t, seen[1].hasUA, "ExchangeCode must omit User-Agent even when ctx carries Codex UA")
 	require.Empty(t, seen[1].originator, "ExchangeCode must omit originator")
+	require.Equal(t, "content-type", seen[1].headerOrder)
+
+	require.Equal(t, service.OpenAIOAuthBridgeAccountTag("oauth-code-", "auth-code-cold-start"), seen[2].tag)
+	require.False(t, seen[2].hasUA)
+	require.Empty(t, seen[2].originator)
+	require.Equal(t, "content-type", seen[2].headerOrder)
+}
+
+func makeTestOpenAIIDTokenForBridge(t *testing.T, acctID, userID string) string {
+	t.Helper()
+	header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"none","typ":"JWT"}`))
+	payloadBytes, err := json.Marshal(map[string]any{
+		"email": "coldstart@example.com",
+		"https://api.openai.com/auth": map[string]any{
+			"chatgpt_account_id": acctID,
+			"chatgpt_user_id":    userID,
+			"chatgpt_plan_type":  "plus",
+		},
+	})
+	require.NoError(t, err)
+	return header + "." + base64.RawURLEncoding.EncodeToString(payloadBytes) + ".sig"
+}
+
+func TestOpenAIOAuthService_RustTLSBridge_ColdStartExchangeAndEnrichUnifiedPool(t *testing.T) {
+	sharedReqClients = sync.Map{}
+	const (
+		bridgeSecret = "cold-start-unified-secret"
+		rawCode      = "cold-start-code-abc123"
+		acctID       = "acct-cold-start-001"
+		userID       = "user-cold-start-001"
+	)
+	idToken := makeTestOpenAIIDTokenForBridge(t, acctID, userID)
+
+	type bridgeCall struct {
+		method      string
+		path        string
+		bridgeTag   string
+		headerOrder string
+		userAgent   string
+		originator  string
+		accept      string
+		accountID   string
+		origin      string
+		referer     string
+	}
+
+	var (
+		mu    sync.Mutex
+		calls []bridgeCall
+	)
+	bridgeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		calls = append(calls, bridgeCall{
+			method:      r.Method,
+			path:        r.URL.Path,
+			bridgeTag:   r.Header.Get(httpclient.HeaderBridgeAccountID),
+			headerOrder: r.Header.Get(httpclient.HeaderBridgeHeaderOrder),
+			userAgent:   r.Header.Get("User-Agent"),
+			originator:  r.Header.Get("Originator"),
+			accept:      r.Header.Get("Accept"),
+			accountID:   r.Header.Get("ChatGPT-Account-ID"),
+			origin:      r.Header.Get("Origin"),
+			referer:     r.Header.Get("Referer"),
+		})
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/oauth/token":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token":  "at-cold-start",
+				"refresh_token": "rt-cold-start",
+				"id_token":      idToken,
+				"token_type":    "Bearer",
+				"expires_in":    3600,
+			})
+		case strings.HasPrefix(r.URL.Path, "/backend-api/accounts/check"):
+			_, _ = io.WriteString(w, `{"accounts":{"`+acctID+`":{"account":{"account_id":"`+acctID+`","plan_type":"plus","is_default":true}}}}`)
+		case r.URL.Path == "/backend-api/subscriptions":
+			_, _ = io.WriteString(w, `{"plan_type":"plus","active_until":"2027-01-01T00:00:00Z"}`)
+		case r.URL.Path == "/backend-api/settings/account_user_setting":
+			_, _ = io.WriteString(w, `{"ok":true}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer bridgeSrv.Close()
+
+	t.Setenv(httpclient.EnvOpenAIRustTLSBridgeURL, bridgeSrv.URL)
+	t.Setenv(httpclient.EnvOpenAIRustTLSBridgeAuth, bridgeSecret)
+	t.Setenv(httpclient.EnvOpenAIRustTLSBridgeHosts, "chatgpt.com,auth.openai.com")
+	t.Setenv(httpclient.EnvOpenAIRustTLSBridgePathPrefix, "/oauth/token,/backend-api/accounts,/backend-api/subscriptions,/backend-api/settings")
+	t.Setenv(EnvOpenAIPrivacyKeepFirefox, "false")
+
+	oauthSvc := service.NewOpenAIOAuthService(nil, NewOpenAIOAuthClient())
+	defer oauthSvc.Stop()
+	oauthSvc.SetPrivacyClientFactory(CreatePrivacyReqClient)
+
+	extractState := func(t *testing.T, authURL string) string {
+		t.Helper()
+		parsed, err := url.Parse(authURL)
+		require.NoError(t, err)
+		state := parsed.Query().Get("state")
+		require.NotEmpty(t, state)
+		return state
+	}
+
+	// 1. Cold-start new account: ExchangeCode (/oauth/token) + enrichTokenInfo (accounts/check, subscriptions, settings)
+	// MUST all emit the exact same non-empty X-Bridge-Account-Id ("oauth-code-<16hex>"), eliminating auth:<hash> orphan pools.
+	authRes1, err := oauthSvc.GenerateAuthURL(context.Background(), nil, "", "")
+	require.NoError(t, err)
+	tokenInfo1, err := oauthSvc.ExchangeCode(context.Background(), &service.OpenAIExchangeCodeInput{
+		SessionID: authRes1.SessionID,
+		Code:      rawCode,
+		State:     extractState(t, authRes1.AuthURL),
+	})
+	require.NoError(t, err)
+	require.Equal(t, "at-cold-start", tokenInfo1.AccessToken)
+	require.Equal(t, "2027-01-01T00:00:00Z", tokenInfo1.SubscriptionExpiresAt)
+	require.Equal(t, service.PrivacyModeTrainingOff, tokenInfo1.PrivacyMode)
+
+	wantColdStartTag := service.OpenAIOAuthBridgeAccountTag("oauth-code-", rawCode)
+	require.True(t, strings.HasPrefix(wantColdStartTag, "oauth-code-"))
+	require.Len(t, wantColdStartTag, len("oauth-code-")+16)
+
+	mu.Lock()
+	coldStartCalls := append([]bridgeCall(nil), calls...)
+	calls = nil
+	mu.Unlock()
+
+	require.Len(t, coldStartCalls, 4, "expected /oauth/token + accounts/check + subscriptions + settings")
+	wantCanonicalUA, wantOriginator := service.CodexCanonicalAuthIdentity()
+	for i, call := range coldStartCalls {
+		require.Equal(t, wantColdStartTag, call.bridgeTag, "call #%d (%s) must share unified pre-DB pool tag", i, call.path)
+		require.NotEmpty(t, call.bridgeTag)
+		require.False(t, strings.HasPrefix(call.bridgeTag, "auth:"), "must never fall back to auth:* orphan pool")
+		if i == 0 {
+			require.Equal(t, "/oauth/token", call.path)
+			require.Equal(t, "content-type", call.headerOrder)
+			require.Empty(t, call.userAgent)
+			require.Empty(t, call.originator)
+		} else {
+			require.Equal(t, wantCanonicalUA, call.userAgent, call.path)
+			require.Equal(t, wantOriginator, call.originator, call.path)
+			require.Equal(t, "application/json", call.accept, call.path)
+			require.Equal(t, acctID, call.accountID, call.path)
+			require.Empty(t, call.origin, call.path)
+			require.Empty(t, call.referer, call.path)
+		}
+	}
+	require.Equal(t, "authorization,chatgpt-account-id,originator,accept,user-agent", coldStartCalls[1].headerOrder)
+	require.Equal(t, "authorization,chatgpt-account-id,originator,accept,user-agent", coldStartCalls[2].headerOrder)
+	require.Equal(t, "authorization,chatgpt-account-id,originator,accept,content-type,user-agent", coldStartCalls[3].headerOrder)
+
+	// 2. Existing account re-authorization with sub2api-<id> & persona UA in ctx:
+	// ALL 4 calls MUST preserve sub2api-888 throughout ExchangeCode and enrichTokenInfo.
+	customPersonaUA := "codex_cli_rs/" + service.CodexCanonicalClientVersion() + " (Mac OS 15.3.1; arm64) iTerm.app"
+	existingCtx := httpclient.WithBridgeAccountID(context.Background(), "sub2api-888")
+	existingCtx = openai.WithCodexUserAgent(existingCtx, customPersonaUA)
+
+	authRes2, err := oauthSvc.GenerateAuthURL(existingCtx, nil, "", "")
+	require.NoError(t, err)
+	_, err = oauthSvc.ExchangeCode(existingCtx, &service.OpenAIExchangeCodeInput{
+		SessionID: authRes2.SessionID,
+		Code:      "reauth-code-999",
+		State:     extractState(t, authRes2.AuthURL),
+	})
+	require.NoError(t, err)
+
+	mu.Lock()
+	reauthCalls := append([]bridgeCall(nil), calls...)
+	mu.Unlock()
+
+	require.Len(t, reauthCalls, 4)
+	for i, call := range reauthCalls {
+		require.Equal(t, "sub2api-888", call.bridgeTag, "re-auth call #%d (%s) must preserve sub2api-888", i, call.path)
+		if i > 0 {
+			require.Equal(t, customPersonaUA, call.userAgent, call.path)
+			require.Equal(t, acctID, call.accountID, call.path)
+		}
+	}
 }

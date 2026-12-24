@@ -43,6 +43,9 @@ services:
       GATEWAY_OPENAI_WS_INGRESS_MODE_DEFAULT: ${GATEWAY_OPENAI_WS_INGRESS_MODE_DEFAULT:-http_bridge}
       # Optional fallback if specific proxies hit CF 403 on accounts/check or settings only
       GATEWAY_OPENAI_PRIVACY_KEEP_FIREFOX: ${GATEWAY_OPENAI_PRIVACY_KEEP_FIREFOX:-false}
+      # Default zstd request-body compression for OpenAI OAuth /backend-api/codex/responses
+      # (account extra["codex_request_compression"] overrides; /compact is always excluded)
+      GATEWAY_OPENAI_CODEX_REQUEST_COMPRESSION_DEFAULT: ${GATEWAY_OPENAI_CODEX_REQUEST_COMPRESSION_DEFAULT:-true}
       # Optional Milestone 1–3: Session-Continuity-First OpenAI Scheduler (default: false;
       # metrics at GET /api/v1/admin/ops/openai-scheduler/continuity remain passively observable even when false).
       # GATEWAY_OPENAI_SESSION_CONTINUITY_ENABLED: "false"

@@ -1133,6 +1133,11 @@ type GatewayConfig struct {
 	// OpenAICompactModel: /responses/compact 上游使用的模型。
 	// compact 端点支持模型滞后于普通 /responses 时，可用该配置降级规避上游错误。
 	OpenAICompactModel string `mapstructure:"openai_compact_model"`
+	// OpenAICodexRequestCompressionDefault: 未显式配置 extra["codex_request_compression"] 的
+	// OpenAI OAuth-like 账号是否默认对 POST https://chatgpt.com/backend-api/codex/responses
+	// 启用 zstd 请求体压缩（默认 false 保持上游兼容，Rust TLS Gateway 可通过环境变量设为 true；
+	// /backend-api/codex/responses/compact 始终排除）。
+	OpenAICodexRequestCompressionDefault bool `mapstructure:"openai_codex_request_compression_default"`
 	// OpenAIWS: OpenAI Responses WebSocket 配置（默认开启，可按需回滚到 HTTP）
 	OpenAIWS GatewayOpenAIWSConfig `mapstructure:"openai_ws"`
 	// Live: ChatGPT Frameless Live 会话配置。
@@ -2830,6 +2835,7 @@ func setDefaults() {
 // unmarshal, exactly as before.
 func setEnvReachableDefaults() {
 	viper.SetDefault("gateway.forced_codex_instructions_template_file", "")
+	viper.SetDefault("gateway.openai_codex_request_compression_default", false)
 	viper.SetDefault("gateway.session_idle_timeout_minutes", 0)
 	viper.SetDefault("gateway.user_message_queue.mode", "")
 	viper.SetDefault("update.proxy_url", "")

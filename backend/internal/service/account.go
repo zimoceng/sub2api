@@ -2656,16 +2656,26 @@ func (a *Account) IsCodexCLIOnlyEnabled() bool {
 	return ok && enabled
 }
 
+// HasExplicitCodexRequestCompressionSetting reports whether
+// accounts.extra.codex_request_compression is explicitly configured as a bool.
+func (a *Account) HasExplicitCodexRequestCompressionSetting() (enabled bool, explicit bool) {
+	if a == nil || a.Extra == nil {
+		return false, false
+	}
+	enabled, explicit = a.Extra["codex_request_compression"].(bool)
+	return enabled, explicit
+}
+
 // IsCodexRequestCompressionEnabled reports whether HTTP requests sent from this
 // account to the ChatGPT Codex Responses endpoint are compressed with zstd.
 // Field: accounts.extra.codex_request_compression. Missing or non-boolean
 // values are treated as false.
 func (a *Account) IsCodexRequestCompressionEnabled() bool {
-	if !a.IsOpenAIOAuthLike() || a.Extra == nil {
+	if a == nil || !a.IsOpenAIOAuthLike() {
 		return false
 	}
-	enabled, ok := a.Extra["codex_request_compression"].(bool)
-	return ok && enabled
+	enabled, explicit := a.HasExplicitCodexRequestCompressionSetting()
+	return explicit && enabled
 }
 
 // IsCodexCLIOnlyAppServerAllowed 返回 codex_cli_only 账号是否额外放行 Codex app-server

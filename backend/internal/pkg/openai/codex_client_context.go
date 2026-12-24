@@ -6,8 +6,9 @@ import (
 )
 
 type (
-	codexRefreshReasonContextKey struct{}
-	codexUserAgentContextKey     struct{}
+	codexRefreshReasonContextKey   struct{}
+	codexUserAgentContextKey       struct{}
+	codexChatGPTAccountIDContextKey struct{}
 )
 
 // WithCodexRefreshReason records the OAuth token refresh trigger in ctx.
@@ -62,6 +63,35 @@ func CodexUserAgentFromContext(ctx context.Context) string {
 	}
 	if value, ok := ctx.Value(codexUserAgentContextKey{}).(string); ok {
 		return value
+	}
+	return ""
+}
+
+// WithCodexChatGPTAccountID records the account's ChatGPT-Account-ID in ctx so
+// Rust TLS bridge requests on privacy/account endpoints can populate the
+// ChatGPT-Account-ID header without altering non-bridge Firefox behavior.
+func WithCodexChatGPTAccountID(ctx context.Context, accountID string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	trimmed := strings.TrimSpace(accountID)
+	if trimmed == "" || strings.ContainsAny(trimmed, "\r\n") {
+		return ctx
+	}
+	return context.WithValue(ctx, codexChatGPTAccountIDContextKey{}, trimmed)
+}
+
+// CodexChatGPTAccountIDFromContext returns the sanitized ChatGPT-Account-ID
+// from ctx, or empty string if none was set.
+func CodexChatGPTAccountIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	if value, ok := ctx.Value(codexChatGPTAccountIDContextKey{}).(string); ok {
+		trimmed := strings.TrimSpace(value)
+		if trimmed != "" && !strings.ContainsAny(trimmed, "\r\n") {
+			return trimmed
+		}
 	}
 	return ""
 }

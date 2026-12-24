@@ -4,9 +4,12 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"os"
 	"strings"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/httpclient"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/imroc/req/v3"
 )
 
@@ -18,7 +21,33 @@ const (
 	PrivacyModeTrainingOff = "training_off"
 	PrivacyModeFailed      = "training_set_failed"
 	PrivacyModeCFBlocked   = "training_set_cf_blocked"
+
+	envOpenAIPrivacyKeepFirefox = "GATEWAY_OPENAI_PRIVACY_KEEP_FIREFOX"
 )
+
+func isOpenAIPrivacyRustBridgeMode() bool {
+	if strings.TrimSpace(os.Getenv(httpclient.EnvOpenAIRustTLSBridgeURL)) == "" {
+		return false
+	}
+	return !strings.EqualFold(strings.TrimSpace(os.Getenv(envOpenAIPrivacyKeepFirefox)), "true")
+}
+
+func applyOpenAIPrivacyCodexHeaders(reqBuilder *req.Request, ctx context.Context, explicitAccountID string) {
+	resolvedUA, resolvedOriginator := ResolveCodexAuthIdentity(openai.CodexUserAgentFromContext(ctx))
+	if resolvedUA != "" {
+		reqBuilder.SetHeader("User-Agent", resolvedUA)
+	}
+	if resolvedOriginator != "" {
+		reqBuilder.SetHeader("Originator", resolvedOriginator)
+	}
+	accountID := strings.TrimSpace(explicitAccountID)
+	if accountID == "" {
+		accountID = openai.CodexChatGPTAccountIDFromContext(ctx)
+	}
+	if accountID != "" && !strings.ContainsAny(accountID, "\r\n") {
+		reqBuilder.SetHeader("ChatGPT-Account-ID", accountID)
+	}
+}
 
 var openAISettingsURL = "https://chatgpt.com/backend-api/settings/account_user_setting"
 
@@ -51,19 +80,25 @@ func disableOpenAITraining(ctx context.Context, clientFactory PrivacyClientFacto
 		return PrivacyModeFailed
 	}
 
-	resp, err := client.R().
+	reqBuilder := client.R().
 		SetContext(ctx).
 		SetHeader("Authorization", "Bearer "+accessToken).
-		SetHeader("Origin", "https://chatgpt.com").
-		SetHeader("Referer", "https://chatgpt.com/").
 		SetHeader("Accept", "application/json").
 		SetHeader("Content-Type", "application/json").
-		SetHeader("sec-fetch-mode", "cors").
-		SetHeader("sec-fetch-site", "same-origin").
-		SetHeader("sec-fetch-dest", "empty").
 		SetQueryParam("feature", "training_allowed").
-		SetQueryParam("value", "false").
-		Patch(openAISettingsURL)
+		SetQueryParam("value", "false")
+	if isOpenAIPrivacyRustBridgeMode() {
+		applyOpenAIPrivacyCodexHeaders(reqBuilder, ctx, "")
+	} else {
+		reqBuilder.
+			SetHeader("Origin", "https://chatgpt.com").
+			SetHeader("Referer", "https://chatgpt.com/").
+			SetHeader("sec-fetch-mode", "cors").
+			SetHeader("sec-fetch-site", "same-origin").
+			SetHeader("sec-fetch-dest", "empty")
+	}
+
+	resp, err := reqBuilder.Patch(openAISettingsURL)
 
 	if err != nil {
 		slog.Warn("openai_privacy_request_error", "error", err.Error())
@@ -131,14 +166,20 @@ func fetchChatGPTAccountInfo(ctx context.Context, clientFactory PrivacyClientFac
 	}
 
 	var result map[string]any
-	resp, err := client.R().
+	reqBuilder := client.R().
 		SetContext(ctx).
 		SetHeader("Authorization", "Bearer "+accessToken).
-		SetHeader("Origin", "https://chatgpt.com").
-		SetHeader("Referer", "https://chatgpt.com/").
 		SetHeader("Accept", "application/json").
-		SetSuccessResult(&result).
-		Get(chatGPTAccountsCheckURL)
+		SetSuccessResult(&result)
+	if isOpenAIPrivacyRustBridgeMode() {
+		applyOpenAIPrivacyCodexHeaders(reqBuilder, ctx, "")
+	} else {
+		reqBuilder.
+			SetHeader("Origin", "https://chatgpt.com").
+			SetHeader("Referer", "https://chatgpt.com/")
+	}
+
+	resp, err := reqBuilder.Get(chatGPTAccountsCheckURL)
 
 	if err != nil {
 		slog.Warn("chatgpt_account_check_request_error", "error", err.Error())
@@ -234,6 +275,7 @@ func fetchChatGPTSubscriptionExpiresAt(ctx context.Context, clientFactory Privac
 
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
+	ctx = openai.WithCodexChatGPTAccountID(ctx, accountID)
 
 	client, err := clientFactory(proxyURL)
 	if err != nil {
@@ -247,15 +289,20 @@ func fetchChatGPTSubscriptionExpiresAt(ctx context.Context, clientFactory Privac
 		WillRenew   bool   `json:"will_renew"`
 		ID          string `json:"id"`
 	}
-	resp, err := client.R().
+	reqBuilder := client.R().
 		SetContext(ctx).
 		SetHeader("Authorization", "Bearer "+accessToken).
-		SetHeader("Origin", "https://chatgpt.com").
-		SetHeader("Referer", "https://chatgpt.com/").
 		SetHeader("Accept", "application/json").
 		SetSuccessResult(&result).
-		SetQueryParam("account_id", accountID).
-		Get(chatGPTSubscriptionsURL)
+		SetQueryParam("account_id", accountID)
+	if isOpenAIPrivacyRustBridgeMode() {
+		applyOpenAIPrivacyCodexHeaders(reqBuilder, ctx, accountID)
+	} else {
+		reqBuilder.
+			SetHeader("Origin", "https://chatgpt.com").
+			SetHeader("Referer", "https://chatgpt.com/")
+	}
+	resp, err := reqBuilder.Get(chatGPTSubscriptionsURL)
 	if err != nil {
 		slog.Warn("chatgpt_subscription_request_error", "error", err.Error())
 		return ""

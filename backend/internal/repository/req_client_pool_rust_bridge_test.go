@@ -225,9 +225,12 @@ func TestCreatePrivacyReqClient_BridgeBlocksRedirectsStripsCookieAndResolvesCont
 	}))
 	defer outsideSrv.Close()
 
-	var gotUA, gotCookie, gotOrigin, gotReferer, gotAccept, gotSecFetch string
+	var gotUA, gotOriginator, gotAccountID, gotHeaderOrder, gotCookie, gotOrigin, gotReferer, gotAccept, gotSecFetch string
 	bridgeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotUA = r.Header.Get("User-Agent")
+		gotOriginator = r.Header.Get("Originator")
+		gotAccountID = r.Header.Get("ChatGPT-Account-ID")
+		gotHeaderOrder = r.Header.Get(httpclient.HeaderBridgeHeaderOrder)
 		gotCookie = r.Header.Get("Cookie")
 		gotOrigin = r.Header.Get("Origin")
 		gotReferer = r.Header.Get("Referer")
@@ -253,24 +256,29 @@ func TestCreatePrivacyReqClient_BridgeBlocksRedirectsStripsCookieAndResolvesCont
 	require.NoError(t, err)
 	require.Nil(t, client.GetClient().Jar)
 
-	// 1. Privacy request with Origin/Referer/Accept/sec-fetch/Cookie and NO explicit User-Agent
-	// must strip all browser/cookie headers and inject account Codex persona UA from context.
+	// 1. Privacy request with Origin/Referer/browser Accept/sec-fetch/Cookie and NO explicit User-Agent
+	// must strip all browser/cookie headers and emit complete Codex CLI headers from context.
 	ctx := openai.WithCodexUserAgent(context.Background(), customPersonaUA)
+	ctx = openai.WithCodexChatGPTAccountID(ctx, "acct-ctx-99")
 	resp, err := client.R().
 		SetContext(ctx).
+		SetHeader("Authorization", "Bearer tok-ctx-99").
 		SetHeader("Origin", "https://chatgpt.com").
 		SetHeader("Referer", "https://chatgpt.com/").
-		SetHeader("Accept", "application/json").
+		SetHeader("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8").
 		SetHeader("sec-fetch-mode", "cors").
 		SetHeader("Cookie", "__cf_bm=leaked").
 		Get("https://chatgpt.com/backend-api/accounts/check")
 	require.NoError(t, err)
 	require.True(t, resp.IsSuccessState())
 	require.Equal(t, customPersonaUA, gotUA)
+	require.Equal(t, "codex_cli_rs", gotOriginator)
+	require.Equal(t, "acct-ctx-99", gotAccountID)
+	require.Equal(t, "application/json", gotAccept)
+	require.Equal(t, "authorization,chatgpt-account-id,originator,accept,user-agent", gotHeaderOrder)
 	require.Empty(t, gotCookie)
 	require.Empty(t, gotOrigin)
 	require.Empty(t, gotReferer)
-	require.Empty(t, gotAccept)
 	require.Empty(t, gotSecFetch)
 
 	// 2. Upstream 3xx from bridge must NOT escape via redirect policy.
