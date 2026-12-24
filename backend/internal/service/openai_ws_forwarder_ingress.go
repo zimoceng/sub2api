@@ -670,6 +670,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 					return err
 				}
 			}
+			turnAccount := hooks.resolvedAccount(account)
 			if c != nil && sessionHash != "" {
 				c.Set(openAIWSIngressSessionHashContextKey, sessionHash)
 			}
@@ -683,7 +684,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			if contextWindowBoundary.Changed {
 				if contextWindowBoundary.PreviousResponseIDRemoved {
 					responsesLite := isOpenAIResponsesLiteWebSocketPayload(boundaryPayload)
-					if compatBody, compatChanged, compatErr := normalizeOpenAIResponsesWebSocketCompatibilityBodyWithConfig(s.cfg, boundaryPayload, account, responsesLite); compatErr != nil {
+					if compatBody, compatChanged, compatErr := normalizeOpenAIResponsesWebSocketCompatibilityBodyWithConfig(s.cfg, boundaryPayload, turnAccount, responsesLite); compatErr != nil {
 						return NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket request payload", compatErr)
 					} else if compatChanged {
 						boundaryPayload = compatBody
@@ -700,7 +701,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				history.resize(0)
 				logOpenAIWSModeInfo(
 					"ingress_ws_http_bridge_context_window_changed account_id=%d turn=%d action=reset_bridge_replay_state previous_window_id=%s current_window_id=%s previous_response_id_removed=%v",
-					account.ID,
+					turnAccount.ID,
 					turn,
 					truncateOpenAIWSLogValue(lastBridgeWindowID, openAIWSIDValueMaxLen),
 					truncateOpenAIWSLogValue(contextWindowBoundary.WindowID, openAIWSIDValueMaxLen),
@@ -719,15 +720,15 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			if parent := currentBridgePayload.previousResponseID; parent != "" {
 				resolvedInConnection := parent == bridgeLastResponseID && bridgeReplayInputExists && len(bridgeReplayInput) > 0
 				resolvedBoundAPIKey := turn == 1 &&
-					account != nil &&
-					account.IsOpenAIApiKey() &&
-					!s.isOpenAIWSStoreDisabledInRequestRaw(currentBridgePayload.payloadRaw, account) &&
+					turnAccount != nil &&
+					turnAccount.IsOpenAIApiKey() &&
+					!s.isOpenAIWSStoreDisabledInRequestRaw(currentBridgePayload.payloadRaw, turnAccount) &&
 					stateStore != nil &&
 					func() bool {
 						boundAccountID, getErr := stateStore.GetResponseAccount(ctx, groupID, parent)
-						return getErr == nil && boundAccountID == account.ID
+						return getErr == nil && boundAccountID == turnAccount.ID
 					}()
-				if !resolvedInConnection && !resolvedBoundAPIKey && (account == nil || account.Platform != PlatformGrok) {
+				if !resolvedInConnection && !resolvedBoundAPIKey && (turnAccount == nil || turnAccount.Platform != PlatformGrok) {
 					return NewOpenAIWSClientCloseError(
 						coderws.StatusPolicyViolation,
 						"previous_response_id cannot be resolved on this connection; resend full input without previous_response_id",
@@ -746,7 +747,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			// 避免对即将丢弃的旧 replay 误计 proactive strip / handoff_checkpoint_injected_total。
 			nextBridgePayload, nextReplay, nextFailover, _ := s.stripForeignOpenAIEncryptedContentForWSTurn(
 				ctx,
-				account,
+				turnAccount,
 				currentBridgePayload.payloadRaw,
 				"ingress_ws_http_bridge_proactive_foreign_encrypted_strip",
 				turn,
@@ -842,10 +843,10 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				)
 			}
 			grokCacheIdentity := ""
-			if account.Platform == PlatformGrok {
+			if turnAccount.Platform == PlatformGrok {
 				grokCacheIdentity, err = resolveGrokWSCacheIdentity(
 					c,
-					account,
+					turnAccount,
 					grokCacheSeedPayload,
 					currentBridgePayload.payloadRaw,
 					currentBridgePayload.originalModel,
@@ -862,7 +863,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			result, bridgeErr := s.proxyOpenAIWSHTTPBridgeTurnWithTurnState(
 				ctx,
 				c,
-				account,
+				turnAccount,
 				token,
 				bridgePayloadRaw,
 				bridgePayloadBytes,

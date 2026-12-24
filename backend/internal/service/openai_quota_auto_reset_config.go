@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 )
@@ -56,6 +57,52 @@ func ResolveOpenAIAutoResetCreditConfig(account *Account) OpenAIAutoResetCreditC
 
 func isOpenAIAutoResetCreditAccount(account *Account) bool {
 	return account != nil && account.Platform == PlatformOpenAI && account.Type == AccountTypeOAuth && !account.IsShadow()
+}
+
+// openAIAutoResetHasFreshAvailableCredit reports whether the account's cached
+// automatic reset-credit state freshly confirms at least one usable credit.
+// Shared by quota auto-pause, scheduling-threshold evaluation, and Codex
+// snapshot threshold penetration to maintain a single source of truth.
+func openAIAutoResetHasFreshAvailableCredit(extra map[string]any, now time.Time) bool {
+	state := openAIAutoResetStateFromExtra(extra)
+	return state != nil &&
+		state.Status == OpenAIAutoResetStatusAvailable &&
+		state.AvailableCount > 0 &&
+		!openAIAutoResetStateStale(state, now)
+}
+
+// openAIAutoResetWindowBypassNormalPause reports whether the given OpenAI quota
+// window ("5h" or "7d") has automatic reset credits enabled, is not disabled
+// for that window, and currently has a fresh confirmed available credit.
+// When true, ordinary pause/scheduling thresholds (e.g. 65%/85%) must yield so
+// the account can continue up to the automatic reset-credit consumption threshold.
+func openAIAutoResetWindowBypassNormalPause(account *Account, window string, now time.Time) (float64, bool) {
+	if account == nil {
+		return 0, false
+	}
+	cfg := ResolveOpenAIAutoResetCreditConfig(account)
+	if !cfg.Enabled {
+		return 0, false
+	}
+	var threshold float64
+	switch window {
+	case "5h":
+		if cfg.Disabled5h {
+			return 0, false
+		}
+		threshold = cfg.Threshold5h
+	case "7d":
+		if cfg.Disabled7d {
+			return 0, false
+		}
+		threshold = cfg.Threshold7d
+	default:
+		return 0, false
+	}
+	if !openAIAutoResetHasFreshAvailableCredit(account.Extra, now) {
+		return 0, false
+	}
+	return threshold, true
 }
 
 // normalizeOpenAIAutoResetCreditExtra 校验管理请求中的配置并剥离服务运行态。

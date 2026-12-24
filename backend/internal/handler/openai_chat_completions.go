@@ -231,6 +231,9 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 					respondCompositePoolAttemptPolicyFailure(c, lastPolicyFailure, func(cc *gin.Context, status int, code, message string) {
 						h.handleStreamingAwareError(cc, status, code, message, streamStarted)
 					})
+				} else if waitRecheckCount > 0 || profitVetoCount > 0 {
+					markOpsRoutingCapacityLimited(c)
+					h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", "No available accounts", streamStarted)
 				} else {
 					h.handleStreamingAwareError(c, http.StatusBadGateway, "api_error", "Upstream request failed", streamStarted)
 				}
@@ -322,6 +325,9 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 		}
 		if slotResult != openAISlotAcquireOK {
 			return
+		}
+		if selection.Account != nil {
+			account = selection.Account
 		}
 
 		service.SetOpsLatencyMs(c, service.OpsRoutingLatencyMsKey, time.Since(routingStart).Milliseconds())

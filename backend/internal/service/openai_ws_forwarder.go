@@ -267,7 +267,20 @@ type OpenAIWSIngressHooks struct {
 	// MapRequestModel resolves the current turn's client model to the model
 	// that must be written into the upstream response.create frame.
 	MapRequestModel func(turn int, originalModel string) (string, error)
-	AfterTurn       func(turn int, result *OpenAIForwardResult, turnErr error)
+	// CurrentAccount returns the latest refreshed account snapshot for the
+	// current turn (e.g. after BeforeTurn re-reads the account from DB).
+	// Optional; when nil or returning nil, ingress paths fall back to the initial account.
+	CurrentAccount func() *Account
+	AfterTurn      func(turn int, result *OpenAIForwardResult, turnErr error)
+}
+
+func (h *OpenAIWSIngressHooks) resolvedAccount(fallback *Account) *Account {
+	if h != nil && h.CurrentAccount != nil {
+		if latest := h.CurrentAccount(); latest != nil {
+			return latest
+		}
+	}
+	return fallback
 }
 
 func (s *OpenAIGatewayService) getOpenAIWSConnPool() *openAIWSConnPool {

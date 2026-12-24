@@ -70,6 +70,9 @@ func (h *OpenAIGatewayHandler) GrokRealtime(c *gin.Context) {
 	var token string
 	var upstream *service.GrokRealtimeUpstream
 	var candidateSeen bool
+	var upstreamFailed bool
+	waitRecheckCount := 0
+	profitVetoCount := 0
 	for attempts := 0; attempts < 4; attempts++ {
 		// Realtime's voice model is not a text-model capability. Passing a
 		// concrete text model here would reject accounts mapped only to an
@@ -94,12 +97,21 @@ func (h *OpenAIGatewayHandler) GrokRealtime(c *gin.Context) {
 			if slotStatus == openAISlotAcquireFailed {
 				return
 			}
+			if slotStatus == openAISlotAcquireAccountIneligible {
+				waitRecheckCount++
+			} else if slotStatus == openAISlotAcquireProfitVetoed {
+				profitVetoCount++
+			}
 			failed[account.ID] = struct{}{}
 			continue
+		}
+		if candidate.Account != nil {
+			account = candidate.Account
 		}
 		var credErr error
 		token, _, credErr = h.gatewayService.GetRequestCredential(c.Request.Context(), c, account)
 		if credErr != nil {
+			upstreamFailed = true
 			release()
 			release = nil
 			failed[account.ID] = struct{}{}
@@ -109,6 +121,7 @@ func (h *OpenAIGatewayHandler) GrokRealtime(c *gin.Context) {
 		candidateUpstream, openErr := h.gatewayService.OpenGrokRealtime(probeCtx, account, token, model)
 		cancelProbe()
 		if openErr != nil {
+			upstreamFailed = true
 			reqLog.Warn("grok_realtime.pre_accept_failed", zap.Int64("account_id", account.ID), zap.Error(openErr))
 			statusCode := http.StatusBadGateway
 			var dialErr *service.GrokRealtimeDialError
@@ -125,7 +138,8 @@ func (h *OpenAIGatewayHandler) GrokRealtime(c *gin.Context) {
 		break
 	}
 	if selection == nil || selection.Account == nil || release == nil || upstream == nil {
-		if !candidateSeen {
+		if !candidateSeen || (!upstreamFailed && (waitRecheckCount > 0 || profitVetoCount > 0)) {
+			markOpsRoutingCapacityLimited(c)
 			h.errorResponse(c, http.StatusServiceUnavailable, "api_error", "No available Grok accounts")
 		} else {
 			h.errorResponse(c, http.StatusBadGateway, "upstream_error", "Grok realtime upstream unavailable")
@@ -252,6 +266,8 @@ func (h *OpenAIGatewayHandler) GrokVoice(c *gin.Context, endpoint string) {
 
 	failed := map[int64]struct{}{}
 	var last *service.UpstreamFailoverError
+	waitRecheckCount := 0
+	profitVetoCount := 0
 	reqLog := requestLogger(c, "handler.openai_gateway.grok_voice", zap.String("endpoint", endpoint))
 	selectionModel := "grok-4.5"
 
@@ -274,6 +290,7 @@ func (h *OpenAIGatewayHandler) GrokVoice(c *gin.Context, endpoint string) {
 			if last != nil {
 				h.handleFailoverExhausted(c, last, false)
 			} else {
+				markOpsRoutingCapacityLimited(c)
 				h.errorResponse(c, http.StatusServiceUnavailable, "api_error", "No available Grok accounts")
 			}
 			return
@@ -284,18 +301,26 @@ func (h *OpenAIGatewayHandler) GrokVoice(c *gin.Context, endpoint string) {
 		}
 		var started bool
 		release, status := h.acquireResponsesAccountSlot(c, apiKey.GroupID, "", selection, false, &started, reqLog)
-		if status == openAISlotAcquireProfitVetoed || status == openAISlotAcquireAccountIneligible {
+		if status == openAISlotAcquireProfitVetoed {
+			profitVetoCount++
+			failed[account.ID] = struct{}{}
+			continue
+		}
+		if status == openAISlotAcquireAccountIneligible {
+			waitRecheckCount++
 			failed[account.ID] = struct{}{}
 			continue
 		}
 		if status != openAISlotAcquireOK {
-			// Failed already wrote error response (or transient reject).
-			if status == openAISlotAcquireFailed && len(failed) == 0 {
-				// Slot path wrote the response; stop.
+			// Failed already wrote error response; stop immediately instead of writing a second response.
+			if status == openAISlotAcquireFailed {
 				return
 			}
 			failed[account.ID] = struct{}{}
 			continue
+		}
+		if selection.Account != nil {
+			account = selection.Account
 		}
 		result, forwardErr := func() (*service.OpenAIForwardResult, error) {
 			defer release()
@@ -316,7 +341,12 @@ func (h *OpenAIGatewayHandler) GrokVoice(c *gin.Context, endpoint string) {
 	}
 	if last != nil {
 		h.handleFailoverExhausted(c, last, false)
+		return
 	}
+	_ = waitRecheckCount
+	_ = profitVetoCount
+	markOpsRoutingCapacityLimited(c)
+	h.errorResponse(c, http.StatusServiceUnavailable, "api_error", "No available Grok accounts")
 }
 
 // recordGrokVoiceUsage bills TTS/STT/realtime via group audio prices when AudioUsage is set.

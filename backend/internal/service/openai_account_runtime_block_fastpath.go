@@ -348,6 +348,31 @@ func (s *OpenAIGatewayService) BlockAccountScheduling(account *Account, until ti
 	_, _ = s.blockAccountSchedulingLocked(account, until, reason)
 }
 
+func (s *OpenAIGatewayService) blockAccountSchedulingWithGen(account *Account, until time.Time, reason string) (uint64, bool) {
+	if s == nil || !isOpenAIAccount(account) {
+		return 0, false
+	}
+	mu := s.openAIAccountRuntimeBlockLock(account.ID)
+	mu.Lock()
+	defer mu.Unlock()
+	return s.blockAccountSchedulingLocked(account, until, reason)
+}
+
+func (s *OpenAIGatewayService) clearAccountSchedulingBlockIfGeneration(accountID int64, expectedGen uint64) {
+	if s == nil || accountID <= 0 || expectedGen == 0 {
+		return
+	}
+	mu := s.openAIAccountRuntimeBlockLock(accountID)
+	mu.Lock()
+	defer mu.Unlock()
+	if current, ok := s.openaiAccountRuntimeBlockGeneration.Load(accountID); ok {
+		if gen, ok := current.(uint64); ok && gen == expectedGen {
+			s.openaiAccountRuntimeBlockUntil.Delete(accountID)
+			s.openaiAccountRuntimeBlockGeneration.Store(accountID, s.openaiAccountRuntimeBlockSequence.Add(1))
+		}
+	}
+}
+
 func (s *OpenAIGatewayService) openAIAccountRuntimeBlockLock(accountID int64) *sync.Mutex {
 	actual, _ := s.openaiAccountRuntimeBlockLocks.LoadOrStore(accountID, &sync.Mutex{})
 	mu, ok := actual.(*sync.Mutex)
@@ -403,6 +428,12 @@ func (s *OpenAIGatewayService) ClearAccountSchedulingBlock(accountID int64) {
 	s.openaiAccountRuntimeBlockUntil.Delete(accountID)
 	s.openaiOAuth429RetryStartedAt.Delete(accountID)
 	s.openaiAccountRuntimeBlockGeneration.Store(accountID, s.openaiAccountRuntimeBlockSequence.Add(1))
+}
+
+// IsOpenAIAccountRuntimeBlocked reports whether the account currently holds an
+// active in-memory runtime scheduling block (0-I/O fast check).
+func (s *OpenAIGatewayService) IsOpenAIAccountRuntimeBlocked(account *Account) bool {
+	return s.isOpenAIAccountRuntimeBlocked(account)
 }
 
 func (s *OpenAIGatewayService) isOpenAIAccountRuntimeBlocked(account *Account) bool {

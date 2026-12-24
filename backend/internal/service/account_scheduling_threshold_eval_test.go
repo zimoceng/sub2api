@@ -3,6 +3,7 @@
 package service
 
 import (
+	"math"
 	"testing"
 	"time"
 
@@ -788,5 +789,109 @@ func TestEvaluateAccountSchedulingThreshold_OpenAIPerWindowAutoPauseThresholds(t
 		require.Equal(t, "7d", decision.Window)
 		require.Equal(t, 65, decision.ThresholdPercent)
 		require.Equal(t, 68.0, decision.UsedPercent)
+	})
+
+	t.Run("M-1 invalid >100 threshold falls back to global threshold instead of disabling protection", func(t *testing.T) {
+		t.Parallel()
+		require.Equal(t, 0.0, normalizeOpenAIAutoPauseThresholdRatio(101))
+		require.Equal(t, 0.0, normalizeOpenAIAutoPauseThresholdRatio(150))
+		require.Equal(t, 0.0, normalizeOpenAIAutoPauseThresholdRatio(-10))
+		require.Equal(t, 0.0, normalizeOpenAIAutoPauseThresholdRatio(0))
+		require.Equal(t, 0.0, normalizeOpenAIAutoPauseThresholdRatio(math.NaN()))
+		require.Equal(t, 0.0, normalizeOpenAIAutoPauseThresholdRatio(math.Inf(1)))
+		require.Equal(t, 1.0, normalizeOpenAIAutoPauseThresholdRatio(100))
+		require.Equal(t, 0.996, normalizeOpenAIAutoPauseThresholdRatio(0.996))
+
+		acc := makeAccount(map[string]any{
+			"auto_pause_5h_threshold": 150,
+			"codex_5h_used_percent":   66.0,
+			"codex_7d_used_percent":   20.0,
+		})
+		decision := EvaluateAccountSchedulingThreshold(acc, globalThresholds, now)
+		require.True(t, decision.ShouldPause, ">100 invalid override must fall back to global 65")
+		require.Equal(t, "5h", decision.Window)
+		require.Equal(t, 65, decision.ThresholdPercent)
+	})
+
+	t.Run("M-1 0.996 ratio clamps to 99 instead of rounding to 100 and disabling protection", func(t *testing.T) {
+		t.Parallel()
+		acc := makeAccount(map[string]any{
+			"auto_pause_5h_threshold": 0.996,
+			"codex_5h_used_percent":   99.0,
+			"codex_7d_used_percent":   10.0,
+		})
+		decision := EvaluateAccountSchedulingThreshold(acc, globalThresholds, now)
+		require.True(t, decision.ShouldPause, "0.996 must clamp to 99 and still enforce pause")
+		require.Equal(t, "5h", decision.Window)
+		require.Equal(t, 99, decision.ThresholdPercent)
+	})
+
+	t.Run("H-1 auto_reset_credit with fresh available credit bypasses ordinary 65% lock on active windows", func(t *testing.T) {
+		t.Parallel()
+		freshState := map[string]any{
+			"status":          OpenAIAutoResetStatusAvailable,
+			"available_count": 2,
+			"checked_at":      now.Add(-time.Minute).Format(time.RFC3339),
+		}
+		acc := makeAccount(map[string]any{
+			"auto_pause_5h_threshold":                0.65,
+			"auto_pause_7d_threshold":                0.85,
+			OpenAIAutoResetCreditEnabledExtraKey:     true,
+			OpenAIAutoResetCredit5hThresholdExtraKey: 0.90,
+			OpenAIAutoResetCredit7dThresholdExtraKey: 0.95,
+			OpenAIAutoResetCreditStateExtraKey:       freshState,
+			"codex_5h_used_percent":                  70.0,
+			"codex_7d_used_percent":                  88.0,
+		})
+		decision := EvaluateAccountSchedulingThreshold(acc, globalThresholds, now)
+		require.False(t, decision.ShouldPause, "fresh reset credits must prevent ordinary 65%/85% scheduling lock")
+
+		// Window disabled in auto_reset_credit still enforces ordinary threshold.
+		acc5hDisabled := makeAccount(map[string]any{
+			"auto_pause_5h_threshold":                0.65,
+			"auto_pause_7d_threshold":                0.85,
+			OpenAIAutoResetCreditEnabledExtraKey:     true,
+			OpenAIAutoResetCredit5hDisabledExtraKey:  true,
+			OpenAIAutoResetCredit7dThresholdExtraKey: 0.95,
+			OpenAIAutoResetCreditStateExtraKey:       freshState,
+			"codex_5h_used_percent":                  70.0,
+			"codex_7d_used_percent":                  88.0,
+		})
+		decision5h := EvaluateAccountSchedulingThreshold(acc5hDisabled, globalThresholds, now)
+		require.True(t, decision5h.ShouldPause, "5h disabled for auto-reset must keep ordinary 65% pause")
+		require.Equal(t, "5h", decision5h.Window)
+		require.Equal(t, 65, decision5h.ThresholdPercent)
+
+		// Stale credit state must fall back to ordinary 65% pause.
+		accStale := makeAccount(map[string]any{
+			"auto_pause_5h_threshold":                0.65,
+			OpenAIAutoResetCreditEnabledExtraKey:     true,
+			OpenAIAutoResetCredit5hThresholdExtraKey: 0.90,
+			OpenAIAutoResetCreditStateExtraKey: map[string]any{
+				"status":          OpenAIAutoResetStatusAvailable,
+				"available_count": 2,
+				"checked_at":      now.Add(-2 * time.Hour).Format(time.RFC3339),
+			},
+			"codex_5h_used_percent": 70.0,
+		})
+		decisionStale := EvaluateAccountSchedulingThreshold(accStale, globalThresholds, now)
+		require.True(t, decisionStale.ShouldPause, "stale credit state must not bypass ordinary threshold")
+		require.Equal(t, "5h", decisionStale.Window)
+
+		// Exhausted credit (no_credit) must fall back to ordinary 65% pause.
+		accNoCredit := makeAccount(map[string]any{
+			"auto_pause_5h_threshold":                0.65,
+			OpenAIAutoResetCreditEnabledExtraKey:     true,
+			OpenAIAutoResetCredit5hThresholdExtraKey: 0.90,
+			OpenAIAutoResetCreditStateExtraKey: map[string]any{
+				"status":          OpenAIAutoResetStatusNoCredit,
+				"available_count": 0,
+				"checked_at":      now.Add(-time.Minute).Format(time.RFC3339),
+			},
+			"codex_5h_used_percent": 70.0,
+		})
+		decisionNoCredit := EvaluateAccountSchedulingThreshold(accNoCredit, globalThresholds, now)
+		require.True(t, decisionNoCredit.ShouldPause, "no_credit state must enforce ordinary threshold")
+		require.Equal(t, "5h", decisionNoCredit.Window)
 	})
 }

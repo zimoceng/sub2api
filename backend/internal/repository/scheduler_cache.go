@@ -1653,7 +1653,9 @@ func filterSchedulerCredentials(credentials map[string]any) map[string]any {
 		// OpenAI OAuth video_read 候选过滤按 SupportsOpenAIEndpointCapability 校验
 		// GetChatGPTAccountID() 非空；缺失 chatgpt_account_id 会导致快照态下全部直连
 		// OAuth 账号在选号阶段被判 capability_mismatch，表现为 /v1/files 成功但 /v1/responses 503。
-		"chatgpt_account_id",
+		// 同时保留 openAICodexSnapshotIdentityTrusted 所需的非敏感身份键（仍严格剥离 token/secret/password），
+		// 确保 Redis 投影态与 DB 态对快照身份冲突的判定完全一致。
+		"chatgpt_account_id", "email", "workspace_id", "chatgpt_workspace_id", "organization_id", "org_id",
 		// OpenAI 端点能力集必须进投影：候选过滤按 SupportsOpenAIEndpointCapability 判
 		// capability_mismatch，而 Seedance 分支直接读该键、不走「未配置即放行」。
 		// 裁掉后 Seedance 账号在选号阶段必然被剔除，表现为 /v1/models 能列出模型、
@@ -1757,6 +1759,15 @@ func filterSchedulerExtra(extra map[string]any) map[string]any {
 		"codex_5h_reset_after_seconds",
 		"codex_7d_reset_after_seconds",
 		"codex_usage_updated_at",
+		// openAICodexSnapshotIdentityTrusted 所需的非敏感身份键，保持投影态与 DB 态身份冲突检测一致。
+		"email",
+		"email_address",
+		"chatgpt_account_id",
+		"account_id",
+		"workspace_id",
+		"chatgpt_workspace_id",
+		"organization_id",
+		"org_id",
 		"auto_pause_5h_threshold",
 		"auto_pause_7d_threshold",
 		"auto_pause_5h_disabled",

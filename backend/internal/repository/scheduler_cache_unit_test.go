@@ -543,6 +543,54 @@ func TestSchedulerMetadataAccount_OpenAIPerWindowThresholdRoundTripMatchesDB(t *
 	require.Equal(t, 85, decision.ThresholdPercent)
 }
 
+func TestSchedulerMetadataAccount_OpenAIIdentityConflictMatchesDBAndStripsSecrets(t *testing.T) {
+	now := time.Date(2026, 6, 13, 8, 50, 0, 0, time.UTC)
+	account := service.Account{
+		ID:          8901,
+		Platform:    service.PlatformOpenAI,
+		Type:        service.AccountTypeOAuth,
+		Status:      service.StatusActive,
+		Schedulable: true,
+		Credentials: map[string]any{
+			"email":                "owner-a@example.com",
+			"chatgpt_account_id":   "acct-a",
+			"workspace_id":         "org-a",
+			"chatgpt_workspace_id": "org-a",
+			"access_token":         "secret-access-token",
+			"refresh_token":        "secret-refresh-token",
+			"password":             "secret-password",
+		},
+		Extra: map[string]any{
+			"email":                 "owner-b@example.com",
+			"workspace_id":          "org-b",
+			"codex_usage_updated_at": now.Add(-time.Minute).Format(time.RFC3339),
+			"codex_7d_used_percent": 100.0,
+			"codex_7d_reset_at":     now.Add(7 * 24 * time.Hour).Format(time.RFC3339),
+		},
+	}
+
+	_, metaPayload, err := marshalSchedulerCacheAccount(account)
+	require.NoError(t, err)
+	var projected service.Account
+	require.NoError(t, json.Unmarshal(metaPayload, &projected))
+
+	// Identity keys must survive projection so mismatch check matches DB behavior.
+	require.Equal(t, "owner-a@example.com", projected.Credentials["email"])
+	require.Equal(t, "acct-a", projected.Credentials["chatgpt_account_id"])
+	require.Equal(t, "org-a", projected.Credentials["workspace_id"])
+	require.Equal(t, "owner-b@example.com", projected.Extra["email"])
+	require.Equal(t, "org-b", projected.Extra["workspace_id"])
+
+	// Secrets must remain strictly stripped.
+	require.NotContains(t, projected.Credentials, "access_token")
+	require.NotContains(t, projected.Credentials, "refresh_token")
+	require.NotContains(t, projected.Credentials, "password")
+
+	// Conflicting identity must NOT falsely trigger threshold lock on projected account.
+	decision := service.EvaluateAccountSchedulingThreshold(&projected, map[string]int{service.PlatformOpenAI: 65}, now)
+	require.False(t, decision.ShouldPause)
+}
+
 // 候选过滤读的是 Redis 元数据投影；自动用卡的开关、阈值和卡状态缺失时，
 // 卡可用的 OpenAI 号会在暂停阈值处被一刀切停调，放行到用卡阈值的逻辑永远不生效。
 func TestSchedulerMetadataPayload_KeepsOpenAIAutoResetCreditFields(t *testing.T) {

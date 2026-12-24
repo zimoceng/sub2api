@@ -655,8 +655,7 @@ func shouldAutoPauseOpenAIAccountByQuota(ctx context.Context, account *Account) 
 			return true, openAIQuotaAutoPauseDecision{window: "7d", threshold: pause7d, utilization: utilization7d}
 		}
 		if pauseReached5h || pauseReached7d {
-			state := openAIAutoResetStateFromExtra(account.Extra)
-			if state != nil && state.Status == OpenAIAutoResetStatusAvailable && state.AvailableCount > 0 && !openAIAutoResetStateStale(state, now) {
+			if openAIAutoResetHasFreshAvailableCredit(account.Extra, now) {
 				return false, openAIQuotaAutoPauseDecision{}
 			}
 			notifyOpenAIAutoResetFromScheduler(account.ID)
@@ -725,12 +724,13 @@ func resolveAccountExtraBool(extra map[string]any, key string) bool {
 // normalizeOpenAIAutoPauseThresholdRatio normalizes an OpenAI per-window quota
 // threshold value into a [0, 1] ratio. Values in (0, 1] are treated as ratios
 // (e.g. 0.65 -> 0.65) and values in (1, 100] are treated as percentages
-// (e.g. 65 -> 0.65). Non-positive, NaN, or Inf values return 0.
+// (e.g. 65 -> 0.65). Non-positive, >100, NaN, or Inf values return 0 so callers
+// fall back to defaults instead of silently disabling protection.
 func normalizeOpenAIAutoPauseThresholdRatio(raw float64) float64 {
-	if math.IsNaN(raw) || math.IsInf(raw, 0) || raw <= 0 {
+	if math.IsNaN(raw) || math.IsInf(raw, 0) || raw <= 0 || raw > 100 {
 		return 0
 	}
-	if raw > 1 && raw <= 100 {
+	if raw > 1 {
 		return clamp01(raw / 100.0)
 	}
 	return clamp01(raw)
@@ -1829,17 +1829,36 @@ func (s *OpenAIGatewayService) resolveFreshSchedulableOpenAIAccountBeforeProfit(
 	return fresh
 }
 
-// parentAccountLookup 返回供 parentHealthyForShadow 使用的母账号解析闭包:经 accountRepo
-// 按 ID 取当前 Account(repo 为空时 fail-closed 返回 nil)。统一调度/粘连各路径的母账号解析,
-// 取代各调用点重复内联的同一闭包(历史上 recheck 等路径还漏写过 accountRepo==nil 守卫)。
+// parentAccountLookup 返回供 parentHealthyForShadow 使用的母账号解析闭包：优先经 accountRepo
+// 按 ID 取当前 Account，遇到瞬时 DB 报错时回退 schedulerSnapshot 避免健康影子被误判为
+// shadow_parent_unhealthy（明确 NotFound 或 ctx 已取消时保持 fail-closed 返回 nil）。
 // L2 候选循环改用带 per-pass 缓存的 parentLookupL2,不走此方法。
 func (s *OpenAIGatewayService) parentAccountLookup(ctx context.Context) func(int64) *Account {
 	return func(id int64) *Account {
-		if s.accountRepo == nil {
+		if s == nil || id <= 0 {
 			return nil
 		}
-		a, _ := s.accountRepo.GetByID(ctx, id)
-		return a
+		if ctx != nil && ctx.Err() != nil {
+			return nil
+		}
+		if s.accountRepo != nil {
+			a, err := s.accountRepo.GetByID(ctx, id)
+			if err == nil && a != nil {
+				return a
+			}
+			if errors.Is(err, ErrAccountNotFound) {
+				return nil
+			}
+			if ctx != nil && ctx.Err() != nil {
+				return nil
+			}
+		}
+		if s.schedulerSnapshot != nil {
+			if cached, err := s.schedulerSnapshot.GetAccount(ctx, id); err == nil && cached != nil {
+				return cached
+			}
+		}
+		return nil
 	}
 }
 
@@ -1995,6 +2014,9 @@ func (s *OpenAIGatewayService) RecheckOpenAIAccountSchedulableLatest(ctx context
 	if selected == nil {
 		return nil, false, "account_nil"
 	}
+	if ctx != nil && ctx.Err() != nil {
+		return nil, false, "context_canceled"
+	}
 	if s == nil {
 		if !selected.IsSchedulable() {
 			return nil, false, "not_schedulable"
@@ -2009,6 +2031,9 @@ func (s *OpenAIGatewayService) RecheckOpenAIAccountSchedulableLatest(ctx context
 	if s.accountRepo != nil && selected.ID > 0 {
 		fresh, err := s.accountRepo.GetByID(ctx, selected.ID)
 		if err != nil {
+			if (ctx != nil && ctx.Err() != nil) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return nil, false, "context_canceled"
+			}
 			if errors.Is(err, ErrAccountNotFound) {
 				return nil, false, "account_not_found"
 			}

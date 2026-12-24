@@ -197,7 +197,6 @@ func (s *RateLimitService) ApplyAccountSchedulingThreshold(ctx context.Context, 
 
 	account.TempUnschedulableUntil = cloneTimePtr(decision.Until)
 	account.TempUnschedulableReason = reason
-	s.notifyAccountSchedulingBlocked(account, *decision.Until, "account_scheduling_threshold")
 
 	if err := s.accountRepo.SetTempUnschedulable(ctx, account.ID, *decision.Until, reason); err != nil {
 		slog.Warn("account_scheduling_threshold_set_temp_unsched_failed",
@@ -209,11 +208,25 @@ func (s *RateLimitService) ApplyAccountSchedulingThreshold(ctx context.Context, 
 			"used_percent", decision.UsedPercent,
 			"until", decision.Until.UTC(),
 			"error", err)
-	} else if s.tempUnschedCache != nil {
-		if state := tempUnschedStateFromStoredReason(reason, decision.Until.Unix()); state != nil {
-			if err := s.tempUnschedCache.SetTempUnsched(ctx, account.ID, state); err != nil {
-				slog.Warn("account_scheduling_threshold_cache_set_failed", "account_id", account.ID, "error", err)
+	} else {
+		if s.tempUnschedCache != nil {
+			if state := tempUnschedStateFromStoredReason(reason, decision.Until.Unix()); state != nil {
+				if err := s.tempUnschedCache.SetTempUnsched(ctx, account.ID, state); err != nil {
+					slog.Warn("account_scheduling_threshold_cache_set_failed", "account_id", account.ID, "error", err)
+				}
 			}
+		}
+		// Only hold a short in-memory bridge block (<=10s) to cover Redis
+		// outbox/snapshot propagation after PG persistence; once synced, standard
+		// IsSchedulable()/TempUnschedulableUntil enforces the real pause without
+		// risking a multi-day in-memory ghost lock across admin overrides.
+		realNow := time.Now()
+		bridgeUntil := realNow.Add(openAICodexThresholdBridgeBlockDuration)
+		if decision.Until.After(realNow) && decision.Until.Before(bridgeUntil) {
+			bridgeUntil = *decision.Until
+		}
+		if bridgeUntil.After(realNow) {
+			s.notifyAccountSchedulingBlocked(account, bridgeUntil, "account_scheduling_threshold")
 		}
 	}
 

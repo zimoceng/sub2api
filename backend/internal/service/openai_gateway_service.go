@@ -430,20 +430,25 @@ type openAIWSRetryMetrics struct {
 const (
 	// codexSnapshotSpikeDeltaPercent: 5h/7d 水位相对上次落盘值向上跳变 >= 5% 时穿透 30s 节流立即落盘。
 	codexSnapshotSpikeDeltaPercent = 5.0
-	// codexSnapshotResetDropPercent: 5h/7d 水位相对上次落盘值大幅回落 >= 20%（如窗口重置归零）时穿透节流立即落盘。
+	// codexSnapshotResetDropPercent: 5h/7d 水位相对上次落盘值大幅回落 >= 20%（且确认窗口重置）时穿透节流立即落盘。
 	codexSnapshotResetDropPercent = 20.0
-	// codexSnapshotFallback5hPercent / codexSnapshotFallback7dPercent: 无法解析账号/平台阈值时的保守兜底水位。
-	codexSnapshotFallback5hPercent = 65.0
-	codexSnapshotFallback7dPercent = 85.0
+	// codexSnapshotWindowResetAdvanceMin: 判定新快照属于下一重置周期所需的 resetAt 最小前移量，
+	// 用于吸收上下游时钟/取整抖动并拦截同窗口迟到低水位响应。
+	codexSnapshotWindowResetAdvanceMin = time.Minute
+	// openAICodexThresholdBridgeBlockDuration: UpdateExtra 落盘前/PG SetTempUnschedulable 落盘后
+	// 仅使用短周期内存桥接锁封堵并发穿透窗口，绝不写入数小时/数天的长周期内存锁。
+	openAICodexThresholdBridgeBlockDuration = 10 * time.Second
 )
 
 type codexSnapshotMetrics struct {
-	used5h   float64
-	has5h    bool
-	used7d   float64
-	has7d    bool
-	thresh5h float64 // effective 5h threshold in 0..100 (<=0 or >=100 means disabled)
-	thresh7d float64 // effective 7d threshold in 0..100 (<=0 or >=100 means disabled)
+	used5h    float64
+	has5h     bool
+	resetAt5h time.Time
+	used7d    float64
+	has7d     bool
+	resetAt7d time.Time
+	thresh5h  float64 // effective 5h threshold in (0, 100]; <=0 means disabled
+	thresh7d  float64 // effective 7d threshold in (0, 100]; <=0 means disabled
 }
 
 type codexSnapshotPersistJob struct {
@@ -454,6 +459,7 @@ type codexSnapshotPersistJob struct {
 	metrics           codexSnapshotMetrics
 	now               time.Time
 	thresholdBreached bool
+	bridgeBlockGen    uint64
 }
 
 type codexSnapshotThrottleEntry struct {
@@ -461,24 +467,30 @@ type codexSnapshotThrottleEntry struct {
 	lastPersistTime time.Time
 	hasLast5h       bool
 	last5h          float64
+	lastResetAt5h   time.Time
 	hasLast7d       bool
 	last7d          float64
+	lastResetAt7d   time.Time
 
-	inFlight      bool
-	inFlightAt    time.Time
-	hasInFlight5h bool
-	inFlight5h    float64
-	hasInFlight7d bool
-	inFlight7d    float64
+	inFlight          bool
+	inFlightAt        time.Time
+	hasInFlight5h     bool
+	inFlight5h        float64
+	inFlightResetAt5h time.Time
+	hasInFlight7d     bool
+	inFlight7d        float64
+	inFlightResetAt7d time.Time
 
 	pending *codexSnapshotPersistJob
 }
 
 type accountWriteThrottle struct {
-	minInterval time.Duration
-	mu          sync.Mutex
-	lastByID    map[int64]time.Time
-	codexByID   map[int64]*codexSnapshotThrottleEntry
+	minInterval      time.Duration
+	mu               sync.Mutex
+	lastByID         map[int64]time.Time
+	codexByID        map[int64]*codexSnapshotThrottleEntry
+	lastEvictAt      time.Time
+	lastCodexEvictAt time.Time
 }
 
 func newAccountWriteThrottle(minInterval time.Duration) *accountWriteThrottle {
@@ -487,6 +499,13 @@ func newAccountWriteThrottle(minInterval time.Duration) *accountWriteThrottle {
 		lastByID:    make(map[int64]time.Time),
 		codexByID:   make(map[int64]*codexSnapshotThrottleEntry),
 	}
+}
+
+func (t *accountWriteThrottle) evictMinInterval() time.Duration {
+	if t != nil && t.minInterval > 30*time.Second {
+		return t.minInterval
+	}
+	return 30 * time.Second
 }
 
 func (t *accountWriteThrottle) Allow(id int64, now time.Time) bool {
@@ -502,7 +521,8 @@ func (t *accountWriteThrottle) Allow(id int64, now time.Time) bool {
 	}
 	t.lastByID[id] = now
 
-	if len(t.lastByID) > 4096 {
+	if len(t.lastByID) > 4096 && (t.lastEvictAt.IsZero() || now.Sub(t.lastEvictAt) >= t.evictMinInterval()) {
+		t.lastEvictAt = now
 		cutoff := now.Add(-4 * t.minInterval)
 		for accountID, writtenAt := range t.lastByID {
 			if writtenAt.Before(cutoff) {
@@ -514,23 +534,77 @@ func (t *accountWriteThrottle) Allow(id int64, now time.Time) bool {
 	return true
 }
 
-func windowShouldBypassCodexThrottle(hasCur bool, cur float64, hasBase bool, base float64, thresh float64) bool {
+// codexWindowIsRealReset reports whether a >=20% utilization drop indicates a
+// genuine window rollover rather than an out-of-order lower-watermark response
+// from the same window.
+func codexWindowIsRealReset(curResetAt, baseResetAt time.Time) bool {
+	if curResetAt.IsZero() && baseResetAt.IsZero() {
+		return true
+	}
+	if !curResetAt.IsZero() && !baseResetAt.IsZero() {
+		return curResetAt.Sub(baseResetAt) > codexSnapshotWindowResetAdvanceMin
+	}
+	return false
+}
+
+// codexWindowShouldAdvance reports whether an incoming reading for one window
+// (5h or 7d) should replace the baseline/pending reading for that same window.
+// Within the same window it strictly preserves the monotonic high watermark;
+// across a genuine window rollover (resetAt advanced by >1m) it accepts the new
+// window even when utilization dropped.
+func codexWindowShouldAdvance(
+	curHas bool, curUsed float64, curResetAt time.Time,
+	baseHas bool, baseUsed float64, baseResetAt time.Time,
+) bool {
+	if !curHas {
+		return false
+	}
+	if !baseHas {
+		return true
+	}
+	if !curResetAt.IsZero() && !baseResetAt.IsZero() {
+		if curResetAt.Sub(baseResetAt) > codexSnapshotWindowResetAdvanceMin {
+			return true
+		}
+		if baseResetAt.Sub(curResetAt) > codexSnapshotWindowResetAdvanceMin {
+			return false
+		}
+		return curUsed >= baseUsed
+	}
+	if curUsed >= baseUsed {
+		return true
+	}
+	if curResetAt.IsZero() && baseResetAt.IsZero() && baseUsed-curUsed >= codexSnapshotResetDropPercent {
+		return true
+	}
+	return false
+}
+
+func windowShouldBypassCodexThrottle(
+	hasCur bool, cur float64, curResetAt time.Time,
+	hasBase bool, base float64, baseResetAt time.Time,
+	thresh float64,
+) bool {
 	if !hasCur {
 		return false
 	}
 	if !hasBase {
 		return true
 	}
+	// 迟到的旧周期响应绝不穿透节流
+	if !curResetAt.IsZero() && !baseResetAt.IsZero() && baseResetAt.Sub(curResetAt) > codexSnapshotWindowResetAdvanceMin {
+		return false
+	}
 	// 向上陡增 >= 5% 立即穿透
 	if cur-base >= codexSnapshotSpikeDeltaPercent {
 		return true
 	}
-	// 向下大幅回落 >= 20%（如窗口重置归零）立即穿透
-	if base-cur >= codexSnapshotResetDropPercent {
+	// 向下大幅回落 >= 20%：仅在新 resetAt 明确晚于基准 resetAt（>1m）或两者均无有效 resetAt 时判定为真实窗口重置
+	if base-cur >= codexSnapshotResetDropPercent && codexWindowIsRealReset(curResetAt, baseResetAt) {
 		return true
 	}
 	// 越过有效阈值，或处于高危区继续攀升时立即穿透；同水位不重复穿透
-	if thresh > 0 && thresh < 100 && cur >= thresh && (base < thresh || cur > base) {
+	if thresh > 0 && thresh <= 100 && cur >= thresh && (base < thresh || cur > base) {
 		return true
 	}
 	return false
@@ -543,8 +617,10 @@ func codexSnapshotShouldPersist(
 	baseTime time.Time,
 	hasBase5h bool,
 	base5h float64,
+	baseResetAt5h time.Time,
 	hasBase7d bool,
 	base7d float64,
+	baseResetAt7d time.Time,
 	metrics codexSnapshotMetrics,
 ) bool {
 	if minInterval <= 0 || !hasBase {
@@ -553,13 +629,282 @@ func codexSnapshotShouldPersist(
 	if now.Sub(baseTime) >= minInterval {
 		return true
 	}
-	if windowShouldBypassCodexThrottle(metrics.has5h, metrics.used5h, hasBase5h, base5h, metrics.thresh5h) {
+	if windowShouldBypassCodexThrottle(metrics.has5h, metrics.used5h, metrics.resetAt5h, hasBase5h, base5h, baseResetAt5h, metrics.thresh5h) {
 		return true
 	}
-	if windowShouldBypassCodexThrottle(metrics.has7d, metrics.used7d, hasBase7d, base7d, metrics.thresh7d) {
+	if windowShouldBypassCodexThrottle(metrics.has7d, metrics.used7d, metrics.resetAt7d, hasBase7d, base7d, baseResetAt7d, metrics.thresh7d) {
 		return true
 	}
 	return false
+}
+
+var (
+	codex5hCanonicalKeys = [...]string{
+		"codex_5h_used_percent",
+		"codex_5h_reset_after_seconds",
+		"codex_5h_window_minutes",
+		"codex_5h_reset_at",
+	}
+	codex7dCanonicalKeys = [...]string{
+		"codex_7d_used_percent",
+		"codex_7d_reset_after_seconds",
+		"codex_7d_window_minutes",
+		"codex_7d_reset_at",
+	}
+	codexPrimaryRawKeys = [...]string{
+		"codex_primary_used_percent",
+		"codex_primary_reset_after_seconds",
+		"codex_primary_window_minutes",
+	}
+	codexSecondaryRawKeys = [...]string{
+		"codex_secondary_used_percent",
+		"codex_secondary_reset_after_seconds",
+		"codex_secondary_window_minutes",
+	}
+)
+
+func isCodexWindowScopedExtraKey(key string) bool {
+	switch key {
+	case "codex_5h_used_percent", "codex_5h_reset_after_seconds", "codex_5h_window_minutes", "codex_5h_reset_at",
+		"codex_7d_used_percent", "codex_7d_reset_after_seconds", "codex_7d_window_minutes", "codex_7d_reset_at",
+		"codex_primary_used_percent", "codex_primary_reset_after_seconds", "codex_primary_window_minutes",
+		"codex_secondary_used_percent", "codex_secondary_reset_after_seconds", "codex_secondary_window_minutes":
+		return true
+	default:
+		return false
+	}
+}
+
+// codexUpdatesPrimaryIs5h mirrors OpenAICodexUsageSnapshot.Normalize to identify
+// whether codex_primary_* belongs to the 5h window (true) or the 7d window (false).
+func codexUpdatesPrimaryIs5h(updates map[string]any) bool {
+	pMin, hasP := resolveAccountExtraNumber(updates, "codex_primary_window_minutes")
+	sMin, hasS := resolveAccountExtraNumber(updates, "codex_secondary_window_minutes")
+	if hasP && hasS {
+		return pMin < sMin
+	}
+	if hasP {
+		return pMin <= 360
+	}
+	if hasS {
+		return sMin > 360
+	}
+	return false
+}
+
+func copyCodexWindowExtraKeys(dst, src map[string]any, window string) {
+	if len(src) == 0 {
+		return
+	}
+	primaryIs5h := codexUpdatesPrimaryIs5h(src)
+	var canonical, raw []string
+	if window == "5h" {
+		canonical = codex5hCanonicalKeys[:]
+		if primaryIs5h {
+			raw = codexPrimaryRawKeys[:]
+		} else {
+			raw = codexSecondaryRawKeys[:]
+		}
+	} else {
+		canonical = codex7dCanonicalKeys[:]
+		if primaryIs5h {
+			raw = codexSecondaryRawKeys[:]
+		} else {
+			raw = codexPrimaryRawKeys[:]
+		}
+	}
+	for _, k := range canonical {
+		if v, ok := src[k]; ok {
+			dst[k] = v
+		}
+	}
+	for _, k := range raw {
+		if v, ok := src[k]; ok {
+			dst[k] = v
+		}
+	}
+}
+
+func deleteCodexWindowExtraKeys(updates map[string]any, window string) {
+	if len(updates) == 0 {
+		return
+	}
+	primaryIs5h := codexUpdatesPrimaryIs5h(updates)
+	var canonical, raw []string
+	if window == "5h" {
+		canonical = codex5hCanonicalKeys[:]
+		if primaryIs5h {
+			raw = codexPrimaryRawKeys[:]
+		} else {
+			raw = codexSecondaryRawKeys[:]
+		}
+	} else {
+		canonical = codex7dCanonicalKeys[:]
+		if primaryIs5h {
+			raw = codexSecondaryRawKeys[:]
+		} else {
+			raw = codexPrimaryRawKeys[:]
+		}
+	}
+	for _, k := range canonical {
+		delete(updates, k)
+	}
+	for _, k := range raw {
+		delete(updates, k)
+	}
+}
+
+// sanitizeRegressedCodexWindowAgainstBase strips same-window lower-watermark
+// keys from a newly accepted job so an out-of-order stale reading on one window
+// (paired with a legitimate spike on the other window) cannot overwrite a higher
+// committed or in-flight watermark in DB.
+func sanitizeRegressedCodexWindowAgainstBase(
+	job *codexSnapshotPersistJob,
+	hasBase5h bool, base5h float64, baseResetAt5h time.Time,
+	hasBase7d bool, base7d float64, baseResetAt7d time.Time,
+) {
+	if job == nil {
+		return
+	}
+	strip5h := hasBase5h && job.metrics.has5h && !codexWindowShouldAdvance(
+		job.metrics.has5h, job.metrics.used5h, job.metrics.resetAt5h,
+		hasBase5h, base5h, baseResetAt5h,
+	)
+	strip7d := hasBase7d && job.metrics.has7d && !codexWindowShouldAdvance(
+		job.metrics.has7d, job.metrics.used7d, job.metrics.resetAt7d,
+		hasBase7d, base7d, baseResetAt7d,
+	)
+	if !strip5h && !strip7d {
+		return
+	}
+	if len(job.updates) > 0 {
+		cloned := make(map[string]any, len(job.updates))
+		for k, v := range job.updates {
+			cloned[k] = v
+		}
+		if strip5h {
+			deleteCodexWindowExtraKeys(cloned, "5h")
+		}
+		if strip7d {
+			deleteCodexWindowExtraKeys(cloned, "7d")
+		}
+		job.updates = cloned
+	}
+	if strip5h {
+		job.metrics.used5h = base5h
+		job.metrics.resetAt5h = baseResetAt5h
+	}
+	if strip7d {
+		job.metrics.used7d = base7d
+		job.metrics.resetAt7d = baseResetAt7d
+	}
+}
+
+// mergeCodexSnapshotPersistJobs coalesces an incoming job into an existing
+// pending job while independently maintaining per-window (5h / 7d) monotonic
+// high watermarks within the same reset cycle.
+func mergeCodexSnapshotPersistJobs(existing, incoming *codexSnapshotPersistJob) *codexSnapshotPersistJob {
+	if existing == nil {
+		return incoming
+	}
+	if incoming == nil {
+		return existing
+	}
+
+	take5h := codexWindowShouldAdvance(
+		incoming.metrics.has5h, incoming.metrics.used5h, incoming.metrics.resetAt5h,
+		existing.metrics.has5h, existing.metrics.used5h, existing.metrics.resetAt5h,
+	)
+	take7d := codexWindowShouldAdvance(
+		incoming.metrics.has7d, incoming.metrics.used7d, incoming.metrics.resetAt7d,
+		existing.metrics.has7d, existing.metrics.used7d, existing.metrics.resetAt7d,
+	)
+
+	mergedUpdates := make(map[string]any, len(existing.updates)+len(incoming.updates))
+	for k, v := range existing.updates {
+		if !isCodexWindowScopedExtraKey(k) {
+			mergedUpdates[k] = v
+		}
+	}
+	for k, v := range incoming.updates {
+		if isCodexWindowScopedExtraKey(k) {
+			continue
+		}
+		if k == "codex_primary_over_secondary_percent" && (!take5h || !take7d) {
+			if _, exists := mergedUpdates[k]; exists {
+				continue
+			}
+		}
+		mergedUpdates[k] = v
+	}
+	if take5h {
+		copyCodexWindowExtraKeys(mergedUpdates, incoming.updates, "5h")
+	} else {
+		copyCodexWindowExtraKeys(mergedUpdates, existing.updates, "5h")
+	}
+	if take7d {
+		copyCodexWindowExtraKeys(mergedUpdates, incoming.updates, "7d")
+	} else {
+		copyCodexWindowExtraKeys(mergedUpdates, existing.updates, "7d")
+	}
+
+	mergedMetrics := existing.metrics
+	if incoming.metrics.thresh5h > 0 {
+		mergedMetrics.thresh5h = incoming.metrics.thresh5h
+	}
+	if incoming.metrics.thresh7d > 0 {
+		mergedMetrics.thresh7d = incoming.metrics.thresh7d
+	}
+	if take5h {
+		mergedMetrics.has5h = incoming.metrics.has5h
+		mergedMetrics.used5h = incoming.metrics.used5h
+		mergedMetrics.resetAt5h = incoming.metrics.resetAt5h
+	}
+	if take7d {
+		mergedMetrics.has7d = incoming.metrics.has7d
+		mergedMetrics.used7d = incoming.metrics.used7d
+		mergedMetrics.resetAt7d = incoming.metrics.resetAt7d
+	}
+
+	mergedNow := existing.now
+	if incoming.now.After(mergedNow) {
+		mergedNow = incoming.now
+	}
+	baseCtx := incoming.baseCtx
+	if baseCtx == nil {
+		baseCtx = existing.baseCtx
+	}
+	bridgeGen := existing.bridgeBlockGen
+	if incoming.bridgeBlockGen != 0 {
+		bridgeGen = incoming.bridgeBlockGen
+	}
+
+	breached5h := mergedMetrics.has5h && mergedMetrics.thresh5h > 0 && mergedMetrics.thresh5h <= 100 && mergedMetrics.used5h >= mergedMetrics.thresh5h
+	breached7d := mergedMetrics.has7d && mergedMetrics.thresh7d > 0 && mergedMetrics.thresh7d <= 100 && mergedMetrics.used7d >= mergedMetrics.thresh7d
+	thresholdBreached := breached5h || breached7d
+	if !thresholdBreached {
+		if (!take5h && existing.thresholdBreached) || (!take7d && existing.thresholdBreached) || (take5h && take7d && incoming.thresholdBreached) {
+			thresholdBreached = true
+		}
+	}
+
+	var evalAccount *Account
+	if incoming.evalAccount != nil {
+		evalAccount = cloneAccountWithCodexUpdates(incoming.evalAccount, mergedUpdates, mergedNow)
+	} else if existing.evalAccount != nil {
+		evalAccount = cloneAccountWithCodexUpdates(existing.evalAccount, mergedUpdates, mergedNow)
+	}
+
+	return &codexSnapshotPersistJob{
+		baseCtx:           baseCtx,
+		accountID:         incoming.accountID,
+		evalAccount:       evalAccount,
+		updates:           mergedUpdates,
+		metrics:           mergedMetrics,
+		now:               mergedNow,
+		thresholdBreached: thresholdBreached,
+		bridgeBlockGen:    bridgeGen,
+	}
 }
 
 // TryBeginCodexSnapshot evaluates state-aware Codex snapshot throttling and
@@ -589,12 +934,14 @@ func (t *accountWriteThrottle) TryBeginCodexSnapshot(
 	// Layer baseline: committed -> inFlight -> pending so we never drop a window
 	// and never duplicate identical watermarks during an in-flight write.
 	var (
-		hasBase   bool
-		baseTime  time.Time
-		hasBase5h bool
-		base5h    float64
-		hasBase7d bool
-		base7d    float64
+		hasBase       bool
+		baseTime      time.Time
+		hasBase5h     bool
+		base5h        float64
+		baseResetAt5h time.Time
+		hasBase7d     bool
+		base7d        float64
+		baseResetAt7d time.Time
 	)
 	if entry != nil {
 		if entry.hasLast {
@@ -602,8 +949,10 @@ func (t *accountWriteThrottle) TryBeginCodexSnapshot(
 			baseTime = entry.lastPersistTime
 			hasBase5h = entry.hasLast5h
 			base5h = entry.last5h
+			baseResetAt5h = entry.lastResetAt5h
 			hasBase7d = entry.hasLast7d
 			base7d = entry.last7d
+			baseResetAt7d = entry.lastResetAt7d
 		}
 		if entry.inFlight {
 			hasBase = true
@@ -611,10 +960,12 @@ func (t *accountWriteThrottle) TryBeginCodexSnapshot(
 			if entry.hasInFlight5h {
 				hasBase5h = true
 				base5h = entry.inFlight5h
+				baseResetAt5h = entry.inFlightResetAt5h
 			}
 			if entry.hasInFlight7d {
 				hasBase7d = true
 				base7d = entry.inFlight7d
+				baseResetAt7d = entry.inFlightResetAt7d
 			}
 		}
 		if entry.pending != nil {
@@ -623,15 +974,22 @@ func (t *accountWriteThrottle) TryBeginCodexSnapshot(
 			if entry.pending.metrics.has5h {
 				hasBase5h = true
 				base5h = entry.pending.metrics.used5h
+				baseResetAt5h = entry.pending.metrics.resetAt5h
 			}
 			if entry.pending.metrics.has7d {
 				hasBase7d = true
 				base7d = entry.pending.metrics.used7d
+				baseResetAt7d = entry.pending.metrics.resetAt7d
 			}
 		}
 	}
 
-	if !codexSnapshotShouldPersist(t.minInterval, now, hasBase, baseTime, hasBase5h, base5h, hasBase7d, base7d, metrics) {
+	if !codexSnapshotShouldPersist(
+		t.minInterval, now, hasBase, baseTime,
+		hasBase5h, base5h, baseResetAt5h,
+		hasBase7d, base7d, baseResetAt7d,
+		metrics,
+	) {
 		return false, false
 	}
 
@@ -643,42 +1001,31 @@ func (t *accountWriteThrottle) TryBeginCodexSnapshot(
 	if entry.inFlight {
 		if job != nil {
 			if entry.pending != nil {
-				mergedUpdates := make(map[string]any, len(entry.pending.updates)+len(job.updates))
-				for k, v := range entry.pending.updates {
-					mergedUpdates[k] = v
-				}
-				for k, v := range job.updates {
-					mergedUpdates[k] = v
-				}
-				job.updates = mergedUpdates
-				if !job.metrics.has5h && entry.pending.metrics.has5h {
-					job.metrics.has5h = true
-					job.metrics.used5h = entry.pending.metrics.used5h
-				}
-				if !job.metrics.has7d && entry.pending.metrics.has7d {
-					job.metrics.has7d = true
-					job.metrics.used7d = entry.pending.metrics.used7d
-				}
-				job.thresholdBreached = job.thresholdBreached || entry.pending.thresholdBreached
-				if job.evalAccount == nil && entry.pending.evalAccount != nil {
-					job.evalAccount = cloneAccountWithCodexUpdates(entry.pending.evalAccount, mergedUpdates, job.now)
-				} else if job.evalAccount != nil {
-					job.evalAccount = cloneAccountWithCodexUpdates(job.evalAccount, mergedUpdates, job.now)
-				}
+				entry.pending = mergeCodexSnapshotPersistJobs(entry.pending, job)
+			} else {
+				sanitizeRegressedCodexWindowAgainstBase(job, hasBase5h, base5h, baseResetAt5h, hasBase7d, base7d, baseResetAt7d)
+				entry.pending = job
 			}
-			entry.pending = job
 		}
 		return true, false
+	}
+
+	if job != nil {
+		sanitizeRegressedCodexWindowAgainstBase(job, hasBase5h, base5h, baseResetAt5h, hasBase7d, base7d, baseResetAt7d)
+		metrics = job.metrics
 	}
 
 	entry.inFlight = true
 	entry.inFlightAt = now
 	entry.hasInFlight5h = metrics.has5h
 	entry.inFlight5h = metrics.used5h
+	entry.inFlightResetAt5h = metrics.resetAt5h
 	entry.hasInFlight7d = metrics.has7d
 	entry.inFlight7d = metrics.used7d
+	entry.inFlightResetAt7d = metrics.resetAt7d
 
-	if len(t.codexByID) > 4096 {
+	if len(t.codexByID) > 4096 && (t.lastCodexEvictAt.IsZero() || now.Sub(t.lastCodexEvictAt) >= t.evictMinInterval()) {
+		t.lastCodexEvictAt = now
 		evictAfter := 4 * t.minInterval
 		if evictAfter < 2*time.Minute {
 			evictAfter = 2 * time.Minute
@@ -720,10 +1067,12 @@ func (t *accountWriteThrottle) FinishCodexSnapshot(id int64, job *codexSnapshotP
 		if job.metrics.has5h {
 			entry.hasLast5h = true
 			entry.last5h = job.metrics.used5h
+			entry.lastResetAt5h = job.metrics.resetAt5h
 		}
 		if job.metrics.has7d {
 			entry.hasLast7d = true
 			entry.last7d = job.metrics.used7d
+			entry.lastResetAt7d = job.metrics.resetAt7d
 		}
 	}
 
@@ -734,16 +1083,20 @@ func (t *accountWriteThrottle) FinishCodexSnapshot(id int64, job *codexSnapshotP
 		entry.inFlightAt = next.now
 		entry.hasInFlight5h = next.metrics.has5h
 		entry.inFlight5h = next.metrics.used5h
+		entry.inFlightResetAt5h = next.metrics.resetAt5h
 		entry.hasInFlight7d = next.metrics.has7d
 		entry.inFlight7d = next.metrics.used7d
+		entry.inFlightResetAt7d = next.metrics.resetAt7d
 		return next
 	}
 
 	entry.inFlight = false
 	entry.hasInFlight5h = false
 	entry.inFlight5h = 0
+	entry.inFlightResetAt5h = time.Time{}
 	entry.hasInFlight7d = false
 	entry.inFlight7d = 0
+	entry.inFlightResetAt7d = time.Time{}
 	return nil
 }
 

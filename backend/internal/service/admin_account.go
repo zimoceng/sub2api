@@ -1095,7 +1095,12 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 	if err != nil {
 		return nil, err
 	}
+	clearRuntimeBlock := input.Status == StatusActive ||
+		accountInputModifiesSchedulingThresholds(input.Credentials, input.Extra)
 	AfterAccountCommit(ctx, func(context.Context) {
+		if clearRuntimeBlock && s.runtimeBlocker != nil {
+			s.runtimeBlocker.ClearAccountSchedulingBlock(id)
+		}
 		s.invalidateOpenAIVideoOptInCache()
 	})
 	return updated, nil
@@ -1172,7 +1177,11 @@ func (s *adminServiceImpl) UpdateAccountExtra(ctx context.Context, id int64, upd
 	if err := s.accountRepo.UpdateExtra(ctx, id, updates); err != nil {
 		return err
 	}
+	clearRuntimeBlock := accountInputModifiesSchedulingThresholds(nil, updates)
 	AfterAccountCommit(ctx, func(context.Context) {
+		if clearRuntimeBlock && s.runtimeBlocker != nil {
+			s.runtimeBlocker.ClearAccountSchedulingBlock(id)
+		}
 		s.invalidateOpenAIVideoOptInCache()
 	})
 	return nil
@@ -1453,7 +1462,15 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 		result.Results = append(result.Results, entry)
 	}
 
+	clearRuntimeBlock := (input.Schedulable != nil && *input.Schedulable) ||
+		input.Status == StatusActive ||
+		accountInputModifiesSchedulingThresholds(input.Credentials, input.Extra)
 	AfterAccountCommit(ctx, func(context.Context) {
+		if clearRuntimeBlock && s.runtimeBlocker != nil {
+			for _, id := range result.SuccessIDs {
+				s.runtimeBlocker.ClearAccountSchedulingBlock(id)
+			}
+		}
 		s.invalidateOpenAIVideoOptInCache()
 	})
 	return result, nil
@@ -1676,9 +1693,38 @@ func (s *adminServiceImpl) SetAccountSchedulable(ctx context.Context, id int64, 
 		return nil, err
 	}
 	AfterAccountCommit(ctx, func(context.Context) {
+		if schedulable && s.runtimeBlocker != nil {
+			s.runtimeBlocker.ClearAccountSchedulingBlock(id)
+		}
 		s.invalidateOpenAIVideoOptInCache()
 	})
 	return updated, nil
+}
+
+func accountInputModifiesSchedulingThresholds(credentials, extra map[string]any) bool {
+	if len(credentials) > 0 {
+		if _, ok := credentials[accountSchedulingThresholdCredentialKey]; ok {
+			return true
+		}
+	}
+	if len(extra) > 0 {
+		for _, key := range [...]string{
+			"auto_pause_5h_threshold",
+			"auto_pause_7d_threshold",
+			"auto_pause_5h_disabled",
+			"auto_pause_7d_disabled",
+			OpenAIAutoResetCreditEnabledExtraKey,
+			OpenAIAutoResetCredit5hThresholdExtraKey,
+			OpenAIAutoResetCredit7dThresholdExtraKey,
+			OpenAIAutoResetCredit5hDisabledExtraKey,
+			OpenAIAutoResetCredit7dDisabledExtraKey,
+		} {
+			if _, ok := extra[key]; ok {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (s *adminServiceImpl) RevertAccountProxyFallback(ctx context.Context, id int64) error {

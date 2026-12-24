@@ -456,8 +456,9 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		}
 
 		// HTTP 2xx 首包响应头到达即立刻更新 Codex 水位快照，不等流式/非流式响应体结束。
+		// 仅对走 Codex 协议的非影子账号生效，防止 APIKey 账号透传上游 x-codex-* 头被误写入/误锁。
 		// 排除 spark 影子:其 codex_* 仅由 QueryUsage(/wham/usage bengalfox)更新(外审第7轮 P1)。
-		if !account.IsShadow() {
+		if account.UsesOpenAICodexProtocol() && !account.IsShadow() {
 			if snapshot := ParseCodexRateLimitHeaders(resp.Header); snapshot != nil {
 				s.updateCodexUsageSnapshotForAccount(ctx, account, snapshot)
 			}

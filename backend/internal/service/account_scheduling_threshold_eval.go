@@ -191,9 +191,23 @@ func openAIThresholdCandidates(account *Account, now time.Time) []*accountSchedu
 		return nil
 	}
 	return []*accountSchedulingThresholdCandidate{
-		openAIThresholdCandidate(account.Extra, "5h", now),
-		openAIThresholdCandidate(account.Extra, "7d", now),
+		openAIThresholdCandidateForAccount(account, "5h", now),
+		openAIThresholdCandidateForAccount(account, "7d", now),
 	}
+}
+
+func openAIThresholdCandidateForAccount(account *Account, window string, now time.Time) *accountSchedulingThresholdCandidate {
+	if account == nil {
+		return nil
+	}
+	// 与 shouldAutoPauseOpenAIAccountByQuota 保持单一口径：
+	// 当账号开启自动用卡、该窗口未禁用且存在新鲜可用卡时，跳过普通 5h/7d 调度阈值
+	// 的硬停锁定，避免在普通暂停阈值（如 65%）提前写入 TempUnschedulableUntil 误锁。
+	// 达到自动用卡消费阈值后由 shouldAutoPauseOpenAIAccountByQuota 退出调度并触发用卡。
+	if _, bypass := openAIAutoResetWindowBypassNormalPause(account, window, now); bypass {
+		return nil
+	}
+	return openAIThresholdCandidate(account.Extra, window, now)
 }
 
 func openAICodexSnapshotIdentityTrusted(account *Account) bool {
@@ -279,9 +293,12 @@ func openAIThresholdCandidate(extra map[string]any, window string, now time.Time
 
 	windowThresholdPercent := 0
 	if ratio, hasOverride := resolveOpenAIAutoPauseWindowThresholdRatio(extra, window); hasOverride {
+		if ratio >= 1 {
+			return nil
+		}
 		pct := int(math.Round(ratio * 100))
 		if pct >= 100 {
-			return nil
+			pct = 99
 		}
 		if pct < 1 {
 			pct = 1
