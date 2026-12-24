@@ -1143,7 +1143,8 @@ func (s *OpenAIGatewayService) doOpenAIVideoDirectHTTP(
 	reqCtx := WithHTTPUpstreamProfile(req.Context(), HTTPUpstreamProfileOpenAI)
 	reqCtx = WithHTTPUpstreamRedirectsDisabled(reqCtx)
 	req = req.WithContext(reqCtx)
-	if allowCodexCompression && account.IsCodexRequestCompressionEnabled() && isCodexResponsesUpstreamRequest(req) {
+	defaultCompression := s != nil && s.cfg != nil && s.cfg.Gateway.OpenAICodexRequestCompressionDefault
+	if allowCodexCompression && shouldApplyCodexRequestCompression(account, defaultCompression) && isCodexResponsesUpstreamRequest(req) {
 		lease := openaivideo.WorkingLeaseFromContext(reqCtx)
 		origLen := req.ContentLength
 		if origLen < 0 {
@@ -1155,7 +1156,7 @@ func (s *OpenAIGatewayService) doOpenAIVideoDirectHTTP(
 				return nil, err
 			}
 		}
-		if err := applyCodexRequestCompression(req, account); err != nil {
+		if err := applyCodexRequestCompressionWithDefault(req, account, defaultCompression); err != nil {
 			return nil, err
 		}
 		if lease != nil && origLen > 0 {

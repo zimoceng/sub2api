@@ -1,5 +1,5 @@
 # =============================================================================
-# Sub2API + Native Rust TLS Gateway (v3) Docker Compose Overlay
+# Sub2API + Native Rust TLS Gateway (v4) Docker Compose Overlay
 # =============================================================================
 # Overlays upstream deploy/docker-compose.yml without modifying it, enabling:
 #   1. From-source build of patched sub2api (amd64 / arm64) from repo root Dockerfile
