@@ -1642,50 +1642,8 @@ func (s *OpenAIGatewayService) updateCodexUsageSnapshotAt(
 	thresholdBreached := breached5h || breached7d
 
 	var evalAccount *Account
-	var bridgeBlockGen uint64
 	if thresholdBreached && account != nil {
 		evalAccount = cloneAccountWithCodexUpdates(account, updates, now)
-		// UpdateExtra 落库前严禁写入数小时/数天的长周期内存锁！
-		// 仅在越线时打一个短周期桥接内存锁（<=10s），封堵异步落盘期间的并发穿透；
-		// 即使 DB 抖动失败也最多 10 秒自动过期，绝不留长周期幽灵锁。
-		if evalAccount.IsActive() && evalAccount.Schedulable {
-			var (
-				shouldBridge bool
-				bridgeReason string
-				windowReset  *time.Time
-			)
-			if s.rateLimitService != nil && s.settingService != nil {
-				nowUTC := now.UTC()
-				decision := EvaluateAccountSchedulingThreshold(evalAccount, s.settingService.GetAccountSchedulingThresholds(ctx), nowUTC)
-				if decision.ShouldPause && decision.Until != nil && decision.Until.After(nowUTC) {
-					shouldBridge = true
-					bridgeReason = "account_scheduling_threshold_bridge"
-					windowReset = decision.Until
-				}
-			}
-			if !shouldBridge && evalAccount.IsOpenAI() {
-				autoPauseCtx := s.withOpenAIQuotaAutoPauseContext(ctx)
-				if paused, pauseDecision := shouldAutoPauseOpenAIAccountByQuota(autoPauseCtx, evalAccount); paused {
-					shouldBridge = true
-					bridgeReason = "openai_quota_auto_pause_bridge"
-					if resetAt, ok := openAICodexWindowResetAt(evalAccount.Extra, pauseDecision.window); ok {
-						windowReset = &resetAt
-					}
-				}
-			}
-			if shouldBridge {
-				realNow := time.Now()
-				bridgeUntil := realNow.Add(openAICodexThresholdBridgeBlockDuration)
-				if windowReset != nil && windowReset.After(realNow) && windowReset.Before(bridgeUntil) {
-					bridgeUntil = *windowReset
-				}
-				if bridgeUntil.After(realNow) {
-					if gen, stored := s.blockAccountSchedulingWithGen(evalAccount, bridgeUntil, bridgeReason); stored {
-						bridgeBlockGen = gen
-					}
-				}
-			}
-		}
 	}
 
 	baseCtx := context.Background()
@@ -1700,12 +1658,69 @@ func (s *OpenAIGatewayService) updateCodexUsageSnapshotAt(
 		metrics:           metrics,
 		now:               now,
 		thresholdBreached: thresholdBreached,
-		bridgeBlockGen:    bridgeBlockGen,
 	}
 
 	throttle := s.getCodexSnapshotThrottle()
 	accepted, startWorker := throttle.TryBeginCodexSnapshot(accountID, now, metrics, job)
-	if !accepted || !startWorker {
+	if !accepted {
+		return
+	}
+
+	// 仅在快照被节流器接受后才安装短周期桥接内存锁（<=10s），
+	// 避免被节流丢弃的重复请求或全退化迟到快照留下 10s 无人清理短锁；
+	// 即使 DB 抖动失败也最多 10 秒自动过期，绝不留长周期幽灵锁。
+	shouldEvalBridge := thresholdBreached && evalAccount != nil && evalAccount.IsActive() && evalAccount.Schedulable
+	if startWorker {
+		// worker 尚未启动，job 归本 goroutine 独占；若 sanitize 剥离了越线窗口则不再打锁。
+		shouldEvalBridge = shouldEvalBridge && job.thresholdBreached
+		if shouldEvalBridge && job.evalAccount != nil {
+			evalAccount = job.evalAccount
+		}
+	}
+	if shouldEvalBridge {
+		var (
+			shouldBridge bool
+			bridgeReason string
+			windowReset  *time.Time
+		)
+		if s.rateLimitService != nil && s.settingService != nil {
+			nowUTC := now.UTC()
+			decision := EvaluateAccountSchedulingThreshold(evalAccount, s.settingService.GetAccountSchedulingThresholds(ctx), nowUTC)
+			if decision.ShouldPause && decision.Until != nil && decision.Until.After(nowUTC) {
+				shouldBridge = true
+				bridgeReason = "account_scheduling_threshold_bridge"
+				windowReset = decision.Until
+			}
+		}
+		if !shouldBridge && evalAccount.IsOpenAI() {
+			autoPauseCtx := s.withOpenAIQuotaAutoPauseContext(ctx)
+			if paused, pauseDecision := shouldAutoPauseOpenAIAccountByQuota(autoPauseCtx, evalAccount); paused {
+				shouldBridge = true
+				bridgeReason = "openai_quota_auto_pause_bridge"
+				if resetAt, ok := openAICodexWindowResetAt(evalAccount.Extra, pauseDecision.window); ok {
+					windowReset = &resetAt
+				}
+			}
+		}
+		if shouldBridge {
+			realNow := time.Now()
+			bridgeUntil := realNow.Add(openAICodexThresholdBridgeBlockDuration)
+			if windowReset != nil && windowReset.After(realNow) && windowReset.Before(bridgeUntil) {
+				bridgeUntil = *windowReset
+			}
+			if bridgeUntil.After(realNow) {
+				if gen, stored := s.blockAccountSchedulingWithGen(evalAccount, bridgeUntil, bridgeReason); stored {
+					if startWorker {
+						job.bridgeBlockGen = gen
+					} else {
+						throttle.SetPendingBridgeBlockGen(accountID, gen)
+					}
+				}
+			}
+		}
+	}
+
+	if !startWorker {
 		return
 	}
 

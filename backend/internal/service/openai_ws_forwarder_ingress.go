@@ -764,7 +764,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			// 历史序列须同步剥离，否则与已剥离的当前 input 项错位，prefix 复用失配。
 			if invalidDigests := s.sessionInvalidEncryptedContentDigests(groupID, sessionHash); len(invalidDigests) > 0 {
 				strippedPayload, strippedCount := s.stripSessionInvalidEncryptedContentLogged(
-					currentBridgePayload.payloadRaw, invalidDigests, "ingress_ws_http_bridge_invalid_encrypted_lineage_strip", account.ID, turn,
+					currentBridgePayload.payloadRaw, invalidDigests, "ingress_ws_http_bridge_invalid_encrypted_lineage_strip", turnAccount.ID, turn,
 				)
 				if strippedCount > 0 {
 					currentBridgePayload.payloadRaw = strippedPayload
@@ -1167,15 +1167,18 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 	}
 
 	var rejectedFieldRetryState *openAIResponsesRejectedFieldRetryState
-	sendAndRelay := func(turn int, lease *openAIWSConnLease, payload []byte, payloadBytes int, originalModel string, imageBillingModel string, imageSizeTier string, imageInputSize string, requestedReasoningEffort *string, allowPrevResponseRecovery bool) (*OpenAIForwardResult, error) {
+	sendAndRelay := func(turn int, turnAccount *Account, lease *openAIWSConnLease, payload []byte, payloadBytes int, originalModel string, imageBillingModel string, imageSizeTier string, imageInputSize string, requestedReasoningEffort *string, allowPrevResponseRecovery bool) (*OpenAIForwardResult, error) {
 		responseModelObserver := &upstreamResponseModelObserver{}
 		if lease == nil {
 			return nil, errors.New("upstream websocket lease is nil")
 		}
+		if turnAccount == nil {
+			turnAccount = account
+		}
 		turnStart := time.Now()
 		wroteDownstream := false
 		upstreamPayload := payload
-		if account.UsesOpenAICodexProtocol() {
+		if turnAccount.UsesOpenAICodexProtocol() {
 			// 与 HTTP 路径 applyCodexOAuthTransform 对齐：codex 后端只收列表形式的 input，
 			// 字符串会被以 "Input must be a list" 拒绝。只改发往原生上游 WS 的副本，
 			// 会话内保存的客户端载荷（跨轮前缀比对、http_bridge 路径）保持原样。
@@ -1197,7 +1200,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		if debugEnabled {
 			logOpenAIWSModeDebug(
 				"ingress_ws_turn_request_sent account_id=%d turn=%d conn_id=%s payload_bytes=%d",
-				account.ID,
+				turnAccount.ID,
 				turn,
 				truncateOpenAIWSLogValue(lease.ConnID(), openAIWSIDValueMaxLen),
 				payloadBytes,
@@ -1207,13 +1210,13 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		responseID := ""
 		usage := OpenAIUsage{}
 		imageCounter := newOpenAIImageOutputCounter()
-		encOwnerRecorder := openAIEncryptedContentOwnerRecorder{svc: s, account: account}
+		encOwnerRecorder := openAIEncryptedContentOwnerRecorder{svc: s, account: turnAccount}
 		var firstTokenMs *int
 		reqStream := openAIWSPayloadBoolFromRaw(payload, "stream", true)
 		turnPreviousResponseID := openAIWSPayloadStringFromRaw(payload, "previous_response_id")
 		turnPreviousResponseIDKind := ClassifyOpenAIPreviousResponseIDKind(turnPreviousResponseID)
 		turnPromptCacheKey := openAIWSPayloadStringFromRaw(payload, "prompt_cache_key")
-		turnStoreDisabled := s.isOpenAIWSStoreDisabledInRequestRaw(payload, account)
+		turnStoreDisabled := s.isOpenAIWSStoreDisabledInRequestRaw(payload, turnAccount)
 		eventCount := 0
 		tokenEventCount := 0
 		terminalEventCount := 0
@@ -1227,7 +1230,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		if originalModel != "" {
 			mappedModel = strings.TrimSpace(gjson.GetBytes(payload, "model").String())
 			if mappedModel == "" {
-				mappedModel = normalizeOpenAIModelForUpstream(account, account.GetMappedModel(originalModel))
+				mappedModel = normalizeOpenAIModelForUpstream(turnAccount, turnAccount.GetMappedModel(originalModel))
 			}
 			needModelReplace = mappedModel != "" && mappedModel != originalModel
 			if needModelReplace {
@@ -1268,7 +1271,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			}
 			terminateOnRelayedError := false
 			if eventType == "error" {
-				s.handleOpenAIWSErrorEventTransientFailure(ctx, account, mappedModel, lease.HandshakeHeaders(), upstreamMessage)
+				s.handleOpenAIWSErrorEventTransientFailure(ctx, turnAccount, mappedModel, lease.HandshakeHeaders(), upstreamMessage)
 				errCodeRaw, errTypeRaw, errMsgRaw := parseOpenAIWSErrorEventFields(upstreamMessage)
 				statusCode := openAIWSRejectedFieldRetryHTTPStatus(upstreamMessage)
 				if !wroteDownstream && statusCode == http.StatusBadRequest && rejectedFieldRetryState != nil {
@@ -1294,7 +1297,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 						}
 					}
 				}
-				s.persistOpenAIWSRateLimitSignal(ctx, account, lease.HandshakeHeaders(), upstreamMessage, errCodeRaw, errTypeRaw, errMsgRaw, mappedModel)
+				s.persistOpenAIWSRateLimitSignal(ctx, turnAccount, lease.HandshakeHeaders(), upstreamMessage, errCodeRaw, errTypeRaw, errMsgRaw, mappedModel)
 				fallbackReason, _ := classifyOpenAIWSErrorEventFromRaw(errCodeRaw, errTypeRaw, errMsgRaw)
 				if fallbackReason == openAIWSFallbackReasonInvalidEncryptedContent {
 					// 记录被上游拒绝的密文摘要；错误照旧透传，下一轮进场时按摘要预剥离。
@@ -1365,7 +1368,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				}
 				if !wroteDownstream && isOpenAIWSRateLimitError(errCodeRaw, errTypeRaw, errMsgRaw) {
 					lease.MarkBroken()
-					return nil, s.newOpenAIWSRateLimitFailoverError(account, lease.HandshakeHeaders(), upstreamMessage, errMsgRaw)
+					return nil, s.newOpenAIWSRateLimitFailoverError(turnAccount, lease.HandshakeHeaders(), upstreamMessage, errMsgRaw)
 				}
 				// Upstreams often return a bare previous_response_not_found error event
 				// and keep the socket open without a subsequent response.failed. End the
@@ -1447,7 +1450,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			if isTerminalEvent || terminateOnRelayedError {
 				terminalEvent := "error"
 				if isTerminalEvent {
-					terminalEvent = s.handleOpenAIWSTerminalTransientFailure(ctx, account, mappedModel, lease.HandshakeHeaders(), upstreamMessage)
+					terminalEvent = s.handleOpenAIWSTerminalTransientFailure(ctx, turnAccount, mappedModel, lease.HandshakeHeaders(), upstreamMessage)
 				}
 				// 客户端已断连时，上游连接的 session 状态不可信，标记 broken 避免回池复用。
 				if clientDisconnected {
@@ -1495,7 +1498,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				}
 				if isTerminalEvent {
 					replayInput := replayCollector.Items()
-					if account.IsOpenAIOAuthLike() && lease.initializedWithoutWebSearch() {
+					if turnAccount.IsOpenAIOAuthLike() && lease.initializedWithoutWebSearch() {
 						// Keep complete output while search activation can require a new socket.
 						replayInput = replayCollector.AllItems()
 					}
@@ -1729,6 +1732,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			}
 		}
 		skipBeforeTurn = false
+		turnAccount := hooks.resolvedAccount(account)
 		boundaryPayload, contextWindowBoundary, boundaryErr := normalizeOpenAIWSContextWindowBoundary(
 			currentPayload,
 			lastTurnWindowID,
@@ -1739,7 +1743,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		if contextWindowBoundary.Changed {
 			if contextWindowBoundary.PreviousResponseIDRemoved {
 				responsesLite := isOpenAIResponsesLiteWebSocketPayload(boundaryPayload)
-				if compatBody, compatChanged, compatErr := normalizeOpenAIResponsesWebSocketCompatibilityBodyWithConfig(s.cfg, boundaryPayload, account, responsesLite); compatErr != nil {
+				if compatBody, compatChanged, compatErr := normalizeOpenAIResponsesWebSocketCompatibilityBodyWithConfig(s.cfg, boundaryPayload, turnAccount, responsesLite); compatErr != nil {
 					return NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket request payload", compatErr)
 				} else if compatChanged {
 					boundaryPayload = compatBody
@@ -1755,7 +1759,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			lastTurnReplayInputComplete = false
 			logOpenAIWSModeInfo(
 				"ingress_ws_context_window_changed account_id=%d turn=%d conn_id=%s action=break_previous_response_chain previous_window_id=%s current_window_id=%s previous_response_id_removed=%v",
-				account.ID,
+				turnAccount.ID,
 				turn,
 				truncateOpenAIWSLogValue(sessionConnID, openAIWSIDValueMaxLen),
 				truncateOpenAIWSLogValue(lastTurnWindowID, openAIWSIDValueMaxLen),
@@ -1767,7 +1771,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		// 实现跨号切换零撞 400；同步剥离 replay 序列以保持前缀一致，合并计入一次指标。
 		nextCurrentPayload, nextLastTurnReplay, _, _ := s.stripForeignOpenAIEncryptedContentForWSTurn(
 			ctx,
-			account,
+			turnAccount,
 			currentPayload,
 			"ingress_ws_proactive_foreign_encrypted_strip",
 			turn,
@@ -1783,7 +1787,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		// 历史序列须同步剥离，否则与已剥离的当前 input 项错位，prefix 复用失配。
 		if invalidDigests := s.sessionInvalidEncryptedContentDigests(groupID, sessionHash); len(invalidDigests) > 0 {
 			strippedPayload, strippedCount := s.stripSessionInvalidEncryptedContentLogged(
-				currentPayload, invalidDigests, "ingress_ws_invalid_encrypted_lineage_strip", account.ID, turn,
+				currentPayload, invalidDigests, "ingress_ws_invalid_encrypted_lineage_strip", turnAccount.ID, turn,
 			)
 			if strippedCount > 0 {
 				currentPayload = strippedPayload
@@ -1972,7 +1976,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				unpinSessionConn(sessionConnID)
 			}
 		}
-		if account.IsOpenAIOAuthLike() && sessionLease.initializedWithoutWebSearch() && openAIWSWebSearchDeclared(currentPayload) {
+		if turnAccount.IsOpenAIOAuthLike() && sessionLease.initializedWithoutWebSearch() && openAIWSWebSearchDeclared(currentPayload) {
 			fullPayload, safe, err := buildOpenAIWSCurrentTurnRetryPayload(currentPayload, currentTurnReplayInput, currentTurnReplayInputExists, "")
 			if err != nil {
 				return fmt.Errorf("rebuild websocket input for web search activation: %w", err)
@@ -1980,7 +1984,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			if !safe || !currentTurnReplayInputComplete {
 				return NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "web search activation requires complete input history; please reconnect with full input", nil)
 			}
-			logOpenAIWSModeInfo("ingress_ws_web_search_activation account_id=%d turn=%d action=reconnect", account.ID, turn)
+			logOpenAIWSModeInfo("ingress_ws_web_search_activation account_id=%d turn=%d action=reconnect", turnAccount.ID, turn)
 			resetSessionLease(true)
 			acquiredLease, acquireErr := acquireTurnLease(turn, "", false, true)
 			if acquireErr != nil {
@@ -2129,7 +2133,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			currentPreviousResponseID != "" &&
 			currentTurnReplayInputComplete &&
 			!hasCurrentOrReplayFunctionCallOutput(currentPayload)
-		result, relayErr := sendAndRelay(turn, sessionLease, currentPayload, currentPayloadBytes, currentOriginalModel, currentImageBillingModel, currentImageSizeTier, currentImageInputSize, currentRequestedReasoningEffort, allowPrevResponseRecovery)
+		result, relayErr := sendAndRelay(turn, turnAccount, sessionLease, currentPayload, currentPayloadBytes, currentOriginalModel, currentImageBillingModel, currentImageSizeTier, currentImageInputSize, currentRequestedReasoningEffort, allowPrevResponseRecovery)
 		if relayErr != nil {
 			lastTurnClean = false
 			if isOpenAIWSSessionPreempted(ctx) {
@@ -2242,7 +2246,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			updatedHeaders, _, updHdrErr := s.buildOpenAIWSHeadersWithTurnStateGuard(
 				ctx,
 				c,
-				account,
+				turnAccount,
 				token,
 				wsDecision,
 				isCodexCLI,
@@ -2254,12 +2258,12 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				false,
 			)
 			if updHdrErr != nil {
-				logOpenAIWSModeInfo("ingress_ws_update_headers_failed account_id=%d err=%v", account.ID, updHdrErr)
+				logOpenAIWSModeInfo("ingress_ws_update_headers_failed account_id=%d err=%v", turnAccount.ID, updHdrErr)
 			} else {
 				baseAcquireReq.Headers = updatedHeaders
 			}
 		}
-		setOpenAICodexRoutingHint(baseAcquireReq.Headers, account, nextRoutingFields[0].String(), nextRoutingFields[1].String())
+		setOpenAICodexRoutingHint(baseAcquireReq.Headers, turnAccount, nextRoutingFields[0].String(), nextRoutingFields[1].String())
 		if nextPayload.previousResponseID != "" {
 			expectedPrev := strings.TrimSpace(lastTurnResponseID)
 			chainedFromLast := expectedPrev != "" && nextPayload.previousResponseID == expectedPrev
@@ -2303,7 +2307,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		currentPayloadBytes = nextPayload.payloadBytes
 		currentRequestedReasoningEffort = nextPayload.requestedReasoningEffort
 		rejectedFieldRetryState = newOpenAIResponsesRejectedFieldRetryState(currentPayload)
-		storeDisabled = s.isOpenAIWSStoreDisabledInRequestRaw(currentPayload, account)
+		storeDisabled = s.isOpenAIWSStoreDisabledInRequestRaw(currentPayload, turnAccount)
 		if !storeDisabled {
 			unpinSessionConn(sessionConnID)
 		}

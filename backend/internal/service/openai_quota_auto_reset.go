@@ -86,6 +86,33 @@ type openAIAutoResetRecovery interface {
 	RecoverAccountState(ctx context.Context, accountID int64, options AccountRecoveryOptions) (*SuccessfulTestRecoveryResult, error)
 }
 
+type openAIAutoResetTempUnschedClearer interface {
+	ClearTempUnschedulable(ctx context.Context, accountID int64) error
+}
+
+func openAIAutoResetShouldClearSchedulingThresholdLock(account *Account, config OpenAIAutoResetCreditConfig, now time.Time) bool {
+	if account == nil || !config.Enabled {
+		return false
+	}
+	if account.TempUnschedulableUntil == nil || !account.TempUnschedulableUntil.After(now) {
+		return false
+	}
+	payload, ok := parseTempUnschedReasonPayload(account.TempUnschedulableReason)
+	if !ok || payload.Source != AccountSchedulingThresholdReasonSource {
+		return false
+	}
+	switch payload.Window {
+	case "5h":
+		return !config.Disabled5h
+	case "7d":
+		return !config.Disabled7d
+	case "":
+		return !config.Disabled5h && !config.Disabled7d
+	default:
+		return false
+	}
+}
+
 // OpenAIQuotaAutoResetService 通过小型去重队列承接实时信号，并用分钟扫描补偿
 // 重启、漏事件和多实例读取；真正消费仍由 PostgreSQL 幂等记录串行化。
 type OpenAIQuotaAutoResetService struct {
@@ -370,7 +397,23 @@ func (s *OpenAIQuotaAutoResetService) evaluateAccount(ctx context.Context, accou
 			CheckedAt:      now.UTC().Format(time.RFC3339),
 		}
 		copyOpenAIAutoResetAttempt(next, latestState)
-		return s.persistState(ctx, accountID, next)
+		if err := s.persistState(ctx, accountID, next); err != nil {
+			return err
+		}
+		// 双重保险：确认存在可用卡且该账号被挂上了自动用卡接管窗口的
+		// account_scheduling_threshold TempUnschedulable 时，先落盘可用卡态再安全解除，
+		// 避免历史/竞态残留的多小时硬锁阻塞账号继续消耗至自动用卡阈值。
+		if available > 0 && openAIAutoResetShouldClearSchedulingThresholdLock(account, config, now) {
+			if clearer, ok := s.recoverer.(openAIAutoResetTempUnschedClearer); ok {
+				if clearErr := clearer.ClearTempUnschedulable(ctx, accountID); clearErr != nil {
+					slog.Warn("openai_auto_reset_clear_threshold_temp_unsched_failed",
+						"account_id", accountID,
+						"error", clearErr,
+					)
+				}
+			}
+		}
+		return nil
 	}
 	if !config.Enabled || !account.IsActive() || !account.Schedulable {
 		return finalizeWithoutRedeem("")

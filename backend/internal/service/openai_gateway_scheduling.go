@@ -1843,13 +1843,13 @@ func (s *OpenAIGatewayService) parentAccountLookup(ctx context.Context) func(int
 		}
 		if s.accountRepo != nil {
 			a, err := s.accountRepo.GetByID(ctx, id)
-			if err == nil && a != nil {
+			if err == nil {
 				return a
 			}
 			if errors.Is(err, ErrAccountNotFound) {
 				return nil
 			}
-			if ctx != nil && ctx.Err() != nil {
+			if (ctx != nil && ctx.Err() != nil) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				return nil
 			}
 		}

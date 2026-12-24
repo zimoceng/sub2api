@@ -71,6 +71,54 @@ func openAIAutoResetHasFreshAvailableCredit(extra map[string]any, now time.Time)
 		!openAIAutoResetStateStale(state, now)
 }
 
+// openAIAutoResetHasFreshNoCredit reports whether the account's cached
+// automatic reset-credit state freshly confirms zero usable credits.
+func openAIAutoResetHasFreshNoCredit(extra map[string]any, now time.Time) bool {
+	state := openAIAutoResetStateFromExtra(extra)
+	if state == nil || openAIAutoResetStateStale(state, now) {
+		return false
+	}
+	switch state.Status {
+	case OpenAIAutoResetStatusNoCredit:
+		return true
+	case OpenAIAutoResetStatusAvailable, OpenAIAutoResetStatusSuccess:
+		return state.AvailableCount <= 0
+	default:
+		return false
+	}
+}
+
+// openAIAutoResetWindowDefersHardScheduleLock reports whether the given OpenAI
+// quota window ("5h" or "7d") must defer persistent TempUnschedulableUntil
+// hard-locking to automatic reset-credit handling.
+// When auto_reset_credit_enabled=true and the window is enabled for auto-reset,
+// persistent multi-hour scheduling locks are deferred until zero credits are
+// freshly confirmed (covering available>0 as well as pending-check states:
+// nil/checking/stale/failed/resetting), letting shouldAutoPauseOpenAIAccountByQuota
+// apply a reversible soft pause + short runtime bridge lock in the meantime.
+func openAIAutoResetWindowDefersHardScheduleLock(account *Account, window string, now time.Time) bool {
+	if account == nil {
+		return false
+	}
+	cfg := ResolveOpenAIAutoResetCreditConfig(account)
+	if !cfg.Enabled {
+		return false
+	}
+	switch window {
+	case "5h":
+		if cfg.Disabled5h {
+			return false
+		}
+	case "7d":
+		if cfg.Disabled7d {
+			return false
+		}
+	default:
+		return false
+	}
+	return !openAIAutoResetHasFreshNoCredit(account.Extra, now)
+}
+
 // openAIAutoResetWindowBypassNormalPause reports whether the given OpenAI quota
 // window ("5h" or "7d") has automatic reset credits enabled, is not disabled
 // for that window, and currently has a fresh confirmed available credit.

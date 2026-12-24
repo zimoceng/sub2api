@@ -862,36 +862,66 @@ func TestEvaluateAccountSchedulingThreshold_OpenAIPerWindowAutoPauseThresholds(t
 		require.Equal(t, "5h", decision5h.Window)
 		require.Equal(t, 65, decision5h.ThresholdPercent)
 
-		// Stale credit state must fall back to ordinary 65% pause.
-		accStale := makeAccount(map[string]any{
-			"auto_pause_5h_threshold":                0.65,
-			OpenAIAutoResetCreditEnabledExtraKey:     true,
-			OpenAIAutoResetCredit5hThresholdExtraKey: 0.90,
-			OpenAIAutoResetCreditStateExtraKey: map[string]any{
-				"status":          OpenAIAutoResetStatusAvailable,
-				"available_count": 2,
-				"checked_at":      now.Add(-2 * time.Hour).Format(time.RFC3339),
-			},
-			"codex_5h_used_percent": 70.0,
-		})
-		decisionStale := EvaluateAccountSchedulingThreshold(accStale, globalThresholds, now)
-		require.True(t, decisionStale.ShouldPause, "stale credit state must not bypass ordinary threshold")
-		require.Equal(t, "5h", decisionStale.Window)
+		// Pending-check credit states (nil / checking / stale / failed / resetting) must NOT
+		// persist multi-hour TempUnschedulableUntil; shouldAutoPauseOpenAIAccountByQuota owns
+		// reversible soft-pausing until credit availability is freshly confirmed.
+		for _, tc := range []struct {
+			name  string
+			state any
+		}{
+			{name: "nil_state", state: nil},
+			{name: "checking", state: map[string]any{"status": OpenAIAutoResetStatusChecking, "checked_at": now.Add(-10 * time.Second).Format(time.RFC3339)}},
+			{name: "stale_available", state: map[string]any{"status": OpenAIAutoResetStatusAvailable, "available_count": 2, "checked_at": now.Add(-2 * time.Hour).Format(time.RFC3339)}},
+			{name: "stale_no_credit", state: map[string]any{"status": OpenAIAutoResetStatusNoCredit, "available_count": 0, "checked_at": now.Add(-2 * time.Hour).Format(time.RFC3339)}},
+			{name: "failed", state: map[string]any{"status": OpenAIAutoResetStatusFailed, "checked_at": now.Add(-time.Minute).Format(time.RFC3339)}},
+			{name: "resetting", state: map[string]any{"status": OpenAIAutoResetStatusResetting, "available_count": 1, "checked_at": now.Add(-10 * time.Second).Format(time.RFC3339)}},
+		} {
+			extra := map[string]any{
+				"auto_pause_5h_threshold":                0.65,
+				OpenAIAutoResetCreditEnabledExtraKey:     true,
+				OpenAIAutoResetCredit5hThresholdExtraKey: 0.90,
+				"codex_5h_used_percent":                  66.0,
+			}
+			if tc.state != nil {
+				extra[OpenAIAutoResetCreditStateExtraKey] = tc.state
+			}
+			decisionPending := EvaluateAccountSchedulingThreshold(makeAccount(extra), globalThresholds, now)
+			require.False(t, decisionPending.ShouldPause, "pending-check state %s must defer hard TempUnschedulableUntil lock", tc.name)
+		}
 
-		// Exhausted credit (no_credit) must fall back to ordinary 65% pause.
-		accNoCredit := makeAccount(map[string]any{
-			"auto_pause_5h_threshold":                0.65,
-			OpenAIAutoResetCreditEnabledExtraKey:     true,
-			OpenAIAutoResetCredit5hThresholdExtraKey: 0.90,
-			OpenAIAutoResetCreditStateExtraKey: map[string]any{
-				"status":          OpenAIAutoResetStatusNoCredit,
-				"available_count": 0,
-				"checked_at":      now.Add(-time.Minute).Format(time.RFC3339),
+		// Freshly confirmed exhausted credit (no_credit or available with count=0) must
+		// immediately fall back to ordinary 65% TempUnschedulableUntil pause.
+		for _, tc := range []struct {
+			name  string
+			state map[string]any
+		}{
+			{
+				name: "fresh_no_credit",
+				state: map[string]any{
+					"status":          OpenAIAutoResetStatusNoCredit,
+					"available_count": 0,
+					"checked_at":      now.Add(-time.Minute).Format(time.RFC3339),
+				},
 			},
-			"codex_5h_used_percent": 70.0,
-		})
-		decisionNoCredit := EvaluateAccountSchedulingThreshold(accNoCredit, globalThresholds, now)
-		require.True(t, decisionNoCredit.ShouldPause, "no_credit state must enforce ordinary threshold")
-		require.Equal(t, "5h", decisionNoCredit.Window)
+			{
+				name: "fresh_available_zero",
+				state: map[string]any{
+					"status":          OpenAIAutoResetStatusAvailable,
+					"available_count": 0,
+					"checked_at":      now.Add(-time.Minute).Format(time.RFC3339),
+				},
+			},
+		} {
+			accNoCredit := makeAccount(map[string]any{
+				"auto_pause_5h_threshold":                0.65,
+				OpenAIAutoResetCreditEnabledExtraKey:     true,
+				OpenAIAutoResetCredit5hThresholdExtraKey: 0.90,
+				OpenAIAutoResetCreditStateExtraKey:       tc.state,
+				"codex_5h_used_percent":                  66.0,
+			})
+			decisionNoCredit := EvaluateAccountSchedulingThreshold(accNoCredit, globalThresholds, now)
+			require.True(t, decisionNoCredit.ShouldPause, "%s state must enforce ordinary threshold", tc.name)
+			require.Equal(t, "5h", decisionNoCredit.Window)
+		}
 	})
 }

@@ -452,14 +452,17 @@ type codexSnapshotMetrics struct {
 }
 
 type codexSnapshotPersistJob struct {
-	baseCtx           context.Context
-	accountID         int64
-	evalAccount       *Account
-	updates           map[string]any
-	metrics           codexSnapshotMetrics
-	now               time.Time
-	thresholdBreached bool
-	bridgeBlockGen    uint64
+	baseCtx             context.Context
+	accountID           int64
+	evalAccount         *Account
+	updates             map[string]any
+	metrics             codexSnapshotMetrics
+	now                 time.Time
+	thresholdBreached   bool
+	bridgeBlockGen      uint64
+	primaryIs5h         bool
+	primaryIs5hExplicit bool
+	primaryIs5hSet      bool
 }
 
 type codexSnapshotThrottleEntry struct {
@@ -677,40 +680,61 @@ func isCodexWindowScopedExtraKey(key string) bool {
 
 // codexUpdatesPrimaryIs5h mirrors OpenAICodexUsageSnapshot.Normalize to identify
 // whether codex_primary_* belongs to the 5h window (true) or the 7d window (false).
-func codexUpdatesPrimaryIs5h(updates map[string]any) bool {
+// The second return value reports whether window_minutes explicitly determined
+// the orientation (true) vs. falling back to legacy primary=7d (false).
+func codexUpdatesPrimaryIs5h(updates map[string]any) (primaryIs5h bool, explicit bool) {
 	pMin, hasP := resolveAccountExtraNumber(updates, "codex_primary_window_minutes")
 	sMin, hasS := resolveAccountExtraNumber(updates, "codex_secondary_window_minutes")
 	if hasP && hasS {
-		return pMin < sMin
+		return pMin < sMin, true
 	}
 	if hasP {
-		return pMin <= 360
+		return pMin <= 360, true
 	}
 	if hasS {
-		return sMin > 360
+		return sMin > 360, true
 	}
-	return false
+	return false, false
 }
 
-func copyCodexWindowExtraKeys(dst, src map[string]any, window string) {
+func codexJobPrimaryIs5h(job *codexSnapshotPersistJob) (primaryIs5h bool, explicit bool) {
+	if job == nil {
+		return false, false
+	}
+	if job.primaryIs5hSet {
+		return job.primaryIs5h, job.primaryIs5hExplicit
+	}
+	return codexUpdatesPrimaryIs5h(job.updates)
+}
+
+func copyCodexWindowExtraKeysMapped(dst, src map[string]any, window string, srcPrimaryIs5h, dstPrimaryIs5h bool) {
 	if len(src) == 0 {
 		return
 	}
-	primaryIs5h := codexUpdatesPrimaryIs5h(src)
-	var canonical, raw []string
+	var canonical, srcRaw, dstRaw []string
 	if window == "5h" {
 		canonical = codex5hCanonicalKeys[:]
-		if primaryIs5h {
-			raw = codexPrimaryRawKeys[:]
+		if srcPrimaryIs5h {
+			srcRaw = codexPrimaryRawKeys[:]
 		} else {
-			raw = codexSecondaryRawKeys[:]
+			srcRaw = codexSecondaryRawKeys[:]
+		}
+		if dstPrimaryIs5h {
+			dstRaw = codexPrimaryRawKeys[:]
+		} else {
+			dstRaw = codexSecondaryRawKeys[:]
 		}
 	} else {
 		canonical = codex7dCanonicalKeys[:]
-		if primaryIs5h {
-			raw = codexSecondaryRawKeys[:]
+		if srcPrimaryIs5h {
+			srcRaw = codexSecondaryRawKeys[:]
 		} else {
-			raw = codexPrimaryRawKeys[:]
+			srcRaw = codexPrimaryRawKeys[:]
+		}
+		if dstPrimaryIs5h {
+			dstRaw = codexSecondaryRawKeys[:]
+		} else {
+			dstRaw = codexPrimaryRawKeys[:]
 		}
 	}
 	for _, k := range canonical {
@@ -718,18 +742,17 @@ func copyCodexWindowExtraKeys(dst, src map[string]any, window string) {
 			dst[k] = v
 		}
 	}
-	for _, k := range raw {
-		if v, ok := src[k]; ok {
-			dst[k] = v
+	for i := range srcRaw {
+		if v, ok := src[srcRaw[i]]; ok {
+			dst[dstRaw[i]] = v
 		}
 	}
 }
 
-func deleteCodexWindowExtraKeys(updates map[string]any, window string) {
+func deleteCodexWindowExtraKeys(updates map[string]any, window string, primaryIs5h bool) {
 	if len(updates) == 0 {
 		return
 	}
-	primaryIs5h := codexUpdatesPrimaryIs5h(updates)
 	var canonical, raw []string
 	if window == "5h" {
 		canonical = codex5hCanonicalKeys[:]
@@ -757,7 +780,10 @@ func deleteCodexWindowExtraKeys(updates map[string]any, window string) {
 // sanitizeRegressedCodexWindowAgainstBase strips same-window lower-watermark
 // keys from a newly accepted job so an out-of-order stale reading on one window
 // (paired with a legitimate spike on the other window) cannot overwrite a higher
-// committed or in-flight watermark in DB.
+// committed, in-flight, or pending watermark in DB.
+// Stripped window metrics are cleared (has5h/has7d = false) rather than forged
+// with baseline values so a subsequent DB write never falsely commits an
+// unpersisted in-flight watermark into entry.last*.
 func sanitizeRegressedCodexWindowAgainstBase(
 	job *codexSnapshotPersistJob,
 	hasBase5h bool, base5h float64, baseResetAt5h time.Time,
@@ -777,32 +803,63 @@ func sanitizeRegressedCodexWindowAgainstBase(
 	if !strip5h && !strip7d {
 		return
 	}
+	// Precompute orientation once on the unmodified map before mutating keys
+	// so stripping one slot never corrupts slot classification for the other
+	// (e.g. dual short windows 120m/300m).
+	primaryIs5h, explicit := codexJobPrimaryIs5h(job)
+	job.primaryIs5h = primaryIs5h
+	job.primaryIs5hExplicit = explicit
+	job.primaryIs5hSet = true
+
 	if len(job.updates) > 0 {
 		cloned := make(map[string]any, len(job.updates))
 		for k, v := range job.updates {
 			cloned[k] = v
 		}
 		if strip5h {
-			deleteCodexWindowExtraKeys(cloned, "5h")
+			deleteCodexWindowExtraKeys(cloned, "5h", primaryIs5h)
 		}
 		if strip7d {
-			deleteCodexWindowExtraKeys(cloned, "7d")
+			deleteCodexWindowExtraKeys(cloned, "7d", primaryIs5h)
 		}
+		delete(cloned, "codex_primary_over_secondary_percent")
 		job.updates = cloned
 	}
+	if job.evalAccount != nil && len(job.evalAccount.Extra) > 0 {
+		clonedAcc := *job.evalAccount
+		clonedExtra := make(map[string]any, len(job.evalAccount.Extra))
+		for k, v := range job.evalAccount.Extra {
+			clonedExtra[k] = v
+		}
+		if strip5h {
+			deleteCodexWindowExtraKeys(clonedExtra, "5h", primaryIs5h)
+		}
+		if strip7d {
+			deleteCodexWindowExtraKeys(clonedExtra, "7d", primaryIs5h)
+		}
+		delete(clonedExtra, "codex_primary_over_secondary_percent")
+		clonedAcc.Extra = clonedExtra
+		job.evalAccount = &clonedAcc
+	}
 	if strip5h {
-		job.metrics.used5h = base5h
-		job.metrics.resetAt5h = baseResetAt5h
+		job.metrics.has5h = false
+		job.metrics.used5h = 0
+		job.metrics.resetAt5h = time.Time{}
 	}
 	if strip7d {
-		job.metrics.used7d = base7d
-		job.metrics.resetAt7d = baseResetAt7d
+		job.metrics.has7d = false
+		job.metrics.used7d = 0
+		job.metrics.resetAt7d = time.Time{}
 	}
+	breached5h := job.metrics.has5h && job.metrics.thresh5h > 0 && job.metrics.thresh5h <= 100 && job.metrics.used5h >= job.metrics.thresh5h
+	breached7d := job.metrics.has7d && job.metrics.thresh7d > 0 && job.metrics.thresh7d <= 100 && job.metrics.used7d >= job.metrics.thresh7d
+	job.thresholdBreached = breached5h || breached7d
 }
 
 // mergeCodexSnapshotPersistJobs coalesces an incoming job into an existing
 // pending job while independently maintaining per-window (5h / 7d) monotonic
-// high watermarks within the same reset cycle.
+// high watermarks within the same reset cycle and preserving consistent
+// primary/secondary raw-key orientation.
 func mergeCodexSnapshotPersistJobs(existing, incoming *codexSnapshotPersistJob) *codexSnapshotPersistJob {
 	if existing == nil {
 		return incoming
@@ -820,32 +877,50 @@ func mergeCodexSnapshotPersistJobs(existing, incoming *codexSnapshotPersistJob) 
 		existing.metrics.has7d, existing.metrics.used7d, existing.metrics.resetAt7d,
 	)
 
+	existingPrimaryIs5h, existingExplicit := codexJobPrimaryIs5h(existing)
+	incomingPrimaryIs5h, incomingExplicit := codexJobPrimaryIs5h(incoming)
+	targetPrimaryIs5h := existingPrimaryIs5h
+	targetExplicit := existingExplicit
+	if incomingExplicit {
+		targetPrimaryIs5h = incomingPrimaryIs5h
+		targetExplicit = true
+	} else if !existingExplicit {
+		targetPrimaryIs5h = incomingPrimaryIs5h
+	}
+
 	mergedUpdates := make(map[string]any, len(existing.updates)+len(incoming.updates))
 	for k, v := range existing.updates {
-		if !isCodexWindowScopedExtraKey(k) {
+		if !isCodexWindowScopedExtraKey(k) && k != "codex_primary_over_secondary_percent" {
 			mergedUpdates[k] = v
 		}
 	}
 	for k, v := range incoming.updates {
-		if isCodexWindowScopedExtraKey(k) {
-			continue
+		if !isCodexWindowScopedExtraKey(k) && k != "codex_primary_over_secondary_percent" {
+			mergedUpdates[k] = v
 		}
-		if k == "codex_primary_over_secondary_percent" && (!take5h || !take7d) {
-			if _, exists := mergedUpdates[k]; exists {
-				continue
+	}
+	if take5h && take7d {
+		if incomingPrimaryIs5h == targetPrimaryIs5h {
+			if v, ok := incoming.updates["codex_primary_over_secondary_percent"]; ok {
+				mergedUpdates["codex_primary_over_secondary_percent"] = v
 			}
 		}
-		mergedUpdates[k] = v
+	} else if !take5h && !take7d {
+		if existingPrimaryIs5h == targetPrimaryIs5h {
+			if v, ok := existing.updates["codex_primary_over_secondary_percent"]; ok {
+				mergedUpdates["codex_primary_over_secondary_percent"] = v
+			}
+		}
 	}
 	if take5h {
-		copyCodexWindowExtraKeys(mergedUpdates, incoming.updates, "5h")
+		copyCodexWindowExtraKeysMapped(mergedUpdates, incoming.updates, "5h", incomingPrimaryIs5h, targetPrimaryIs5h)
 	} else {
-		copyCodexWindowExtraKeys(mergedUpdates, existing.updates, "5h")
+		copyCodexWindowExtraKeysMapped(mergedUpdates, existing.updates, "5h", existingPrimaryIs5h, targetPrimaryIs5h)
 	}
 	if take7d {
-		copyCodexWindowExtraKeys(mergedUpdates, incoming.updates, "7d")
+		copyCodexWindowExtraKeysMapped(mergedUpdates, incoming.updates, "7d", incomingPrimaryIs5h, targetPrimaryIs5h)
 	} else {
-		copyCodexWindowExtraKeys(mergedUpdates, existing.updates, "7d")
+		copyCodexWindowExtraKeysMapped(mergedUpdates, existing.updates, "7d", existingPrimaryIs5h, targetPrimaryIs5h)
 	}
 
 	mergedMetrics := existing.metrics
@@ -896,14 +971,17 @@ func mergeCodexSnapshotPersistJobs(existing, incoming *codexSnapshotPersistJob) 
 	}
 
 	return &codexSnapshotPersistJob{
-		baseCtx:           baseCtx,
-		accountID:         incoming.accountID,
-		evalAccount:       evalAccount,
-		updates:           mergedUpdates,
-		metrics:           mergedMetrics,
-		now:               mergedNow,
-		thresholdBreached: thresholdBreached,
-		bridgeBlockGen:    bridgeGen,
+		baseCtx:             baseCtx,
+		accountID:           incoming.accountID,
+		evalAccount:         evalAccount,
+		updates:             mergedUpdates,
+		metrics:             mergedMetrics,
+		now:                 mergedNow,
+		thresholdBreached:   thresholdBreached,
+		bridgeBlockGen:      bridgeGen,
+		primaryIs5h:         targetPrimaryIs5h,
+		primaryIs5hExplicit: targetExplicit,
+		primaryIs5hSet:      true,
 	}
 }
 
@@ -993,6 +1071,24 @@ func (t *accountWriteThrottle) TryBeginCodexSnapshot(
 		return false, false
 	}
 
+	// Sanitize regressed windows against the full layered baseline (last + inFlight + pending)
+	// before accepting or merging. If every window carried by this job was stripped (or the
+	// snapshot had no window readings at all), drop it completely instead of refreshing
+	// codex_usage_updated_at on stale data.
+	if job != nil {
+		sanitizeRegressedCodexWindowAgainstBase(job, hasBase5h, base5h, baseResetAt5h, hasBase7d, base7d, baseResetAt7d)
+		if !job.metrics.has5h && !job.metrics.has7d {
+			return false, false
+		}
+		metrics = job.metrics
+	} else {
+		valid5h := metrics.has5h && !(hasBase5h && !codexWindowShouldAdvance(metrics.has5h, metrics.used5h, metrics.resetAt5h, hasBase5h, base5h, baseResetAt5h))
+		valid7d := metrics.has7d && !(hasBase7d && !codexWindowShouldAdvance(metrics.has7d, metrics.used7d, metrics.resetAt7d, hasBase7d, base7d, baseResetAt7d))
+		if !valid5h && !valid7d {
+			return false, false
+		}
+	}
+
 	if entry == nil {
 		entry = &codexSnapshotThrottleEntry{}
 		t.codexByID[id] = entry
@@ -1003,16 +1099,10 @@ func (t *accountWriteThrottle) TryBeginCodexSnapshot(
 			if entry.pending != nil {
 				entry.pending = mergeCodexSnapshotPersistJobs(entry.pending, job)
 			} else {
-				sanitizeRegressedCodexWindowAgainstBase(job, hasBase5h, base5h, baseResetAt5h, hasBase7d, base7d, baseResetAt7d)
 				entry.pending = job
 			}
 		}
 		return true, false
-	}
-
-	if job != nil {
-		sanitizeRegressedCodexWindowAgainstBase(job, hasBase5h, base5h, baseResetAt5h, hasBase7d, base7d, baseResetAt7d)
-		metrics = job.metrics
 	}
 
 	entry.inFlight = true
@@ -1042,6 +1132,20 @@ func (t *accountWriteThrottle) TryBeginCodexSnapshot(
 	}
 
 	return true, true
+}
+
+// SetPendingBridgeBlockGen attaches a short runtime bridge-lock generation to
+// an already-queued pending job under the throttle mutex without racing the
+// active persist worker.
+func (t *accountWriteThrottle) SetPendingBridgeBlockGen(id int64, gen uint64) {
+	if t == nil || id <= 0 || gen == 0 {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if entry := t.codexByID[id]; entry != nil && entry.pending != nil {
+		entry.pending.bridgeBlockGen = gen
+	}
 }
 
 // FinishCodexSnapshot records the outcome of an in-flight persist job.
@@ -1172,6 +1276,7 @@ type OpenAIGatewayService struct {
 	openaiOAuth429WindowCount           atomic.Int64
 	openaiWSRetryMetrics                openAIWSRetryMetrics
 	responseHeaderFilter                *responseheaders.CompiledHeaderFilter
+	codexSnapshotThrottleOnce           sync.Once
 	codexSnapshotThrottle               *accountWriteThrottle
 	modelAvailabilityDiagCache          modelAvailabilityDiagnosisCache
 	openAIModelsCache                   openAIModelsCache
@@ -1407,10 +1512,15 @@ func (s *OpenAIGatewayService) ReplaceModelInBody(body []byte, newModel string) 
 }
 
 func (s *OpenAIGatewayService) getCodexSnapshotThrottle() *accountWriteThrottle {
-	if s != nil && s.codexSnapshotThrottle != nil {
-		return s.codexSnapshotThrottle
+	if s == nil {
+		return defaultOpenAICodexSnapshotPersistThrottle
 	}
-	return defaultOpenAICodexSnapshotPersistThrottle
+	s.codexSnapshotThrottleOnce.Do(func() {
+		if s.codexSnapshotThrottle == nil {
+			s.codexSnapshotThrottle = newAccountWriteThrottle(openAICodexSnapshotPersistMinInterval)
+		}
+	})
+	return s.codexSnapshotThrottle
 }
 
 func (s *OpenAIGatewayService) billingDeps() *billingDeps {

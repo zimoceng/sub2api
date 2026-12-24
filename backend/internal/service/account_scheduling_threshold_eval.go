@@ -200,11 +200,12 @@ func openAIThresholdCandidateForAccount(account *Account, window string, now tim
 	if account == nil {
 		return nil
 	}
-	// 与 shouldAutoPauseOpenAIAccountByQuota 保持单一口径：
-	// 当账号开启自动用卡、该窗口未禁用且存在新鲜可用卡时，跳过普通 5h/7d 调度阈值
-	// 的硬停锁定，避免在普通暂停阈值（如 65%）提前写入 TempUnschedulableUntil 误锁。
-	// 达到自动用卡消费阈值后由 shouldAutoPauseOpenAIAccountByQuota 退出调度并触发用卡。
-	if _, bypass := openAIAutoResetWindowBypassNormalPause(account, window, now); bypass {
+	// 当账号开启自动用卡且该窗口未禁用时，只要尚未新鲜确认无卡（包括有卡以及
+	// nil/checking/stale/failed/resetting 等待查卡态），禁止提前写入多小时的
+	// 持久化 TempUnschedulableUntil 硬锁；此期间由 shouldAutoPauseOpenAIAccountByQuota
+	// 的可逆软暂停（quota_auto_reset_credit_check_*）+ 短周期桥接锁承接查卡与用卡。
+	// 仅在新鲜确认无卡或该窗口未启用自动用卡时，才放行普通 5h/7d 硬停阈值评估。
+	if openAIAutoResetWindowDefersHardScheduleLock(account, window, now) {
 		return nil
 	}
 	return openAIThresholdCandidate(account.Extra, window, now)

@@ -1047,3 +1047,110 @@ func TestAdminUpdateAccount_StripsAutoResetCreditKeysWhenTypeChangesOffOAuth(t *
 		require.NotContains(t, updated.Extra, key)
 	}
 }
+
+type autoResetTestClearRecoverer struct {
+	autoResetTestRecoverer
+	clearedIDs []int64
+}
+
+func (r *autoResetTestClearRecoverer) ClearTempUnschedulable(_ context.Context, accountID int64) error {
+	r.clearedIDs = append(r.clearedIDs, accountID)
+	return nil
+}
+
+func TestOpenAIAutoReset_FinalizeWithoutRedeemClearsThresholdTempUnschedWhenCreditAvailable(t *testing.T) {
+	now := time.Now().UTC()
+	until := now.Add(3 * time.Hour)
+	reason5h := BuildDetailedAccountSchedulingThresholdReason(AccountSchedulingThresholdReasonInput{
+		Platform:         PlatformOpenAI,
+		Window:           "5h",
+		ThresholdPercent: 65,
+		UsedPercent:      66.0,
+		Until:            until,
+		Now:              now,
+	})
+
+	t.Run("clears account_scheduling_threshold lock on auto-reset-managed window when credits are confirmed available", func(t *testing.T) {
+		account := &Account{
+			ID:                      507,
+			Platform:                PlatformOpenAI,
+			Type:                    AccountTypeOAuth,
+			Status:                  StatusActive,
+			Schedulable:             true,
+			TempUnschedulableUntil:  &until,
+			TempUnschedulableReason: reason5h,
+			Extra: map[string]any{
+				OpenAIAutoResetCreditEnabledExtraKey:     true,
+				OpenAIAutoResetCredit5hThresholdExtraKey: 0.90,
+				OpenAIAutoResetCredit7dThresholdExtraKey: 0.95,
+				"auto_pause_5h_threshold":                0.65,
+				"codex_5h_used_percent":                  66.0,
+				"codex_5h_reset_at":                      until.Format(time.RFC3339),
+				"codex_usage_updated_at":                 now.Format(time.RFC3339),
+			},
+		}
+		repo := &autoResetTestAccountRepo{account: account}
+		recoverer := &autoResetTestClearRecoverer{}
+		quota := &autoResetTestQuota{
+			usage: &OpenAIQuotaUsage{
+				FetchedAt: now.Unix(),
+				RateLimit: &OpenAIRateLimit{
+					PrimaryWindow: &OpenAIRateLimitWindow{
+						UsedPercent:        66,
+						LimitWindowSeconds: 5 * 3600,
+						ResetAfterSeconds:  3 * 3600,
+						ResetAt:            until.Unix(),
+					},
+				},
+				RateLimitResetCredits: &OpenAIRateLimitResetCredits{AvailableCount: 2},
+			},
+		}
+		svc := NewOpenAIQuotaAutoResetService(repo, quota, recoverer, NewIdempotencyCoordinator(newInMemoryIdempotencyRepo(), DefaultIdempotencyConfig()), nil, nil, nil)
+
+		require.NoError(t, svc.evaluateAccount(context.Background(), account.ID))
+		require.Equal(t, OpenAIAutoResetStatusAvailable, repo.stateForTest().Status)
+		require.Equal(t, 2, repo.stateForTest().AvailableCount)
+		require.Equal(t, []int64{account.ID}, recoverer.clearedIDs, "confirming available credit must clear scheduling-threshold TempUnschedulable on managed window")
+	})
+
+	t.Run("does NOT clear non-threshold TempUnschedulable or disabled auto-reset window", func(t *testing.T) {
+		account := &Account{
+			ID:                      508,
+			Platform:                PlatformOpenAI,
+			Type:                    AccountTypeOAuth,
+			Status:                  StatusActive,
+			Schedulable:             true,
+			TempUnschedulableUntil:  &until,
+			TempUnschedulableReason: reason5h,
+			Extra: map[string]any{
+				OpenAIAutoResetCreditEnabledExtraKey:     true,
+				OpenAIAutoResetCredit5hDisabledExtraKey:  true,
+				OpenAIAutoResetCredit7dThresholdExtraKey: 0.95,
+				"auto_pause_7d_threshold":                0.65,
+				"codex_7d_used_percent":                  66.0,
+				"codex_7d_reset_at":                      now.Add(24 * time.Hour).Format(time.RFC3339),
+				"codex_usage_updated_at":                 now.Format(time.RFC3339),
+			},
+		}
+		repo := &autoResetTestAccountRepo{account: account}
+		recoverer := &autoResetTestClearRecoverer{}
+		quota := &autoResetTestQuota{
+			usage: &OpenAIQuotaUsage{
+				FetchedAt: now.Unix(),
+				RateLimit: &OpenAIRateLimit{
+					PrimaryWindow: &OpenAIRateLimitWindow{
+						UsedPercent:        66,
+						LimitWindowSeconds: 7 * 24 * 3600,
+						ResetAfterSeconds:  24 * 3600,
+						ResetAt:            now.Add(24 * time.Hour).Unix(),
+					},
+				},
+				RateLimitResetCredits: &OpenAIRateLimitResetCredits{AvailableCount: 2},
+			},
+		}
+		svc := NewOpenAIQuotaAutoResetService(repo, quota, recoverer, NewIdempotencyCoordinator(newInMemoryIdempotencyRepo(), DefaultIdempotencyConfig()), nil, nil, nil)
+
+		require.NoError(t, svc.evaluateAccount(context.Background(), account.ID))
+		require.Empty(t, recoverer.clearedIDs, "5h is disabled in auto-reset config so its threshold lock must remain untouched")
+	})
+}

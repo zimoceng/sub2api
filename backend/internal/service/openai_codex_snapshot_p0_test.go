@@ -718,6 +718,30 @@ func TestRecheckOpenAIAccountSchedulableLatest(t *testing.T) {
 		require.NotNil(t, latest)
 		require.Empty(t, reason)
 	})
+
+	t.Run("Low-2 parentAccountLookup returns nil when GetByID returns (nil, nil) without stale cache fallback", func(t *testing.T) {
+		parentID := int64(53009)
+		staleCachedParent := makeAcc(parentID, true, nil)
+		staleCachedParent.Credentials = map[string]any{"access_token": "tok-parent"}
+		repo := &codexP0NilAccountRepoStub{}
+		snapCache := &codexP0SchedulerCacheStub{
+			accounts: map[int64]*Account{parentID: staleCachedParent},
+		}
+		svc := newP0CodexGatewayService(t, newCodexP0AccountRepoStub(), nil, `{"openai":100}`)
+		svc.accountRepo = repo
+		svc.schedulerSnapshot = NewSchedulerSnapshotService(snapCache, nil, repo, nil, &config.Config{})
+
+		got := svc.parentAccountLookup(context.Background())(parentID)
+		require.Nil(t, got, "GetByID returning (nil, nil) must not fall back to stale schedulerSnapshot")
+	})
+}
+
+type codexP0NilAccountRepoStub struct {
+	AccountRepository
+}
+
+func (*codexP0NilAccountRepoStub) GetByID(context.Context, int64) (*Account, error) {
+	return nil, nil
 }
 
 type codexP0SchedulerCacheStub struct {
@@ -888,8 +912,13 @@ func TestCodexSnapshotThrottle_H3MonotonicMergeAndResetAtGuard(t *testing.T) {
 		require.NotContains(t, next.updates, "codex_5h_used_percent", "regressed 5h keys must be stripped so DB high watermark is not overwritten")
 		require.NotContains(t, next.updates, "codex_secondary_used_percent")
 		require.Equal(t, 36.0, next.updates["codex_7d_used_percent"])
-		require.Equal(t, 80.0, next.metrics.used5h)
+		require.False(t, next.metrics.has5h, "stripped window must clear has5h instead of forging baseline")
+		require.Zero(t, next.metrics.used5h)
 		require.Nil(t, throttle.FinishCodexSnapshot(accID, next, nil))
+		throttle.mu.Lock()
+		require.Equal(t, 80.0, throttle.codexByID[accID].last5h, "committed 5h watermark from j1 must remain intact")
+		require.Equal(t, 36.0, throttle.codexByID[accID].last7d)
+		throttle.mu.Unlock()
 	})
 
 	t.Run("L-2 evict throttles >4096 map scans by minimum interval", func(t *testing.T) {
@@ -1176,4 +1205,565 @@ func TestCloneAccountWithCodexUpdates_M3ClearsStaleResetAfterSeconds(t *testing.
 	require.NotContains(t, cloned.Extra, "codex_5h_reset_after_seconds")
 	_, hasReset := openAICodexWindowResetAt(cloned.Extra, "5h")
 	require.False(t, hasReset, "stale reset_after_seconds must not synthesize a fake future reset_at")
+}
+
+func TestUpdateCodexUsageSnapshot_High1_AutoResetPendingDefersHardLock(t *testing.T) {
+	now := time.Now().UTC()
+
+	for _, tc := range []struct {
+		name  string
+		state any
+	}{
+		{name: "nil credit state", state: nil},
+		{
+			name: "stale credit state",
+			state: map[string]any{
+				"status":          OpenAIAutoResetStatusAvailable,
+				"available_count": 2,
+				"checked_at":      now.Add(-2 * time.Hour).Format(time.RFC3339),
+			},
+		},
+		{
+			name: "checking credit state",
+			state: map[string]any{
+				"status":     OpenAIAutoResetStatusChecking,
+				"checked_at": now.Add(-15 * time.Second).Format(time.RFC3339),
+			},
+		},
+		{
+			name: "failed credit state",
+			state: map[string]any{
+				"status":     OpenAIAutoResetStatusFailed,
+				"checked_at": now.Add(-time.Minute).Format(time.RFC3339),
+				"error_code": "RESET_CREDIT_QUERY_FAILED",
+			},
+		},
+	} {
+		t.Run("pending "+tc.name+" does not persist multi-hour TempUnschedulableUntil on 5h=66%", func(t *testing.T) {
+			extra := map[string]any{
+				"auto_pause_5h_threshold":                0.65,
+				"auto_pause_7d_threshold":                0.85,
+				OpenAIAutoResetCreditEnabledExtraKey:     true,
+				OpenAIAutoResetCredit5hThresholdExtraKey: 0.90,
+				OpenAIAutoResetCredit7dThresholdExtraKey: 0.95,
+			}
+			if tc.state != nil {
+				extra[OpenAIAutoResetCreditStateExtraKey] = tc.state
+			}
+			acc := &Account{
+				ID:          61001,
+				Platform:    PlatformOpenAI,
+				Type:        AccountTypeOAuth,
+				Status:      StatusActive,
+				Schedulable: true,
+				Extra:       extra,
+			}
+			repo := newCodexP0AccountRepoStub(acc)
+			svc := newP0CodexGatewayService(t, repo, nil, `{"openai":65}`)
+
+			svc.updateCodexUsageSnapshotAt(context.Background(), acc.ID, acc, ParseCodexRateLimitHeaders(makeCodexLimitHeaders("66", "40")), now)
+			select {
+			case updates := <-repo.updateExtraCh:
+				require.Equal(t, 66.0, updates["codex_5h_used_percent"])
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for UpdateExtra")
+			}
+			require.Eventually(t, func() bool {
+				return repo.getByIDCalls.Load() >= 1
+			}, 2*time.Second, 10*time.Millisecond)
+			require.Zero(t, repo.tempUnschedCalls.Load(), "pending auto-reset state (%s) must NOT persist TempUnschedulableUntil", tc.name)
+			// Reversible soft pause must still protect scheduling during credit check.
+			latest, err := repo.GetByID(context.Background(), acc.ID)
+			require.NoError(t, err)
+			paused, pauseDec := shouldAutoPauseOpenAIAccountByQuota(context.Background(), latest)
+			require.True(t, paused)
+			require.Equal(t, "quota_auto_reset_credit_check_5h", pauseDec.reason)
+		})
+	}
+
+	for _, tc := range []struct {
+		name  string
+		state map[string]any
+	}{
+		{
+			name: "fresh no_credit",
+			state: map[string]any{
+				"status":          OpenAIAutoResetStatusNoCredit,
+				"available_count": 0,
+				"checked_at":      now.Add(-time.Minute).Format(time.RFC3339),
+			},
+		},
+		{
+			name: "fresh available with zero count",
+			state: map[string]any{
+				"status":          OpenAIAutoResetStatusAvailable,
+				"available_count": 0,
+				"checked_at":      now.Add(-time.Minute).Format(time.RFC3339),
+			},
+		},
+	} {
+		t.Run(tc.name+" immediately persists TempUnschedulableUntil on 5h=66%", func(t *testing.T) {
+			acc := &Account{
+				ID:          61002,
+				Platform:    PlatformOpenAI,
+				Type:        AccountTypeOAuth,
+				Status:      StatusActive,
+				Schedulable: true,
+				Extra: map[string]any{
+					"auto_pause_5h_threshold":                0.65,
+					"auto_pause_7d_threshold":                0.85,
+					OpenAIAutoResetCreditEnabledExtraKey:     true,
+					OpenAIAutoResetCredit5hThresholdExtraKey: 0.90,
+					OpenAIAutoResetCredit7dThresholdExtraKey: 0.95,
+					OpenAIAutoResetCreditStateExtraKey:       tc.state,
+				},
+			}
+			repo := newCodexP0AccountRepoStub(acc)
+			svc := newP0CodexGatewayService(t, repo, nil, `{"openai":65}`)
+
+			svc.updateCodexUsageSnapshotAt(context.Background(), acc.ID, acc, ParseCodexRateLimitHeaders(makeCodexLimitHeaders("66", "40")), now)
+			select {
+			case <-repo.tempUnschedCh:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("expected TempUnschedulableUntil to be persisted immediately for %s", tc.name)
+			}
+			require.Equal(t, int64(1), repo.tempUnschedCalls.Load())
+		})
+	}
+}
+
+func TestCodexSnapshot_High2_CrossOrientationMergeAndDualShortStrip(t *testing.T) {
+	t.Parallel()
+
+	t0 := time.Date(2026, 6, 3, 12, 0, 0, 0, time.UTC)
+	reset5h := t0.Add(3 * time.Hour)
+	reset7d := t0.Add(5 * 24 * time.Hour)
+
+	t.Run("cross-orientation merge existing(primary=7d,secondary=5h) + incoming(primary=5h,secondary=7d)", func(t *testing.T) {
+		t.Parallel()
+		existing := &codexSnapshotPersistJob{
+			accountID: 62001,
+			now:       t0,
+			metrics: codexSnapshotMetrics{
+				has5h: true, used5h: 80, resetAt5h: reset5h,
+				has7d: true, used7d: 30, resetAt7d: reset7d,
+				thresh5h: 65, thresh7d: 85,
+			},
+			updates: map[string]any{
+				"codex_5h_used_percent":                80.0,
+				"codex_5h_reset_after_seconds":         7200,
+				"codex_5h_window_minutes":              300,
+				"codex_5h_reset_at":                    reset5h.Format(time.RFC3339),
+				"codex_7d_used_percent":                30.0,
+				"codex_7d_reset_after_seconds":         432000,
+				"codex_7d_window_minutes":              10080,
+				"codex_7d_reset_at":                    reset7d.Format(time.RFC3339),
+				"codex_primary_used_percent":           30.0,
+				"codex_primary_reset_after_seconds":    432000,
+				"codex_primary_window_minutes":         10080,
+				"codex_secondary_used_percent":         80.0,
+				"codex_secondary_reset_after_seconds":  7200,
+				"codex_secondary_window_minutes":       300,
+				"codex_primary_over_secondary_percent": 37.5,
+				"codex_usage_updated_at":               t0.Format(time.RFC3339),
+			},
+		}
+		incoming := &codexSnapshotPersistJob{
+			accountID: 62001,
+			now:       t0.Add(2 * time.Second),
+			metrics: codexSnapshotMetrics{
+				has5h: true, used5h: 62, resetAt5h: reset5h,
+				has7d: true, used7d: 42, resetAt7d: reset7d,
+				thresh5h: 65, thresh7d: 85,
+			},
+			updates: map[string]any{
+				"codex_5h_used_percent":                62.0,
+				"codex_5h_reset_after_seconds":         7100,
+				"codex_5h_window_minutes":              300,
+				"codex_5h_reset_at":                    reset5h.Format(time.RFC3339),
+				"codex_7d_used_percent":                42.0,
+				"codex_7d_reset_after_seconds":         431900,
+				"codex_7d_window_minutes":              10080,
+				"codex_7d_reset_at":                    reset7d.Format(time.RFC3339),
+				"codex_primary_used_percent":           62.0,
+				"codex_primary_reset_after_seconds":    7100,
+				"codex_primary_window_minutes":         300,
+				"codex_secondary_used_percent":         42.0,
+				"codex_secondary_reset_after_seconds":  431900,
+				"codex_secondary_window_minutes":       10080,
+				"codex_primary_over_secondary_percent": 147.6,
+				"codex_usage_updated_at":               t0.Add(2 * time.Second).Format(time.RFC3339),
+			},
+		}
+
+		// take5h=false (keep existing 5h=80), take7d=true (take incoming 7d=42).
+		// Target orientation adopts incoming (primary=5h, secondary=7d).
+		merged := mergeCodexSnapshotPersistJobs(existing, incoming)
+		require.NotNil(t, merged)
+		require.Equal(t, 80.0, merged.updates["codex_5h_used_percent"])
+		require.Equal(t, 300, merged.updates["codex_5h_window_minutes"])
+		require.Equal(t, 7200, merged.updates["codex_5h_reset_after_seconds"])
+		require.Equal(t, 42.0, merged.updates["codex_7d_used_percent"])
+		require.Equal(t, 10080, merged.updates["codex_7d_window_minutes"])
+		require.Equal(t, 431900, merged.updates["codex_7d_reset_after_seconds"])
+
+		// Primary slot must be remapped cleanly to existing's 5h=80, secondary slot to incoming's 7d=42.
+		require.Equal(t, 80.0, merged.updates["codex_primary_used_percent"])
+		require.Equal(t, 300, merged.updates["codex_primary_window_minutes"])
+		require.Equal(t, 7200, merged.updates["codex_primary_reset_after_seconds"])
+		require.Equal(t, 42.0, merged.updates["codex_secondary_used_percent"])
+		require.Equal(t, 10080, merged.updates["codex_secondary_window_minutes"])
+		require.Equal(t, 431900, merged.updates["codex_secondary_reset_after_seconds"])
+		require.NotContains(t, merged.updates, "codex_primary_over_secondary_percent", "spliced windows must drop stale primary/secondary ratio")
+
+		// Opposite take split (take5h=true, take7d=false) must also stay conflict-free.
+		incomingHigher5h := *incoming
+		incomingHigher5h.metrics.used5h = 88
+		incomingHigher5h.metrics.used7d = 20
+		incomingHigher5h.updates = map[string]any{
+			"codex_5h_used_percent":                88.0,
+			"codex_5h_reset_after_seconds":         7000,
+			"codex_5h_window_minutes":              300,
+			"codex_5h_reset_at":                    reset5h.Format(time.RFC3339),
+			"codex_7d_used_percent":                20.0,
+			"codex_7d_reset_after_seconds":         431800,
+			"codex_7d_window_minutes":              10080,
+			"codex_7d_reset_at":                    reset7d.Format(time.RFC3339),
+			"codex_primary_used_percent":           88.0,
+			"codex_primary_reset_after_seconds":    7000,
+			"codex_primary_window_minutes":         300,
+			"codex_secondary_used_percent":         20.0,
+			"codex_secondary_reset_after_seconds":  431800,
+			"codex_secondary_window_minutes":       10080,
+			"codex_primary_over_secondary_percent": 440.0,
+			"codex_usage_updated_at":               t0.Add(3 * time.Second).Format(time.RFC3339),
+		}
+		merged2 := mergeCodexSnapshotPersistJobs(existing, &incomingHigher5h)
+		require.Equal(t, 88.0, merged2.updates["codex_5h_used_percent"])
+		require.Equal(t, 88.0, merged2.updates["codex_primary_used_percent"])
+		require.Equal(t, 300, merged2.updates["codex_primary_window_minutes"])
+		require.Equal(t, 30.0, merged2.updates["codex_7d_used_percent"])
+		require.Equal(t, 30.0, merged2.updates["codex_secondary_used_percent"])
+		require.Equal(t, 10080, merged2.updates["codex_secondary_window_minutes"])
+		require.Equal(t, 432000, merged2.updates["codex_secondary_reset_after_seconds"])
+		require.NotContains(t, merged2.updates, "codex_primary_over_secondary_percent")
+	})
+
+	t.Run("dual short windows (120m/300m) stripped together leave zero primary/secondary/canonical remnants", func(t *testing.T) {
+		t.Parallel()
+		job := &codexSnapshotPersistJob{
+			accountID: 62002,
+			now:       t0,
+			metrics: codexSnapshotMetrics{
+				has5h: true, used5h: 40, resetAt5h: reset5h,
+				has7d: true, used7d: 25, resetAt7d: reset7d,
+			},
+			updates: map[string]any{
+				"codex_5h_used_percent":                40.0,
+				"codex_5h_reset_after_seconds":         3600,
+				"codex_5h_window_minutes":              120,
+				"codex_5h_reset_at":                    reset5h.Format(time.RFC3339),
+				"codex_7d_used_percent":                25.0,
+				"codex_7d_reset_after_seconds":         7200,
+				"codex_7d_window_minutes":              300,
+				"codex_7d_reset_at":                    reset7d.Format(time.RFC3339),
+				"codex_primary_used_percent":           40.0,
+				"codex_primary_reset_after_seconds":    3600,
+				"codex_primary_window_minutes":         120,
+				"codex_secondary_used_percent":         25.0,
+				"codex_secondary_reset_after_seconds":  7200,
+				"codex_secondary_window_minutes":       300,
+				"codex_primary_over_secondary_percent": 160.0,
+				"codex_usage_updated_at":               t0.Format(time.RFC3339),
+			},
+		}
+
+		sanitizeRegressedCodexWindowAgainstBase(job, true, 70, reset5h, true, 50, reset7d)
+
+		require.False(t, job.metrics.has5h)
+		require.False(t, job.metrics.has7d)
+		require.Zero(t, job.metrics.used5h)
+		require.Zero(t, job.metrics.used7d)
+		for _, k := range []string{
+			"codex_5h_used_percent", "codex_5h_reset_after_seconds", "codex_5h_window_minutes", "codex_5h_reset_at",
+			"codex_7d_used_percent", "codex_7d_reset_after_seconds", "codex_7d_window_minutes", "codex_7d_reset_at",
+			"codex_primary_used_percent", "codex_primary_reset_after_seconds", "codex_primary_window_minutes",
+			"codex_secondary_used_percent", "codex_secondary_reset_after_seconds", "codex_secondary_window_minutes",
+			"codex_primary_over_secondary_percent",
+		} {
+			require.NotContains(t, job.updates, k, "key %s must be completely removed when both dual-short windows are stripped", k)
+		}
+	})
+}
+
+func TestCodexSnapshotThrottle_High3_BaselineSanitizeAndNoFalseCommit(t *testing.T) {
+	t.Parallel()
+
+	t0 := time.Date(2026, 6, 3, 12, 0, 0, 0, time.UTC)
+	reset5h := t0.Add(3 * time.Hour)
+	reset7d := t0.Add(5 * 24 * time.Hour)
+
+	makeUpdates := func(u5h, u7d float64, at time.Time) map[string]any {
+		return map[string]any{
+			"codex_5h_used_percent":          u5h,
+			"codex_5h_reset_at":              reset5h.Format(time.RFC3339),
+			"codex_5h_window_minutes":        300,
+			"codex_secondary_used_percent":   u5h,
+			"codex_secondary_window_minutes": 300,
+			"codex_7d_used_percent":          u7d,
+			"codex_7d_reset_at":              reset7d.Format(time.RFC3339),
+			"codex_7d_window_minutes":        10080,
+			"codex_primary_used_percent":     u7d,
+			"codex_primary_window_minutes":   10080,
+			"codex_usage_updated_at":         at.Format(time.RFC3339),
+		}
+	}
+	makeMetrics := func(u5h, u7d float64) codexSnapshotMetrics {
+		return codexSnapshotMetrics{
+			has5h: true, used5h: u5h, resetAt5h: reset5h,
+			has7d: true, used7d: u7d, resetAt7d: reset7d,
+			thresh5h: 65, thresh7d: 85,
+		}
+	}
+
+	t.Run("path A: inFlight(5h=80,7d=30) + pending(7d-only=40) + incoming(5h=50,7d=46) never persists regressed 5h=50", func(t *testing.T) {
+		t.Parallel()
+		throttle := newAccountWriteThrottle(30 * time.Second)
+		const accID int64 = 63001
+
+		mInFlight := makeMetrics(80, 30)
+		jInFlight := &codexSnapshotPersistJob{accountID: accID, metrics: mInFlight, now: t0, updates: makeUpdates(80, 30, t0)}
+		accepted, startWorker := throttle.TryBeginCodexSnapshot(accID, t0, mInFlight, jInFlight)
+		require.True(t, accepted)
+		require.True(t, startWorker)
+
+		// First pending has regressed 5h=55 and rising 7d=40 -> sanitized to 7d-only pending.
+		mPend1 := makeMetrics(55, 40)
+		jPend1 := &codexSnapshotPersistJob{accountID: accID, metrics: mPend1, now: t0.Add(time.Second), updates: makeUpdates(55, 40, t0.Add(time.Second))}
+		accepted, startWorker = throttle.TryBeginCodexSnapshot(accID, jPend1.now, mPend1, jPend1)
+		require.True(t, accepted)
+		require.False(t, startWorker)
+
+		// Second incoming while pending!=nil has regressed 5h=50 (below inFlight 80!) and rising 7d=46.
+		mPend2 := makeMetrics(50, 46)
+		jPend2 := &codexSnapshotPersistJob{accountID: accID, metrics: mPend2, now: t0.Add(2 * time.Second), updates: makeUpdates(50, 46, t0.Add(2*time.Second))}
+		accepted, startWorker = throttle.TryBeginCodexSnapshot(accID, jPend2.now, mPend2, jPend2)
+		require.True(t, accepted)
+		require.False(t, startWorker)
+
+		next := throttle.FinishCodexSnapshot(accID, jInFlight, nil)
+		require.NotNil(t, next)
+		require.False(t, next.metrics.has5h, "merged pending must not carry regressed 5h=50")
+		require.NotContains(t, next.updates, "codex_5h_used_percent")
+		require.NotContains(t, next.updates, "codex_secondary_used_percent")
+		require.True(t, next.metrics.has7d)
+		require.Equal(t, 46.0, next.metrics.used7d)
+		require.Equal(t, 46.0, next.updates["codex_7d_used_percent"])
+		require.Equal(t, 46.0, next.updates["codex_primary_used_percent"])
+		require.Nil(t, throttle.FinishCodexSnapshot(accID, next, nil))
+	})
+
+	t.Run("path B: failed inFlight(5h=66) followed by succeeded sanitized pending(7d=30) preserves last5h=50 so real 5h=66 penetrates", func(t *testing.T) {
+		t.Parallel()
+		throttle := newAccountWriteThrottle(30 * time.Second)
+		const accID int64 = 63002
+
+		// 1. Committed baseline in DB: 5h=50%, 7d=20%.
+		mBase := makeMetrics(50, 20)
+		jBase := &codexSnapshotPersistJob{accountID: accID, metrics: mBase, now: t0, updates: makeUpdates(50, 20, t0)}
+		accepted, startWorker := throttle.TryBeginCodexSnapshot(accID, t0, mBase, jBase)
+		require.True(t, accepted)
+		require.True(t, startWorker)
+		require.Nil(t, throttle.FinishCodexSnapshot(accID, jBase, nil))
+
+		// 2. High-watermark inFlight: 5h=66%, 7d=20% (will later FAIL DB write).
+		mHigh := makeMetrics(66, 20)
+		jHigh := &codexSnapshotPersistJob{accountID: accID, metrics: mHigh, now: t0.Add(time.Second), updates: makeUpdates(66, 20, t0.Add(time.Second)), thresholdBreached: true}
+		accepted, startWorker = throttle.TryBeginCodexSnapshot(accID, jHigh.now, mHigh, jHigh)
+		require.True(t, accepted)
+		require.True(t, startWorker)
+
+		// 3. While jHigh is inFlight, late 5h=52% + rising 7d=30% arrives -> sanitized to 7d-only pending.
+		mPend := makeMetrics(52, 30)
+		jPend := &codexSnapshotPersistJob{accountID: accID, metrics: mPend, now: t0.Add(2 * time.Second), updates: makeUpdates(52, 30, t0.Add(2*time.Second))}
+		accepted, startWorker = throttle.TryBeginCodexSnapshot(accID, jPend.now, mPend, jPend)
+		require.True(t, accepted)
+		require.False(t, startWorker)
+
+		// 4. jHigh FAILS to persist; sanitized pending (7d=30 only) pops next and SUCCEEDS.
+		next := throttle.FinishCodexSnapshot(accID, jHigh, errors.New("pg write failed"))
+		require.NotNil(t, next)
+		require.False(t, next.metrics.has5h)
+		require.Nil(t, throttle.FinishCodexSnapshot(accID, next, nil))
+
+		// Verify committed baseline kept last5h=50 (NOT falsely committed as 66!).
+		throttle.mu.Lock()
+		entry := throttle.codexByID[accID]
+		require.NotNil(t, entry)
+		require.True(t, entry.hasLast5h)
+		require.Equal(t, 50.0, entry.last5h, "sanitized 7d-only write must never falsely commit failed inFlight 5h=66")
+		require.Equal(t, 30.0, entry.last7d)
+		throttle.mu.Unlock()
+
+		// 5. Real 5h=66% arrives immediately after -> must penetrate 30s throttle and persist!
+		mRetry := makeMetrics(66, 30)
+		jRetry := &codexSnapshotPersistJob{accountID: accID, metrics: mRetry, now: t0.Add(3 * time.Second), updates: makeUpdates(66, 30, t0.Add(3*time.Second)), thresholdBreached: true}
+		accepted, startWorker = throttle.TryBeginCodexSnapshot(accID, jRetry.now, mRetry, jRetry)
+		require.True(t, accepted, "real 5h=66% must penetrate immediately because last5h stayed at 50%")
+		require.True(t, startWorker)
+		require.Equal(t, 66.0, jRetry.updates["codex_5h_used_percent"])
+		require.Nil(t, throttle.FinishCodexSnapshot(accID, jRetry, nil))
+	})
+}
+
+func TestCodexSnapshotThrottle_Medium1_FullyRegressedSnapshotAfter30sDropped(t *testing.T) {
+	t.Parallel()
+
+	t0 := time.Date(2026, 6, 3, 12, 0, 0, 0, time.UTC)
+	reset5h := t0.Add(3 * time.Hour)
+	reset7d := t0.Add(5 * 24 * time.Hour)
+
+	t.Run("TryBeginCodexSnapshot rejects fully regressed same-window snapshot even after >=30s", func(t *testing.T) {
+		t.Parallel()
+		throttle := newAccountWriteThrottle(30 * time.Second)
+		const accID int64 = 64001
+
+		mHigh := codexSnapshotMetrics{
+			has5h: true, used5h: 80, resetAt5h: reset5h,
+			has7d: true, used7d: 40, resetAt7d: reset7d,
+			thresh5h: 65, thresh7d: 85,
+		}
+		jHigh := &codexSnapshotPersistJob{
+			accountID: accID,
+			metrics:   mHigh,
+			now:       t0,
+			updates: map[string]any{
+				"codex_5h_used_percent":  80.0,
+				"codex_7d_used_percent":  40.0,
+				"codex_usage_updated_at": t0.Format(time.RFC3339),
+			},
+		}
+		accepted, startWorker := throttle.TryBeginCodexSnapshot(accID, t0, mHigh, jHigh)
+		require.True(t, accepted)
+		require.True(t, startWorker)
+		require.Nil(t, throttle.FinishCodexSnapshot(accID, jHigh, nil))
+
+		// 40 seconds later (>=30s), a late same-window response with BOTH windows regressed arrives.
+		mLate := codexSnapshotMetrics{
+			has5h: true, used5h: 55, resetAt5h: reset5h,
+			has7d: true, used7d: 35, resetAt7d: reset7d,
+			thresh5h: 65, thresh7d: 85,
+		}
+		jLate := &codexSnapshotPersistJob{
+			accountID: accID,
+			metrics:   mLate,
+			now:       t0.Add(40 * time.Second),
+			updates: map[string]any{
+				"codex_5h_used_percent":                55.0,
+				"codex_secondary_used_percent":         55.0,
+				"codex_secondary_window_minutes":       300,
+				"codex_7d_used_percent":                35.0,
+				"codex_primary_used_percent":           35.0,
+				"codex_primary_window_minutes":         10080,
+				"codex_primary_over_secondary_percent": 63.6,
+				"codex_usage_updated_at":               t0.Add(40 * time.Second).Format(time.RFC3339),
+			},
+		}
+		accepted, startWorker = throttle.TryBeginCodexSnapshot(accID, jLate.now, mLate, jLate)
+		require.False(t, accepted, "fully regressed same-window snapshot must be dropped instead of refreshing codex_usage_updated_at")
+		require.False(t, startWorker)
+	})
+
+	t.Run("end-to-end updateCodexUsageSnapshotAt does not call UpdateExtra on >=30s dual-regressed late snapshot", func(t *testing.T) {
+		acc := &Account{
+			ID:          64002,
+			Platform:    PlatformOpenAI,
+			Type:        AccountTypeOAuth,
+			Status:      StatusActive,
+			Schedulable: true,
+		}
+		repo := newCodexP0AccountRepoStub(acc)
+		svc := newP0CodexGatewayService(t, repo, nil, `{"openai":100}`)
+
+		makeSnap := func(u5h, u7d float64, at time.Time) *OpenAICodexUsageSnapshot {
+			r5h := int(reset5h.Sub(at).Seconds())
+			r7d := int(reset7d.Sub(at).Seconds())
+			w5h := 300
+			w7d := 10080
+			ratio := 50.0
+			return &OpenAICodexUsageSnapshot{
+				PrimaryUsedPercent:          &u7d,
+				PrimaryResetAfterSeconds:    &r7d,
+				PrimaryWindowMinutes:        &w7d,
+				SecondaryUsedPercent:        &u5h,
+				SecondaryResetAfterSeconds:  &r5h,
+				SecondaryWindowMinutes:      &w5h,
+				PrimaryOverSecondaryPercent: &ratio,
+				UpdatedAt:                   at.Format(time.RFC3339),
+			}
+		}
+
+		// Commit 5h=80%, 7d=40% at t0.
+		svc.updateCodexUsageSnapshotAt(context.Background(), acc.ID, acc, makeSnap(80, 40, t0), t0)
+		select {
+		case updates := <-repo.updateExtraCh:
+			require.Equal(t, 80.0, updates["codex_5h_used_percent"])
+			require.Equal(t, 40.0, updates["codex_7d_used_percent"])
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for initial snapshot persist")
+		}
+		require.Eventually(t, func() bool {
+			svc.codexSnapshotThrottle.mu.Lock()
+			defer svc.codexSnapshotThrottle.mu.Unlock()
+			e := svc.codexSnapshotThrottle.codexByID[acc.ID]
+			return e != nil && !e.inFlight && e.hasLast5h && e.last5h == 80.0
+		}, 2*time.Second, 10*time.Millisecond)
+
+		// 45s later (>=30s), send same-window dual-regressed snapshot (5h=55%, 7d=35%):
+		// must NOT call UpdateExtra to refresh codex_usage_updated_at!
+		svc.updateCodexUsageSnapshotAt(context.Background(), acc.ID, acc, makeSnap(55, 35, t0.Add(45*time.Second)), t0.Add(45*time.Second))
+		require.Equal(t, int64(1), repo.updateExtraCalls.Load(), "fully regressed >=30s late snapshot must not call UpdateExtra")
+		select {
+		case unexpected := <-repo.updateExtraCh:
+			t.Fatalf("unexpected UpdateExtra call for fully regressed snapshot: %#v", unexpected)
+		case <-time.After(50 * time.Millisecond):
+		}
+	})
+}
+
+func TestUpdateCodexUsageSnapshot_Low1_RejectedDuplicateDoesNotLeaveBridgeLock(t *testing.T) {
+	now := time.Now().UTC()
+	acc := &Account{
+		ID:          65001,
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeOAuth,
+		Status:      StatusActive,
+		Schedulable: true,
+		Extra:       map[string]any{"auto_pause_5h_threshold": 0.65},
+	}
+	repo := newCodexP0AccountRepoStub(acc)
+	svc := newP0CodexGatewayService(t, repo, nil, `{"openai":65}`)
+
+	// 1. First 66% persists and locks.
+	snap := ParseCodexRateLimitHeaders(makeCodexLimitHeaders("66", "40"))
+	svc.updateCodexUsageSnapshotAt(context.Background(), acc.ID, acc, snap, now)
+	select {
+	case <-repo.tempUnschedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for initial TempUnschedulable")
+	}
+	require.Eventually(t, func() bool {
+		svc.codexSnapshotThrottle.mu.Lock()
+		defer svc.codexSnapshotThrottle.mu.Unlock()
+		e := svc.codexSnapshotThrottle.codexByID[acc.ID]
+		return e != nil && !e.inFlight && e.hasLast5h
+	}, 2*time.Second, 10*time.Millisecond)
+
+	// Clear the runtime bridge block (e.g. admin reset) and send an identical throttled duplicate 2s later.
+	svc.ClearAccountSchedulingBlock(acc.ID)
+	require.False(t, svc.isOpenAIAccountRuntimeBlocked(acc))
+
+	svc.updateCodexUsageSnapshotAt(context.Background(), acc.ID, acc, snap, now.Add(2*time.Second))
+	require.False(t, svc.isOpenAIAccountRuntimeBlocked(acc), "throttled duplicate snapshot must not install an orphaned 10s bridge lock")
+	require.Equal(t, int64(1), repo.updateExtraCalls.Load())
 }
