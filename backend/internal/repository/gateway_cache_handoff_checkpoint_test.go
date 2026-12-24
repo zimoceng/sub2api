@@ -15,9 +15,10 @@ import (
 )
 
 type handoffCheckpointRedisHook struct {
-	mu           sync.Mutex
-	setDeadlines []time.Duration
-	getDeadlines []time.Duration
+	mu             sync.Mutex
+	setDeadlines   []time.Duration
+	setNXDeadlines []time.Duration
+	getDeadlines   []time.Duration
 }
 
 func (h *handoffCheckpointRedisHook) DialHook(next redis.DialHook) redis.DialHook { return next }
@@ -26,9 +27,27 @@ func (h *handoffCheckpointRedisHook) ProcessHook(next redis.ProcessHook) redis.P
 	return func(ctx context.Context, cmd redis.Cmder) error {
 		switch cmd.Name() {
 		case "set":
+			args := cmd.Args()
+			isNX := false
+			for _, a := range args {
+				if s, ok := a.(string); ok && strings.EqualFold(s, "nx") {
+					isNX = true
+					break
+				}
+			}
 			h.mu.Lock()
 			if deadline, ok := ctx.Deadline(); ok {
-				h.setDeadlines = append(h.setDeadlines, time.Until(deadline))
+				if isNX {
+					h.setNXDeadlines = append(h.setNXDeadlines, time.Until(deadline))
+				} else {
+					h.setDeadlines = append(h.setDeadlines, time.Until(deadline))
+				}
+			}
+			h.mu.Unlock()
+		case "setnx":
+			h.mu.Lock()
+			if deadline, ok := ctx.Deadline(); ok {
+				h.setNXDeadlines = append(h.setNXDeadlines, time.Until(deadline))
 			}
 			h.mu.Unlock()
 		case "get":
@@ -167,4 +186,63 @@ func TestGatewayCacheHandoffCheckpoint_NilClientReturnsError(t *testing.T) {
 	got, err := cache.GetHandoffCheckpoint(context.Background(), "d1")
 	require.Error(t, err)
 	require.Empty(t, got)
+	claimed, err := cache.TryClaimHandoffCheckpointGeneration(context.Background(), "d1", time.Minute)
+	require.Error(t, err)
+	require.False(t, claimed)
+}
+
+func TestGatewayCacheHandoffCheckpoint_DistributedSingleflightLock(t *testing.T) {
+	mr := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	hook := &handoffCheckpointRedisHook{}
+	client.AddHook(hook)
+
+	cache, ok := NewGatewayCache(client).(service.OpenAIHandoffCheckpointCache)
+	require.True(t, ok)
+
+	longCtx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+
+	// Empty digest is a safe no-op returning (false, nil).
+	claimedEmpty, err := cache.TryClaimHandoffCheckpointGeneration(longCtx, "   ", time.Minute)
+	require.NoError(t, err)
+	require.False(t, claimedEmpty)
+
+	// First claim succeeds, sets openai:handoff_lock:<digest> = "1" with default 60s TTL when ttl <= 0.
+	claimed1, err := cache.TryClaimHandoffCheckpointGeneration(longCtx, " sha256_lock_a ", 0)
+	require.NoError(t, err)
+	require.True(t, claimed1)
+	require.True(t, mr.Exists(openAIHandoffCheckpointLockPrefix+"sha256_lock_a"))
+	val, err := mr.Get(openAIHandoffCheckpointLockPrefix + "sha256_lock_a")
+	require.NoError(t, err)
+	require.Equal(t, "1", val)
+	lockTTL := mr.TTL(openAIHandoffCheckpointLockPrefix + "sha256_lock_a")
+	require.Greater(t, lockTTL, 55*time.Second)
+	require.LessOrEqual(t, lockTTL, openAIHandoffCheckpointLockDefaultTTL)
+
+	// Concurrent/second replica claim on the same digest returns (false, nil).
+	claimed2, err := cache.TryClaimHandoffCheckpointGeneration(longCtx, "sha256_lock_a", 60*time.Second)
+	require.NoError(t, err)
+	require.False(t, claimed2)
+
+	// Distinct digest can be claimed independently.
+	claimedOther, err := cache.TryClaimHandoffCheckpointGeneration(longCtx, "sha256_lock_b", 30*time.Second)
+	require.NoError(t, err)
+	require.True(t, claimedOther)
+
+	// After TTL expiry, lock can be claimed again.
+	mr.FastForward(61 * time.Second)
+	claimedAfterExpiry, err := cache.TryClaimHandoffCheckpointGeneration(longCtx, "sha256_lock_a", 60*time.Second)
+	require.NoError(t, err)
+	require.True(t, claimedAfterExpiry)
+
+	// Every lock command must enforce the <=500ms timeout cap even with a 10m parent deadline.
+	hook.mu.Lock()
+	defer hook.mu.Unlock()
+	require.Len(t, hook.setNXDeadlines, 4)
+	for i, d := range hook.setNXDeadlines {
+		require.Greater(t, d, time.Duration(0), "call %d", i)
+		require.LessOrEqual(t, d, openAIHandoffCheckpointLockTimeout, "call %d", i)
+	}
 }

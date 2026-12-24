@@ -97,20 +97,20 @@ Incoming OpenAI Request (/v1/responses, /v1/messages, /v1/chat/completions, WS)
 
 ## 4. Detailed Design (详细设计)
 
-### 4.1 Dual-Watermark Soft-Drain State Machine (双水位排水状态机)
+### 4.1 Dual-Watermark & Dual-Window (5h + 7d) Soft-Drain State Machine (双水位/双窗口排水状态机)
 
-Each OpenAI OAuth account with a valid, non-stale, non-reset 5h usage snapshot (`openAICanonicalQuotaWindows`, normalized `0..100` -> `util5h = usedPercent / 100.0`) falls into one of three logical zones:
+Each OpenAI OAuth account with valid, non-stale, non-reset 5h and/or 7d usage snapshots (`openAICanonicalQuotaWindows`, normalized `0..100` -> `util5h = used5h / 100.0`, `util7d = used7d / 100.0`) falls into one of three logical zones:
 
 | Zone | Condition | Existing Sticky Sessions | New Heavy Sessions | New Light Sessions |
 | --- | --- | --- | --- | --- |
-| **Fresh Runway** | `util5h < soft_drain_5h_threshold` | Allowed | **Preferred (Tier 1)** if `activeHeavy < max` | Fallback (Tier 2) |
-| **Draining** | `soft_drain_5h_threshold <= util5h < hard_stop_5h` | **Allowed (dedicated finish runway)** | Overflow only (Tier 3, never 503) | **Preferred (Tier 1 fragment harvest)** |
-| **Hard-Paused** | `util5h >= hard_stop_5h` (or `7d >= hard_stop_7d`) | Rejected (`quota_auto_pause`) -> seamless switch | Rejected | Rejected |
+| **Fresh Runway** | `util5h < soft_drain_5h_threshold` **AND** `util7d < soft_drain_7d_threshold` | Allowed | **Preferred (Tier 1)** if `activeHeavy < max` | Fallback (Tier 2) |
+| **Draining** | `util5h >= soft_drain_5h_threshold` **OR** `util7d >= soft_drain_7d_threshold` (while below hard stops) | **Allowed (dedicated finish runway)** | Overflow only (Tier 3, sorted by `max(util5h, util7d)` -> `activeHeavy`, never 503) | **Preferred (Tier 1 fragment harvest)** |
+| **Hard-Paused** | `util5h >= hard_stop_5h` (or `util7d >= hard_stop_7d`) | Rejected (`quota_auto_pause`) -> seamless switch | Rejected | Rejected |
 
 **Edge Cases**:
-- **API Key / No 5h Snapshot / Expired-Reset Window**: Treated as `util5h = 0` (`Fresh`, non-draining). API Key accounts (typically low-priority fallback) keep their existing priority ordering untouched.
-- **Misconfigured `hard_stop_5h <= soft_drain_5h`**: If an account's per-account `auto_pause_5h_threshold` is lower than or equal to `soft_drain_5h_threshold`, the account never enters Draining (transitions directly from Fresh to Hard-Paused).
-- **Stale Snapshot**: Reuses existing `openAICodexSnapshotStaleForPause` (2h TTL) and `openAIQuotaWindowReset` so expired 5h windows immediately return to `Fresh`.
+- **API Key / No Snapshot / Expired-Reset Window**: Treated as `Fresh`, non-draining. API Key accounts (typically low-priority fallback) keep their existing priority ordering untouched.
+- **Misconfigured `hard_stop <= soft_drain`**: Evaluated independently per window (`5h` and `7d`). If an account's per-account hard-pause threshold is lower than or equal to the corresponding soft-drain threshold, that window skips soft-drain to prevent deadlock while the other window continues working normally.
+- **Stale Snapshot**: Reuses existing `openAICodexSnapshotStaleForPause` (2h TTL), `openAIQuotaWindowResetPending`, and `openAIQuotaWindowReset` per window so expired 5h/7d windows immediately return to `Fresh`.
 
 ### 4.2 Zero-Copy Workload Classifier (轻/重会话画像分类)
 
@@ -187,8 +187,9 @@ All keys live under `gateway.openai_session_continuity` in `backend/internal/con
 
 | Config Key (`config.yaml`) | Env Var | Default | Valid Range | Recommended (Plus Pool) | Description |
 | --- | --- | --- | --- | --- | --- |
-| `enabled` | `GATEWAY_OPENAI_SESSION_CONTINUITY_ENABLED` | `false` | bool | `true` | Master opt-in switch (upstream behavior unchanged when `false`) |
+| `enabled` | `GATEWAY_OPENAI_SESSION_CONTINUITY_ENABLED` | `false` | bool | `true` | Master opt-in switch (upstream behavior unchanged & zero Redis ZSET writes when `false`) |
 | `soft_drain_5h_threshold` | `GATEWAY_OPENAI_SESSION_CONTINUITY_SOFT_DRAIN_5H_THRESHOLD` | `0.40` | `[0, 1]` | `0.40` (with hard stop `0.65`) | 5h utilization ratio where an account enters Draining for new heavy sessions |
+| `soft_drain_7d_threshold` | `GATEWAY_OPENAI_SESSION_CONTINUITY_SOFT_DRAIN_7D_THRESHOLD` | `0.70` | `[0, 1)` | `0.70` (with hard stop `0.85`) | 7d utilization ratio where an account enters Draining for new heavy sessions (`0` disables) |
 | `max_active_heavy_sessions` | `GATEWAY_OPENAI_SESSION_CONTINUITY_MAX_ACTIVE_HEAVY_SESSIONS` | `1` | int (`<=0` disables) | `1` (Plus) / `3` (Pro) | Soft cap of concurrent distinct active heavy sessions per account |
 | `heavy_session_ttl_seconds` | `GATEWAY_OPENAI_SESSION_CONTINUITY_HEAVY_SESSION_TTL_SECONDS` | `900` | `>= 0` | `900` (15m) | Sliding TTL for an active heavy session slot on an account |
 | `heavy_input_bytes_threshold` | `GATEWAY_OPENAI_SESSION_CONTINUITY_HEAVY_INPUT_BYTES_THRESHOLD` | `24576` | `>= 0` | `24576` (24 KB) | Request body size threshold classifying a request as Heavy |
@@ -267,7 +268,8 @@ Pre-Send Request (Lookup owners -> Strip foreign [+ optional Handoff Injection] 
      - Per-account ZSET `openai:heavy_sessions:<accountID>` (member = `sessionHash`, score = `expireUnixMs`, capped at 64 entries per account, TTL = `ttl + 60s`).
      - Reverse ownership key `openai:heavy_session_owner:<sessionHash>` → `<accountID>` enabling atomic cross-replica slot migration via Lua script (`touchActiveHeavySessionScript` / `releaseActiveHeavySessionScript`).
    - **Hot-Path Protection**:
-     - Writes update L1 synchronously + enqueue coalesced per-session async Redis persistence over a 32-slot bounded semaphore (`1s` timeout) paired with a short `<= 2s` local overlay so same-pod bursts immediately observe mutations without waiting on Redis.
+     - When `enabled=false`, only local L1 memory is updated for passive baseline metrics (`tracked_heavy_accounts` / `active_heavy_sessions`), emitting **zero** Redis ZSET reads or writes (`Touch`/`Release`/`BatchCount` == 0).
+     - When `enabled=true`, writes update L1 synchronously + enqueue coalesced per-session async Redis persistence over a 32-slot bounded semaphore (`1s` timeout) paired with a short `<= 2s` local overlay so same-pod bursts immediately observe mutations without waiting on Redis.
      - Candidate selection performs a single chunked Redis pipeline `ZCOUNT` + `ZSCORE` (`150ms` unconditional read timeout cap, 64 accounts/chunk, 512 accounts max) and fails open cleanly to L1 memory on Redis error/timeout.
    - **Observability**: Exposed via `heavy_session_store_backend` (`"redis"` | `"memory"`) and `sub2api_openai_session_continuity_heavy_session_store_redis` (`1` | `0`).
 
@@ -275,11 +277,10 @@ Pre-Send Request (Lookup owners -> Strip foreign [+ optional Handoff Injection] 
 
 When a long session relies on remote server-side compaction (`compaction` / `compaction_summary`), Account B cannot decrypt Account A's compacted history ciphertext even after Milestone 2 eliminates the `400` round-trip. Milestone 3B adds an **opt-in (`handoff_checkpoint_enabled=false` by default)** silent handoff distillation loop that uses Account A to crystallize a concise plain-text checkpoint *before* switching accounts, then seamlessly injects it in-place when Account B strips Account A's `compaction` item.
 
-1. **Two-Tier Checkpoint Cache (`OpenAIHandoffCheckpointCache` + `OpenAIWSStateStore`)**:
-   - Optional `GatewayCache` sub-interface (`BindHandoffCheckpoint`, `GetHandoffCheckpoint`) implemented by `*repository.gatewayCache`:
-     - Redis key: `openai:handoff_ckpt:<sha256_hex>`
-     - UTF-8-safe byte truncation cap: `8192` bytes (`openAIHandoffCheckpointMaxBytes`)
-     - Unconditional timeout caps: write `2s`, read `500ms`; default TTL `24h` (`handoff_cache_ttl_seconds = 86400`); missing key returns `("", nil)`.
+1. **Two-Tier Checkpoint Cache & Distributed Singleflight Lock (`OpenAIHandoffCheckpointCache` + `OpenAIWSStateStore`)**:
+   - Optional `GatewayCache` sub-interface (`BindHandoffCheckpoint`, `GetHandoffCheckpoint`, `TryClaimHandoffCheckpointGeneration`) implemented by `*repository.gatewayCache`:
+     - Checkpoint key: `openai:handoff_ckpt:<sha256_hex>` (UTF-8-safe truncation `<= 8192` bytes, write `2s`, read `500ms`, default TTL `24h`).
+     - Distributed singleflight lock key: `openai:handoff_lock:<sha256_hex>` (`SET ... 1 NX EX 60`, `500ms` timeout cap) preventing multi-replica duplicate generation for the same `compactionDigest` (Fail-Open to local `openaiHandoffInFlight` on Redis error/timeout).
    - Bounded L1 in `defaultOpenAIWSStateStore`: `handoffCheckpoints` capped at `4096` entries, incrementally swept in `maybeCleanup()`, 16-slot non-blocking async Redis writer (`context.Background()` + `2s`), and `2h` L1 backfill on Redis read hit (strict Fail-Open on error).
 2. **Zero Hot-Path Overhead & Pure Extractor**:
    - Pre-pruning guard: `bytes.Contains(payload, "compaction") && bytes.Contains(payload, "encrypted_content")` skips 99.9% of ordinary traffic with 0 JSON parses, 0 allocations, and 0 locks.
@@ -291,14 +292,14 @@ When a long session relies on remote server-side compaction (`compaction` / `com
 3. **Strict 6-Gate Trigger (`maybeTriggerOpenAIHandoffCheckpoint`)**:
    1. `cfg.Enabled && cfg.HandoffCheckpointEnabled` are both `true`;
    2. `account != nil && account.IsOpenAIOAuthLike() && account.ID > 0 && accessToken != "" && s.httpUpstream != nil`;
-   3. Account A's effective 5h utilization is inside `[handoff_warn_5h_threshold, 0.95)` (`openAIQuotaInHandoffWarnBand`, merging fresh `x-codex-*` response headers without mutating shared `account.Extra` and clearing stale expired `codex_5h_reset_at` when fresh headers omit `reset_after_seconds`) — allowing Account A to finish one last handoff even on the exact turn it crosses `65%` hard pause while still `< 95%`;
+   3. Account A's effective 5h utilization is inside `[handoff_warn_5h_threshold, 0.95)` **or** effective 7d utilization is inside `[warn_7d, 0.95)` (where `warn_7d` derives from `max(soft_drain_7d_threshold, hard_stop_7d - 0.10)` with `0.75` fallback, and neither active window has reached `0.95`; fresh `x-codex-*` response headers are merged without mutating shared `account.Extra` and expired `codex_{5h,7d}_reset_at` timestamps are cleared when omitted) — allowing Account A to finish one last handoff even on the exact turn it crosses `65%` 5h or `85%` 7d hard pause while still `< 95%`;
    4. Extracts latest compaction item from response output (owned by Account A) or falls back to request input **only after verifying `stateStore.GetEncryptedContentOwners[digest] == openAIEncryptedContentOwnerID(account)`** (never attempts to decrypt foreign ciphertexts);
    5. Skips if `digest` is inside the bounded L1 failure cooldown (`10m`, max `1024` entries) or if `stateStore.GetHandoffCheckpoint(ctx, digest)` is already cached;
-   6. Singleflight dedup (`sync.Map.LoadOrStore`) + 4-slot non-blocking semaphore (gracefully drops when saturated, releasing `inFlight` so no goroutine or map key ever leaks).
+   6. Local singleflight dedup (`sync.Map.LoadOrStore`) + 4-slot non-blocking semaphore + Redis NX distributed singleflight lock (`openai:handoff_lock:<sha256>`, `60s` TTL, `500ms` cap, Fail-Open on Redis error).
 4. **Authentic Identity & Fail-Closed Proxy Guard**:
-   - Detached `context.Background()` with `45s` timeout; resolves bound proxy via `resolveAccountBoundProxyURL(bgCtx, account, s.proxyRepo)` and aborts **100% Fail-Closed** (zero direct egress) on error or `blockedInitialProxyURL`. For Spark shadow accounts (`account.IsShadow()`), missing `accountRepo`, invalid `ParentAccountID`, or parent resolution errors likewise abort **Fail-Closed** with 0 upstream calls.
-   - Routes via `chatgptCodexURL` with Account A's canonical `ResolveAccountCodexIdentity` (`User-Agent`, `Originator`, `Version`), `Authorization: Bearer`, `chatgpt-account-id`, `Accept: text/event-stream`, and `withOpenAIBridgeAccountID` (ensuring traffic transits `codex-tls-bridge` with Account A's isolated Rust TLS pool and CookieJar).
-   - Sends neutral Codex OAuth Responses payload (`store: false`, `stream: true`, normalized model falling back to `gpt-5.4`, neutral `instructions` and prompt guided by `handoff_summary_max_tokens`, **zero `"sub2api"` branding**).
+   - Detached `context.Background()` with `45s` timeout; resolves `credAccount` **before** proxy resolution (for Spark shadow accounts, missing `accountRepo`, invalid `ParentAccountID`, or parent lookup errors abort **100% Fail-Closed**). When a shadow has `ProxyID == nil` (and no explicit shadow initial-proxy requirement), inherits and validates the parent `credAccount`'s bound proxy via `resolveAccountBoundProxyURL(bgCtx, proxyAccount, s.proxyRepo)` (**100% Fail-Closed**, zero direct egress).
+   - Routes via `chatgptCodexURL` with `credAccount`'s canonical `ResolveAccountCodexIdentity` (`User-Agent`, `Originator`, `Version`), `Authorization: Bearer`, `chatgpt-account-id`, `Accept: text/event-stream`, full official Codex session headers (`session-id`, `thread-id`, `x-client-request-id`, `x-codex-window-id`, Rust-serde `x-codex-turn-metadata` with canonical RFC 9562 UUIDv7s derived orthogonally from `credAccount` + `digest`), and `withOpenAIBridgeAccountID(reqCtx, credAccount)` / `credAccount.Concurrency` (ensuring traffic transits `codex-tls-bridge` with `credAccount`'s isolated Rust TLS pool and CookieJar).
+   - Sends neutral Codex OAuth Responses payload (`store: false`, `stream: true`, normalized model falling back to `gpt-5.4`, official model-matched `defaultCodexSynthInstructions(model)` base prompt, distillation instructions in the `user` message guided by `handoff_summary_max_tokens`, **strictly omitting `max_output_tokens`**, and **zero `"sub2api"` branding**).
    - Reads response via `io.LimitReader(resp.Body, 2<<20 + 1)` with strict terminal validation: SSE streams must reach a clean terminal `response.completed` / `response.done` or `[DONE]` with no `response.failed` / `error` / `response.incomplete` / failed-incomplete-cancelled status, no non-empty `error` object, no `scanner.Err()`, and no 2 MiB truncation; non-streaming JSON fallback similarly rejects failed/incomplete/cancelled statuses and non-empty `error` objects. Only verified complete summaries are UTF-8 safely trimmed `<= 8192` bytes, cached, and counted in `handoff_checkpoint_generated_total`. Any error / non-2xx / partial / failed output increments `handoff_checkpoint_failed_total` (plus 10m per-digest L1 cooldown), never writes partial fragments to L1/Redis, and **never penalizes or pauses Account A**.
 5. **Seamless In-Place Cross-Account Injection**:
    - Integrated directly into Milestone 2's pre-strip (`stripOpenAIInvalidEncryptedContent{Items,Raw,FromReplayItems}WithHandoff`), covering HTTP standard/passthrough, `/v1/messages`, WS `http_bridge`, Native WS, WSv2 passthrough, and Cursor `isResponsesShape`.

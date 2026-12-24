@@ -663,17 +663,24 @@ type stubHandoffCheckpointGatewayCache struct {
 	stubGatewayCache
 	mu             sync.Mutex
 	checkpoints    map[string]string
+	locks          map[string]time.Time
 	bindDelay      time.Duration
+	claimDelay     time.Duration
 	bindCalls      int
 	getCalls       int
+	claimCalls     int
 	lastBindTTL    time.Duration
 	lastBindCtxErr error
+	lastClaimTTL   time.Duration
+	lastClaimDelta time.Duration
 	getErr         error
+	claimErr       error
 }
 
 func newStubHandoffCheckpointGatewayCache() *stubHandoffCheckpointGatewayCache {
 	return &stubHandoffCheckpointGatewayCache{
 		checkpoints: make(map[string]string),
+		locks:       make(map[string]time.Time),
 	}
 }
 
@@ -698,6 +705,40 @@ func (c *stubHandoffCheckpointGatewayCache) GetHandoffCheckpoint(_ context.Conte
 		return "", c.getErr
 	}
 	return c.checkpoints[compactionDigest], nil
+}
+
+func (c *stubHandoffCheckpointGatewayCache) TryClaimHandoffCheckpointGeneration(ctx context.Context, compactionDigest string, ttl time.Duration) (bool, error) {
+	c.mu.Lock()
+	delay := c.claimDelay
+	c.mu.Unlock()
+	if delay > 0 {
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return false, ctx.Err()
+		case <-timer.C:
+		}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.claimCalls++
+	c.lastClaimTTL = ttl
+	if deadline, ok := ctx.Deadline(); ok {
+		c.lastClaimDelta = time.Until(deadline)
+	}
+	if c.claimErr != nil {
+		return false, c.claimErr
+	}
+	if c.locks == nil {
+		c.locks = make(map[string]time.Time)
+	}
+	now := time.Now()
+	if exp, ok := c.locks[compactionDigest]; ok && now.Before(exp) {
+		return false, nil
+	}
+	c.locks[compactionDigest] = now.Add(ttl)
+	return true, nil
 }
 
 func TestOpenAIWSStateStore_HandoffCheckpoint_AsyncPersistBackfillAndFailOpen(t *testing.T) {
@@ -786,4 +827,40 @@ func TestOpenAIWSStateStore_HandoffCheckpoint_BoundedCapacityAndIncrementalClean
 	store.handoffCheckpointsMu.RUnlock()
 	require.Equal(t, 1, remaining)
 	require.True(t, hasFresh)
+}
+
+func TestOpenAIWSStateStore_HandoffCheckpoint_DistributedSingleflightClaimAndFailOpen(t *testing.T) {
+	// Nil cache fails open to local singleflight.
+	nilStore := NewOpenAIWSStateStore(nil)
+	require.True(t, nilStore.TryClaimHandoffCheckpointGeneration(context.Background(), "digest_nil_cache", time.Minute))
+	require.False(t, nilStore.TryClaimHandoffCheckpointGeneration(context.Background(), "   ", time.Minute))
+
+	// Shared Redis cache: Pod A claims, Pod B is rejected; <=500ms timeout cap enforced.
+	sharedCache := newStubHandoffCheckpointGatewayCache()
+	podA := NewOpenAIWSStateStore(sharedCache)
+	podB := NewOpenAIWSStateStore(sharedCache)
+
+	longCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+
+	require.True(t, podA.TryClaimHandoffCheckpointGeneration(longCtx, "digest_shared_1", 0))
+	require.False(t, podB.TryClaimHandoffCheckpointGeneration(longCtx, "digest_shared_1", 60*time.Second))
+
+	sharedCache.mu.Lock()
+	require.Equal(t, 2, sharedCache.claimCalls)
+	require.Greater(t, sharedCache.lastClaimDelta, time.Duration(0))
+	require.LessOrEqual(t, sharedCache.lastClaimDelta, openAIHandoffCheckpointLockTimeout)
+	sharedCache.claimErr = errors.New("redis down")
+	sharedCache.mu.Unlock()
+
+	// Redis error fails open -> returns true so local singleflight handles dedup.
+	require.True(t, podB.TryClaimHandoffCheckpointGeneration(context.Background(), "digest_shared_1", time.Minute))
+
+	// Slow Redis exceeding 500ms cap fails open cleanly without hanging.
+	slowCache := newStubHandoffCheckpointGatewayCache()
+	slowCache.claimDelay = 2 * time.Second
+	slowStore := NewOpenAIWSStateStore(slowCache)
+	start := time.Now()
+	require.True(t, slowStore.TryClaimHandoffCheckpointGeneration(context.Background(), "digest_slow", time.Minute))
+	require.Less(t, time.Since(start), 900*time.Millisecond)
 }

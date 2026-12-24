@@ -62,6 +62,7 @@ func TestOpsHandler_GetOpenAISessionContinuityMetrics_JSONAndPrometheus(t *testi
 		require.Equal(t, 0, envelope.Code)
 		require.False(t, envelope.Data.Enabled)
 		require.InDelta(t, 0.40, envelope.Data.SoftDrain5hThreshold, 1e-9)
+		require.InDelta(t, 0.70, envelope.Data.SoftDrain7dThreshold, 1e-9)
 		require.Equal(t, int64(12345), envelope.Data.CacheColdStartTokensOnSwitch)
 		require.Equal(t, int64(1), envelope.Data.SwitchObservedResponses)
 		require.Equal(t, int64(2), envelope.Data.EncryptedStripEventsTotal)
@@ -91,6 +92,8 @@ func TestOpsHandler_GetOpenAISessionContinuityMetrics_JSONAndPrometheus(t *testi
 
 		body := rec.Body.String()
 		require.Contains(t, body, "# TYPE sub2api_openai_session_continuity_enabled gauge")
+		require.Contains(t, body, "sub2api_openai_session_continuity_soft_drain_5h_threshold 0.4")
+		require.Contains(t, body, "sub2api_openai_session_continuity_soft_drain_7d_threshold 0.7")
 		require.Contains(t, body, "sub2api_openai_session_continuity_cache_cold_start_tokens_on_switch_total 12345")
 		require.Contains(t, body, "sub2api_openai_session_continuity_encrypted_strip_events_total 2")
 		require.Contains(t, body, "sub2api_openai_session_continuity_encrypted_strip_items_total 5")

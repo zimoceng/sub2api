@@ -2622,6 +2622,31 @@ func TestValidateConfig_OpenAIWSRules(t *testing.T) {
 			wantErr: "gateway.openai_session_continuity.soft_drain_5h_threshold",
 		},
 		{
+			name:    "openai_session_continuity soft_drain_7d_threshold 不能为负数",
+			mutate:  func(c *Config) { c.Gateway.OpenAISessionContinuity.SoftDrain7dThreshold = -0.1 },
+			wantErr: "gateway.openai_session_continuity.soft_drain_7d_threshold",
+		},
+		{
+			name:    "openai_session_continuity soft_drain_7d_threshold 不能等于 1",
+			mutate:  func(c *Config) { c.Gateway.OpenAISessionContinuity.SoftDrain7dThreshold = 1.0 },
+			wantErr: "gateway.openai_session_continuity.soft_drain_7d_threshold",
+		},
+		{
+			name:    "openai_session_continuity soft_drain_7d_threshold 不能大于 1",
+			mutate:  func(c *Config) { c.Gateway.OpenAISessionContinuity.SoftDrain7dThreshold = 1.1 },
+			wantErr: "gateway.openai_session_continuity.soft_drain_7d_threshold",
+		},
+		{
+			name:    "openai_session_continuity soft_drain_7d_threshold 不能为 NaN",
+			mutate:  func(c *Config) { c.Gateway.OpenAISessionContinuity.SoftDrain7dThreshold = math.NaN() },
+			wantErr: "gateway.openai_session_continuity.soft_drain_7d_threshold",
+		},
+		{
+			name:    "openai_session_continuity soft_drain_7d_threshold 不能为 Inf",
+			mutate:  func(c *Config) { c.Gateway.OpenAISessionContinuity.SoftDrain7dThreshold = math.Inf(1) },
+			wantErr: "gateway.openai_session_continuity.soft_drain_7d_threshold",
+		},
+		{
 			name:    "openai_session_continuity heavy_session_ttl_seconds 不能为负数",
 			mutate:  func(c *Config) { c.Gateway.OpenAISessionContinuity.HeavySessionTTLSeconds = -1 },
 			wantErr: "gateway.openai_session_continuity.heavy_session_ttl_seconds",
@@ -2974,6 +2999,7 @@ func TestGatewayOpenAISessionContinuityConfigDefaultsAndEnv(t *testing.T) {
 		got := cfg.Gateway.OpenAISessionContinuity
 		require.False(t, got.Enabled)
 		require.InDelta(t, 0.40, got.SoftDrain5hThreshold, 1e-9)
+		require.InDelta(t, 0.70, got.SoftDrain7dThreshold, 1e-9)
 		require.Equal(t, 1, got.MaxActiveHeavySessions)
 		require.Equal(t, 900, got.HeavySessionTTLSeconds)
 		require.Equal(t, 24576, got.HeavyInputBytesThreshold)
@@ -2984,10 +3010,11 @@ func TestGatewayOpenAISessionContinuityConfigDefaultsAndEnv(t *testing.T) {
 		require.Equal(t, 86400, got.HandoffCacheTTLSeconds)
 	})
 
-	t.Run("env vars override all ten keys including handoff boundaries", func(t *testing.T) {
+	t.Run("env vars override all eleven keys including soft_drain_7d and handoff boundaries", func(t *testing.T) {
 		resetViperWithJWTSecret(t)
 		t.Setenv("GATEWAY_OPENAI_SESSION_CONTINUITY_ENABLED", "true")
 		t.Setenv("GATEWAY_OPENAI_SESSION_CONTINUITY_SOFT_DRAIN_5H_THRESHOLD", "0.35")
+		t.Setenv("GATEWAY_OPENAI_SESSION_CONTINUITY_SOFT_DRAIN_7D_THRESHOLD", "0.72")
 		t.Setenv("GATEWAY_OPENAI_SESSION_CONTINUITY_MAX_ACTIVE_HEAVY_SESSIONS", "3")
 		t.Setenv("GATEWAY_OPENAI_SESSION_CONTINUITY_HEAVY_SESSION_TTL_SECONDS", "1200")
 		t.Setenv("GATEWAY_OPENAI_SESSION_CONTINUITY_HEAVY_INPUT_BYTES_THRESHOLD", "32768")
@@ -3003,6 +3030,7 @@ func TestGatewayOpenAISessionContinuityConfigDefaultsAndEnv(t *testing.T) {
 		got := cfg.Gateway.OpenAISessionContinuity
 		require.True(t, got.Enabled)
 		require.InDelta(t, 0.35, got.SoftDrain5hThreshold, 1e-9)
+		require.InDelta(t, 0.72, got.SoftDrain7dThreshold, 1e-9)
 		require.Equal(t, 3, got.MaxActiveHeavySessions)
 		require.Equal(t, 1200, got.HeavySessionTTLSeconds)
 		require.Equal(t, 32768, got.HeavyInputBytesThreshold)
@@ -3013,20 +3041,26 @@ func TestGatewayOpenAISessionContinuityConfigDefaultsAndEnv(t *testing.T) {
 		require.Equal(t, 43200, got.HandoffCacheTTLSeconds)
 	})
 
-	t.Run("handoff boundary values pass validation", func(t *testing.T) {
+	t.Run("soft_drain_7d and handoff boundary values pass validation", func(t *testing.T) {
 		resetViperWithJWTSecret(t)
 		cfg, err := Load()
 		require.NoError(t, err)
 
+		cfg.Gateway.OpenAISessionContinuity.SoftDrain7dThreshold = 0
 		cfg.Gateway.OpenAISessionContinuity.HandoffWarn5hThreshold = 0.01
 		cfg.Gateway.OpenAISessionContinuity.HandoffSummaryMaxTokens = 128
 		cfg.Gateway.OpenAISessionContinuity.HandoffCacheTTLSeconds = 60
 		require.NoError(t, cfg.Validate())
 
+		cfg.Gateway.OpenAISessionContinuity.SoftDrain7dThreshold = 0.99
 		cfg.Gateway.OpenAISessionContinuity.HandoffWarn5hThreshold = 0.94
 		cfg.Gateway.OpenAISessionContinuity.HandoffSummaryMaxTokens = 4096
 		cfg.Gateway.OpenAISessionContinuity.HandoffCacheTTLSeconds = 604800
 		require.NoError(t, cfg.Validate())
+
+		cfg.Gateway.OpenAISessionContinuity.SoftDrain7dThreshold = 1.0
+		require.ErrorContains(t, cfg.Validate(), "soft_drain_7d_threshold")
+		cfg.Gateway.OpenAISessionContinuity.SoftDrain7dThreshold = 0.70
 
 		cfg.Gateway.OpenAISessionContinuity.HandoffWarn5hThreshold = 0.95
 		require.ErrorContains(t, cfg.Validate(), "must be > 0 and < 0.95")

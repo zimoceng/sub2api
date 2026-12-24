@@ -110,12 +110,16 @@ type stubDualTierHandoffGatewayCache struct {
 	mu          sync.Mutex
 	owners      map[string]int64
 	checkpoints map[string]string
+	locks       map[string]time.Time
+	claimCalls  int
+	claimErr    error
 }
 
 func newStubDualTierHandoffGatewayCache() *stubDualTierHandoffGatewayCache {
 	return &stubDualTierHandoffGatewayCache{
 		owners:      make(map[string]int64),
 		checkpoints: make(map[string]string),
+		locks:       make(map[string]time.Time),
 	}
 }
 
@@ -153,6 +157,27 @@ func (c *stubDualTierHandoffGatewayCache) GetHandoffCheckpoint(_ context.Context
 	return c.checkpoints[compactionDigest], nil
 }
 
+func (c *stubDualTierHandoffGatewayCache) TryClaimHandoffCheckpointGeneration(_ context.Context, compactionDigest string, ttl time.Duration) (bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.claimCalls++
+	if c.claimErr != nil {
+		return false, c.claimErr
+	}
+	if c.locks == nil {
+		c.locks = make(map[string]time.Time)
+	}
+	now := time.Now()
+	if exp, ok := c.locks[compactionDigest]; ok && now.Before(exp) {
+		return false, nil
+	}
+	if ttl <= 0 {
+		ttl = openAIHandoffCheckpointLockDefaultTTL
+	}
+	c.locks[compactionDigest] = now.Add(ttl)
+	return true, nil
+}
+
 func newHandoffTestOAuthAccount(id int64, used5hPercent float64) *Account {
 	return &Account{
 		ID:          id,
@@ -180,6 +205,7 @@ func newHandoffTestConfig(enabled, handoffEnabled bool) *config.Config {
 			OpenAISessionContinuity: config.GatewayOpenAISessionContinuityConfig{
 				Enabled:                  enabled,
 				SoftDrain5hThreshold:     0.40,
+				SoftDrain7dThreshold:     0.70,
 				MaxActiveHeavySessions:   1,
 				HeavySessionTTLSeconds:   900,
 				HeavyInputBytesThreshold: 24576,
@@ -637,13 +663,42 @@ func TestOpenAIHandoffCheckpoint_EndToEndLoop_AccountAToBAndBackToAWithIdempoten
 	require.True(t, handled)
 	require.Equal(t, "sub2api-701", bridgeReq.Header.Get(httpclient.HeaderBridgeAccountID))
 
-	// Verify request payload schema & ZERO "sub2api" brand leak in outbound body.
+	// Verify request payload schema & ZERO "sub2api" brand leak in outbound body and headers.
 	require.NotContains(t, strings.ToLower(string(call.Body)), "sub2api")
+	for k, vals := range call.Headers {
+		require.NotContains(t, strings.ToLower(k), "sub2api")
+		for _, v := range vals {
+			require.NotContains(t, strings.ToLower(v), "sub2api")
+		}
+	}
 	require.Equal(t, "gpt-5.4", gjson.GetBytes(call.Body, "model").String())
 	require.False(t, gjson.GetBytes(call.Body, "store").Bool())
 	require.True(t, gjson.GetBytes(call.Body, "stream").Bool())
+	require.False(t, gjson.GetBytes(call.Body, "max_output_tokens").Exists(), "ChatGPT Codex OAuth backend forbids max_output_tokens")
+	require.Equal(t, defaultCodexSynthInstructions("gpt-5.4"), gjson.GetBytes(call.Body, "instructions").String())
 	require.Equal(t, compactionCipher, gjson.GetBytes(call.Body, "input.0.encrypted_content").String())
 	require.Equal(t, "user", gjson.GetBytes(call.Body, "input.1.role").String())
+	require.Contains(t, gjson.GetBytes(call.Body, "input.1.content.0.text").String(), "handoff checkpoint")
+
+	// Verify full official Codex session headers (canonical RFC 9562 UUIDv7s + serde turn metadata).
+	sessionID := call.Headers.Get("session-id")
+	threadID := call.Headers.Get("thread-id")
+	clientReqID := call.Headers.Get("x-client-request-id")
+	windowID := call.Headers.Get("x-codex-window-id")
+	turnMetaRaw := call.Headers.Get("x-codex-turn-metadata")
+	require.True(t, isCanonicalUUIDv7(sessionID), "session-id must be RFC 9562 UUIDv7: %q", sessionID)
+	require.True(t, isCanonicalUUIDv7(threadID), "thread-id must be RFC 9562 UUIDv7: %q", threadID)
+	require.Equal(t, threadID, clientReqID, "x-client-request-id must equal thread-id")
+	require.Equal(t, threadID+":0", windowID, "x-codex-window-id must be <thread_id>:0")
+	require.True(t, json.Valid([]byte(turnMetaRaw)), "x-codex-turn-metadata must be valid JSON")
+	require.Equal(t, sessionID, gjson.Get(turnMetaRaw, "session_id").String())
+	require.Equal(t, threadID, gjson.Get(turnMetaRaw, "thread_id").String())
+	require.True(t, isCanonicalUUIDv7(gjson.Get(turnMetaRaw, "turn_id").String()))
+	require.NotEqual(t, threadID, gjson.Get(turnMetaRaw, "turn_id").String())
+	require.Equal(t, windowID, gjson.Get(turnMetaRaw, "window_id").String())
+	require.Greater(t, gjson.Get(turnMetaRaw, "turn_started_at_unix_ms").Int(), int64(1700000000000))
+	require.Empty(t, call.Headers.Get("OpenAI-Beta"), "HTTP POST /codex/responses must not carry OpenAI-Beta")
+	require.Empty(t, call.Headers.Get("session_id"), "HTTP POST /codex/responses must not carry underscored session_id")
 
 	// Verify summary persisted in both L1 and shared Redis cache (readable from a cold second replica!).
 	require.Equal(t, summaryText, svc.getOpenAIWSStateStore().GetHandoffCheckpoint(ctx, compactionDigest))
@@ -1629,4 +1684,359 @@ func TestOpenAIHandoffCheckpoint_Nit2_WSHTTPBridgeDiscardedReplayDoesNotOvercoun
 	snap := svc.SnapshotOpenAISessionContinuityMetrics()
 	require.Zero(t, snap.HandoffCheckpointInjectedTotal, "discarded old bridgeReplayInput must not increment handoff_checkpoint_injected_total")
 	require.Zero(t, snap.ProactiveEncryptedStripEventsTotal, "discarded old bridgeReplayInput must not increment proactive strip counter")
+}
+
+func TestOpenAIHandoffCheckpoint_P0_SparkShadowProxyFailClosedAndAlignment(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("shadow with ProxyID==nil strictly uses parent bound proxy, bridge ID, and concurrency (never direct)", func(t *testing.T) {
+		parentProxyID := int64(7101)
+		parentProxy := &Proxy{
+			ID:       parentProxyID,
+			Protocol: "http",
+			Host:     "203.0.113.55",
+			Port:     8443,
+			Status:   StatusActive,
+		}
+		parentAcct := newHandoffTestOAuthAccount(7100, 60)
+		parentAcct.Concurrency = 5
+		parentAcct.ProxyID = &parentProxyID
+		parentAcct.Proxy = parentProxy
+
+		parentID := parentAcct.ID
+		shadowAcct := newHandoffTestOAuthAccount(7109, 60)
+		shadowAcct.ParentAccountID = &parentID
+		shadowAcct.ProxyID = nil // shadow inherits parent proxy
+		shadowAcct.Proxy = nil
+		shadowAcct.Concurrency = 1
+		shadowAcct.Credentials = nil
+
+		upstream := &stubHandoffHTTPUpstream{}
+		svc := &OpenAIGatewayService{
+			cfg:          newHandoffTestConfig(true, true),
+			httpUpstream: upstream,
+			accountRepo:  &stubHandoffAccountRepo{account: parentAcct},
+			proxyRepo:    &stubHandoffProxyRepo{proxy: parentProxy},
+		}
+
+		compResp := []byte(`{"output":[{"type":"compaction","encrypted_content":"p0-shadow-parent-proxy-ok"}]}`)
+		svc.maybeTriggerOpenAIHandoffCheckpoint(ctx, shadowAcct, nil, compResp, "gpt-5.3-codex-spark", "tok-parent-7100")
+		svc.waitOpenAIHandoffCheckpointJobsForTest()
+
+		calls := upstream.Calls()
+		require.Len(t, calls, 1)
+		call := calls[0]
+		require.Equal(t, parentProxy.URL(), call.ProxyURL, "shadow with ProxyID==nil MUST route through parent bound proxy, never direct")
+		require.Equal(t, parentAcct.ID, call.AccountID, "upstream accountID must align to parent credAccount")
+		require.Equal(t, "sub2api-7100", call.BridgeAccountTag, "Rust TLS bridge pool tag must align to parent credAccount")
+		require.Equal(t, parentAcct.Concurrency, call.AccountConcurrency, "concurrency must align to parent credAccount")
+		require.Equal(t, "cgpt-acct-7100", call.Headers.Get("Chatgpt-Account-Id"))
+		require.Equal(t, ResolveAccountCodexIdentity(parentAcct).userAgent, call.Headers.Get("User-Agent"))
+		require.Equal(t, int64(1), svc.SnapshotOpenAISessionContinuityMetrics().HandoffCheckpointGeneratedTotal)
+	})
+
+	t.Run("shadow with ProxyID==nil fails closed when parent proxy is disabled or missing", func(t *testing.T) {
+		parentProxyID := int64(7102)
+		disabledParentProxy := &Proxy{
+			ID:       parentProxyID,
+			Protocol: "http",
+			Host:     "203.0.113.56",
+			Port:     8443,
+			Status:   StatusDisabled,
+		}
+		parentAcct := newHandoffTestOAuthAccount(7110, 60)
+		parentAcct.ProxyID = &parentProxyID
+		parentAcct.Proxy = disabledParentProxy
+
+		parentID := parentAcct.ID
+		shadowAcct := newHandoffTestOAuthAccount(7119, 60)
+		shadowAcct.ParentAccountID = &parentID
+		shadowAcct.ProxyID = nil
+		shadowAcct.Proxy = nil
+		shadowAcct.Credentials = nil
+
+		upstream := &stubHandoffHTTPUpstream{}
+		svc := &OpenAIGatewayService{
+			cfg:          newHandoffTestConfig(true, true),
+			httpUpstream: upstream,
+			accountRepo:  &stubHandoffAccountRepo{account: parentAcct},
+			proxyRepo:    &stubHandoffProxyRepo{proxy: disabledParentProxy},
+		}
+
+		compResp := []byte(`{"output":[{"type":"compaction","encrypted_content":"p0-shadow-parent-proxy-disabled"}]}`)
+		svc.maybeTriggerOpenAIHandoffCheckpoint(ctx, shadowAcct, nil, compResp, "gpt-5.3-codex-spark", "tok-parent-7110")
+		svc.waitOpenAIHandoffCheckpointJobsForTest()
+
+		require.Zero(t, upstream.CallCount(), "disabled parent proxy MUST abort 100% fail-closed with zero upstream calls")
+		snap := svc.SnapshotOpenAISessionContinuityMetrics()
+		require.Equal(t, int64(1), snap.HandoffCheckpointFailedTotal)
+		require.Equal(t, int64(0), snap.HandoffCheckpointGeneratedTotal)
+	})
+
+	t.Run("shadow with explicit own disabled ProxyID still fails closed even if parent proxy is valid", func(t *testing.T) {
+		parentProxyID := int64(7103)
+		shadowProxyID := int64(7104)
+		parentAcct := newHandoffTestOAuthAccount(7120, 60)
+		parentAcct.ProxyID = &parentProxyID
+
+		parentID := parentAcct.ID
+		shadowAcct := newHandoffTestOAuthAccount(7129, 60)
+		shadowAcct.ParentAccountID = &parentID
+		shadowAcct.ProxyID = &shadowProxyID
+
+		upstream := &stubHandoffHTTPUpstream{}
+		svc := &OpenAIGatewayService{
+			cfg:          newHandoffTestConfig(true, true),
+			httpUpstream: upstream,
+			accountRepo:  &stubHandoffAccountRepo{account: parentAcct},
+			proxyRepo: &stubHandoffProxyRepo{
+				proxy: &Proxy{
+					ID:       shadowProxyID,
+					Protocol: "http",
+					Host:     "203.0.113.57",
+					Port:     8080,
+					Status:   StatusDisabled,
+				},
+			},
+		}
+
+		compResp := []byte(`{"output":[{"type":"compaction","encrypted_content":"p0-shadow-own-proxy-disabled"}]}`)
+		svc.maybeTriggerOpenAIHandoffCheckpoint(ctx, shadowAcct, nil, compResp, "gpt-5.3-codex-spark", "tok-parent-7120")
+		svc.waitOpenAIHandoffCheckpointJobsForTest()
+
+		require.Zero(t, upstream.CallCount())
+		require.Equal(t, int64(1), svc.SnapshotOpenAISessionContinuityMetrics().HandoffCheckpointFailedTotal)
+	})
+}
+
+func TestOpenAIHandoffCheckpoint_P0_CodexHeadersInstructionsAndDistributedSingleflight(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("codex session headers are canonical UUIDv7, orthogonal across accounts/digests, serde-ordered, and brand-free", func(t *testing.T) {
+		upstreamA := &stubHandoffHTTPUpstream{}
+		svcA := &OpenAIGatewayService{
+			cfg:          newHandoffTestConfig(true, true),
+			httpUpstream: upstreamA,
+		}
+		upstreamB := &stubHandoffHTTPUpstream{}
+		svcB := &OpenAIGatewayService{
+			cfg:          newHandoffTestConfig(true, true),
+			httpUpstream: upstreamB,
+		}
+		acctA := newHandoffTestOAuthAccount(7201, 60)
+		acctA.Extra["codex_fingerprint_mode"] = string(codexFingerprintSession)
+		acctA.Extra["codex_fingerprint_seed"] = "550e8400-e29b-41d4-a716-446655447201"
+		acctB := newHandoffTestOAuthAccount(7202, 60)
+
+		svcA.maybeTriggerOpenAIHandoffCheckpoint(ctx, acctA, nil, []byte(`{"output":[{"type":"compaction","encrypted_content":"hdr-cipher-1"}]}`), "gpt-5.4", "tok-7201")
+		svcA.maybeTriggerOpenAIHandoffCheckpoint(ctx, acctA, nil, []byte(`{"output":[{"type":"compaction","encrypted_content":"hdr-cipher-2"}]}`), "gpt-5.4", "tok-7201")
+		svcB.maybeTriggerOpenAIHandoffCheckpoint(ctx, acctB, nil, []byte(`{"output":[{"type":"compaction","encrypted_content":"hdr-cipher-1"}]}`), "gpt-5.4", "tok-7202")
+		svcA.waitOpenAIHandoffCheckpointJobsForTest()
+		svcB.waitOpenAIHandoffCheckpointJobsForTest()
+
+		callsA := upstreamA.Calls()
+		callsB := upstreamB.Calls()
+		require.Len(t, callsA, 2)
+		require.Len(t, callsB, 1)
+
+		var callA1, callA2 handoffRecordedUpstreamCall
+		for _, c := range callsA {
+			if strings.Contains(string(c.Body), "hdr-cipher-1") {
+				callA1 = c
+			} else if strings.Contains(string(c.Body), "hdr-cipher-2") {
+				callA2 = c
+			}
+		}
+		callB1 := callsB[0]
+
+		for _, c := range []handoffRecordedUpstreamCall{callA1, callA2, callB1} {
+			require.NotEmpty(t, c.Body)
+			require.True(t, isCanonicalUUIDv7(c.Headers.Get("session-id")))
+			require.True(t, isCanonicalUUIDv7(c.Headers.Get("thread-id")))
+			require.Equal(t, c.Headers.Get("thread-id"), c.Headers.Get("x-client-request-id"))
+			require.Equal(t, c.Headers.Get("thread-id")+":0", c.Headers.Get("x-codex-window-id"))
+			require.NotEmpty(t, c.Headers.Get("x-codex-turn-metadata"))
+			require.False(t, gjson.GetBytes(c.Body, "max_output_tokens").Exists())
+			require.Equal(t, defaultCodexSynthInstructions("gpt-5.4"), gjson.GetBytes(c.Body, "instructions").String())
+			require.NotContains(t, strings.ToLower(string(c.Body)), "sub2api")
+			for k, vals := range c.Headers {
+				require.NotContains(t, strings.ToLower(k), "sub2api")
+				for _, v := range vals {
+					require.NotContains(t, strings.ToLower(v), "sub2api")
+				}
+			}
+		}
+
+		// Session-mode account A keeps constant converged session-id across digests while deriving distinct thread-ids.
+		require.Equal(t, callA1.Headers.Get("session-id"), callA2.Headers.Get("session-id"))
+		require.NotEqual(t, callA1.Headers.Get("thread-id"), callA2.Headers.Get("thread-id"))
+		// Account A and Account B derive orthogonal thread-ids even for the same compaction digest.
+		require.NotEqual(t, callA1.Headers.Get("thread-id"), callB1.Headers.Get("thread-id"))
+
+		// Rust serde key order in x-codex-turn-metadata on session-mode account A:
+		// installation_id < session_id < thread_id < turn_id < window_id < turn_started_at_unix_ms.
+		metaA1 := callA1.Headers.Get("x-codex-turn-metadata")
+		require.Less(t, strings.Index(metaA1, `"installation_id"`), strings.Index(metaA1, `"session_id"`))
+		require.Less(t, strings.Index(metaA1, `"session_id"`), strings.Index(metaA1, `"thread_id"`))
+		require.Less(t, strings.Index(metaA1, `"thread_id"`), strings.Index(metaA1, `"turn_id"`))
+		require.Less(t, strings.Index(metaA1, `"turn_id"`), strings.Index(metaA1, `"window_id"`))
+		require.Less(t, strings.Index(metaA1, `"window_id"`), strings.Index(metaA1, `"turn_started_at_unix_ms"`))
+	})
+
+	t.Run("multi-replica distributed singleflight prevents duplicate upstream calls and fails open on Redis error", func(t *testing.T) {
+		sharedCache := newStubDualTierHandoffGatewayCache()
+		releaseCh := make(chan struct{})
+		started := make(chan struct{}, 2)
+
+		var totalUpstream atomic.Int32
+		newUpstream := func() *stubHandoffHTTPUpstream {
+			return &stubHandoffHTTPUpstream{
+				handler: func(_ *http.Request, _ string, _ int64) (*http.Response, error) {
+					totalUpstream.Add(1)
+					select {
+					case started <- struct{}{}:
+					default:
+					}
+					<-releaseCh
+					sse := "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"Distributed singleflight summary\"}\n\n" +
+						"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_dist\",\"status\":\"completed\",\"output\":[]}}\n\n"
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+						Body:       io.NopCloser(strings.NewReader(sse)),
+					}, nil
+				},
+			}
+		}
+
+		pod1 := &OpenAIGatewayService{
+			cfg:          newHandoffTestConfig(true, true),
+			cache:        sharedCache,
+			httpUpstream: newUpstream(),
+		}
+		pod2 := &OpenAIGatewayService{
+			cfg:          newHandoffTestConfig(true, true),
+			cache:        sharedCache,
+			httpUpstream: newUpstream(),
+		}
+		acct := newHandoffTestOAuthAccount(7210, 60)
+		compResp := []byte(`{"output":[{"type":"compaction","encrypted_content":"dist-singleflight-cipher"}]}`)
+
+		// Pod 1 starts and claims the distributed Redis NX lock.
+		pod1.maybeTriggerOpenAIHandoffCheckpoint(ctx, acct, nil, compResp, "gpt-5.4", "tok-7210")
+		<-started
+
+		// Pod 2 concurrently triggers the exact same digest while Pod 1 is in-flight -> MUST skip cleanly!
+		pod2.maybeTriggerOpenAIHandoffCheckpoint(ctx, acct, nil, compResp, "gpt-5.4", "tok-7210")
+		pod2.waitOpenAIHandoffCheckpointJobsForTest()
+
+		close(releaseCh)
+		pod1.waitOpenAIHandoffCheckpointJobsForTest()
+
+		require.Equal(t, int32(1), totalUpstream.Load(), "distributed singleflight must allow only 1 upstream generation across replicas")
+		require.Zero(t, pod2.SnapshotOpenAISessionContinuityMetrics().HandoffCheckpointFailedTotal, "distributed lock skip must not count as failure")
+		require.Equal(t, int64(1), pod1.SnapshotOpenAISessionContinuityMetrics().HandoffCheckpointGeneratedTotal)
+		digest := openAIEncryptedContentDigest("dist-singleflight-cipher")
+		require.Equal(t, "Distributed singleflight summary", pod2.getOpenAIWSStateStore().GetHandoffCheckpoint(ctx, digest))
+
+		// Redis claim error fails open to local singleflight and still generates cleanly.
+		errCache := newStubDualTierHandoffGatewayCache()
+		errCache.claimErr = errors.New("redis connection refused")
+		errUpstream := &stubHandoffHTTPUpstream{}
+		podFailOpen := &OpenAIGatewayService{
+			cfg:          newHandoffTestConfig(true, true),
+			cache:        errCache,
+			httpUpstream: errUpstream,
+		}
+		podFailOpen.maybeTriggerOpenAIHandoffCheckpoint(ctx, acct, nil, []byte(`{"output":[{"type":"compaction","encrypted_content":"dist-failopen-cipher"}]}`), "gpt-5.4", "tok-7210")
+		podFailOpen.waitOpenAIHandoffCheckpointJobsForTest()
+		require.Equal(t, 1, errUpstream.CallCount(), "Redis lock error must fail open to local singleflight")
+		require.Equal(t, int64(1), podFailOpen.SnapshotOpenAISessionContinuityMetrics().HandoffCheckpointGeneratedTotal)
+	})
+}
+
+func TestOpenAIHandoffCheckpoint_P0_7dWindowWarnBand(t *testing.T) {
+	ctxWithHard85 := withOpenAIQuotaAutoPauseSettings(context.Background(), OpsOpenAIAccountQuotaAutoPauseSettings{
+		DefaultThreshold5h: 0.65,
+		DefaultThreshold7d: 0.85,
+	})
+	now := time.Now().UTC()
+	compResp := []byte(`{"output":[{"type":"compaction","encrypted_content":"p0-7d-warn-cipher"}]}`)
+
+	make7dAcct := func(id int64, used5h, used7d float64) *Account {
+		acct := newHandoffTestOAuthAccount(id, used5h)
+		acct.Extra["codex_7d_used_percent"] = used7d
+		acct.Extra["codex_7d_reset_at"] = now.Add(48 * time.Hour).Format(time.RFC3339)
+		return acct
+	}
+
+	t.Run("5h=10% and 7d=80% (hardStop7d=85%) triggers M3B handoff checkpoint generation", func(t *testing.T) {
+		upstream := &stubHandoffHTTPUpstream{}
+		svc := &OpenAIGatewayService{
+			cfg:          newHandoffTestConfig(true, true),
+			httpUpstream: upstream,
+		}
+		acctA := make7dAcct(7301, 10, 80)
+
+		svc.maybeTriggerOpenAIHandoffCheckpoint(ctxWithHard85, acctA, nil, compResp, "gpt-5.4", "tok-7301")
+		svc.waitOpenAIHandoffCheckpointJobsForTest()
+
+		require.Equal(t, 1, upstream.CallCount(), "5h=10%, 7d=80% must enter 7d warn band and trigger handoff")
+		require.Equal(t, int64(1), svc.SnapshotOpenAISessionContinuityMetrics().HandoffCheckpointGeneratedTotal)
+	})
+
+	t.Run("7d boundary checks: below warn7d (74%), exhausted 7d (>=95%), and exhausted 5h (>=95%) do not trigger", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			used5h      float64
+			used7d      float64
+			wantTrigger bool
+		}{
+			{"5h=10% 7d=74% below warn7d=0.75", 10, 74, false},
+			{"5h=10% 7d=75% at warn7d=0.75", 10, 75, true},
+			{"5h=10% 7d=86% just crossed 85% hard stop", 10, 86, true},
+			{"5h=10% 7d=95% at 7d ceiling", 10, 95, false},
+			{"5h=96% 7d=80% 5h already exhausted", 96, 80, false},
+			{"5h=60% 7d=96% 7d already exhausted", 60, 96, false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				upstream := &stubHandoffHTTPUpstream{}
+				svc := &OpenAIGatewayService{
+					cfg:          newHandoffTestConfig(true, true),
+					httpUpstream: upstream,
+				}
+				acct := make7dAcct(7302, tc.used5h, tc.used7d)
+				svc.maybeTriggerOpenAIHandoffCheckpoint(ctxWithHard85, acct, nil, compResp, "gpt-5.4", "tok-7302")
+				svc.waitOpenAIHandoffCheckpointJobsForTest()
+				if tc.wantTrigger {
+					require.Equal(t, 1, upstream.CallCount())
+				} else {
+					require.Zero(t, upstream.CallCount())
+				}
+			})
+		}
+	})
+
+	t.Run("fresh 7d response headers clear expired codex_7d_reset_at and trigger handoff", func(t *testing.T) {
+		expiredResetAt := now.Add(-10 * time.Minute).Format(time.RFC3339)
+		acct := newHandoffTestOAuthAccount(7303, 10)
+		acct.Extra["codex_7d_used_percent"] = 20.0
+		acct.Extra["codex_7d_reset_at"] = expiredResetAt
+		headers := http.Header{
+			"X-Codex-Secondary-Used-Percent":   []string{"82"},
+			"X-Codex-Secondary-Window-Minutes": []string{"10080"},
+		}
+		merged := accountWithLatestCodexHeaders(acct, headers, now)
+		require.NotContains(t, merged.Extra, "codex_7d_reset_at")
+		require.Equal(t, expiredResetAt, acct.Extra["codex_7d_reset_at"])
+
+		upstream := &stubHandoffHTTPUpstream{}
+		svc := &OpenAIGatewayService{
+			cfg:          newHandoffTestConfig(true, true),
+			httpUpstream: upstream,
+		}
+		svc.maybeTriggerOpenAIHandoffCheckpointWithHeaders(ctxWithHard85, acct, headers, nil, compResp, "gpt-5.4", "tok-7303")
+		svc.waitOpenAIHandoffCheckpointJobsForTest()
+		require.Equal(t, 1, upstream.CallCount())
+	})
 }

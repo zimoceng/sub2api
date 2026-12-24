@@ -33,6 +33,8 @@ const (
 	openAIHandoffCheckpointWriteTimeout        = 2 * time.Second
 	openAIHandoffCheckpointReadTimeout         = 500 * time.Millisecond
 	openAIHandoffCheckpointMaxAsyncPersist     = 16
+	openAIHandoffCheckpointLockDefaultTTL      = 60 * time.Second
+	openAIHandoffCheckpointLockTimeout         = 500 * time.Millisecond
 )
 
 type openAIWSAccountBinding struct {
@@ -90,11 +92,12 @@ type OpenAIEncryptedContentOwnerCache interface {
 }
 
 // OpenAIHandoffCheckpointCache 是 GatewayCache 的可选 Redis 子接口，
-// 用于多副本共享 OpenAI compaction 密文摘要 -> 明文交班摘要映射。
+// 用于多副本共享 OpenAI compaction 密文摘要 -> 明文交班摘要映射及分布式单飞锁。
 // 不修改 GatewayCache 主接口，保持所有既有测试 mock 向后兼容。
 type OpenAIHandoffCheckpointCache interface {
 	BindHandoffCheckpoint(ctx context.Context, compactionDigest, summary string, ttl time.Duration) error
 	GetHandoffCheckpoint(ctx context.Context, compactionDigest string) (string, error)
+	TryClaimHandoffCheckpointGeneration(ctx context.Context, compactionDigest string, ttl time.Duration) (bool, error)
 }
 
 // openAIWSInvalidEncryptedDigestsPerSession 是单会话摘要集合的存储自保护上限。
@@ -147,6 +150,10 @@ type OpenAIWSStateStore interface {
 	// 未命中时回源 OpenAIHandoffCheckpointCache（Redis）并回填 L1（2h）。
 	BindHandoffCheckpoint(ctx context.Context, compactionDigest, summary string, ttl time.Duration)
 	GetHandoffCheckpoint(ctx context.Context, compactionDigest string) string
+	// TryClaimHandoffCheckpointGeneration 尝试在多副本 Redis 中认领单飞锁，
+	// 避免多副本并发为同一 compactionDigest 重复发起后台交班请求；
+	// Redis 不可用或出错时 Fail-Open 返回 true，由本机 openaiHandoffInFlight 兜底。
+	TryClaimHandoffCheckpointGeneration(ctx context.Context, compactionDigest string, ttl time.Duration) bool
 }
 
 type defaultOpenAIWSStateStore struct {
@@ -852,6 +859,35 @@ func (s *defaultOpenAIWSStateStore) GetHandoffCheckpoint(ctx context.Context, co
 	}
 	s.handoffCheckpointsMu.Unlock()
 	return trimmedSummary
+}
+
+func (s *defaultOpenAIWSStateStore) TryClaimHandoffCheckpointGeneration(ctx context.Context, compactionDigest string, ttl time.Duration) bool {
+	if s == nil {
+		return true
+	}
+	digest := strings.TrimSpace(compactionDigest)
+	if digest == "" {
+		return false
+	}
+	ckptCache, ok := s.cache.(OpenAIHandoffCheckpointCache)
+	if !ok || ckptCache == nil {
+		return true
+	}
+	if ttl <= 0 {
+		ttl = openAIHandoffCheckpointLockDefaultTTL
+	}
+	parentCtx := ctx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	lockCtx, cancel := context.WithTimeout(parentCtx, openAIHandoffCheckpointLockTimeout)
+	claimed, err := ckptCache.TryClaimHandoffCheckpointGeneration(lockCtx, digest, ttl)
+	cancel()
+	if err != nil {
+		// Redis 不可用或超时：Fail-Open 回退本机 openaiHandoffInFlight。
+		return true
+	}
+	return claimed
 }
 
 func normalizeOpenAIEncryptedContentDigests(digests []string) []string {

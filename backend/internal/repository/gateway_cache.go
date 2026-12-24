@@ -1020,11 +1020,14 @@ func (c *gatewayCache) BatchCountActiveHeavySessionsExcluding(
 }
 
 const (
-	openAIHandoffCheckpointPrefix       = "openai:handoff_ckpt:"
-	openAIHandoffCheckpointMaxBytes     = 8192
-	openAIHandoffCheckpointDefaultTTL   = 24 * time.Hour
-	openAIHandoffCheckpointWriteTimeout = 2 * time.Second
-	openAIHandoffCheckpointReadTimeout  = 500 * time.Millisecond
+	openAIHandoffCheckpointPrefix         = "openai:handoff_ckpt:"
+	openAIHandoffCheckpointLockPrefix     = "openai:handoff_lock:"
+	openAIHandoffCheckpointLockDefaultTTL = 60 * time.Second
+	openAIHandoffCheckpointLockTimeout    = 500 * time.Millisecond
+	openAIHandoffCheckpointMaxBytes       = 8192
+	openAIHandoffCheckpointDefaultTTL     = 24 * time.Hour
+	openAIHandoffCheckpointWriteTimeout   = 2 * time.Second
+	openAIHandoffCheckpointReadTimeout    = 500 * time.Millisecond
 )
 
 func truncateUTF8Bytes(s string, maxBytes int) string {
@@ -1095,4 +1098,25 @@ func (c *gatewayCache) GetHandoffCheckpoint(ctx context.Context, compactionDiges
 		return "", err
 	}
 	return strings.TrimSpace(truncateUTF8Bytes(strings.TrimSpace(val), openAIHandoffCheckpointMaxBytes)), nil
+}
+
+func (c *gatewayCache) TryClaimHandoffCheckpointGeneration(ctx context.Context, compactionDigest string, ttl time.Duration) (bool, error) {
+	if c == nil || c.rdb == nil {
+		return false, errors.New("gateway cache unavailable")
+	}
+	digest := strings.TrimSpace(compactionDigest)
+	if digest == "" {
+		return false, nil
+	}
+	if ttl <= 0 {
+		ttl = openAIHandoffCheckpointLockDefaultTTL
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	// 无条件封顶分布式单飞锁超时（500ms），避免调用方携带长请求 deadline 绕过保护。
+	ctx, cancel := context.WithTimeout(ctx, openAIHandoffCheckpointLockTimeout)
+	defer cancel()
+
+	return c.rdb.SetNX(ctx, openAIHandoffCheckpointLockPrefix+digest, "1", ttl).Result()
 }

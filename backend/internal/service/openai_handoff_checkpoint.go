@@ -22,6 +22,7 @@ const (
 	openAIHandoffCheckpointRequestTimeout   = 45 * time.Second
 	openAIHandoffCheckpointMaxResponseBytes = int64(2 << 20) // 2 MiB
 	openAIHandoffHardCeiling5h              = 0.95
+	defaultOpenAIHandoffWarn7dThreshold     = 0.75
 	openAIHandoffDefaultModel               = "gpt-5.4"
 	openAIHandoffCheckpointOpenTag          = "<context-handoff-checkpoint>"
 	openAIHandoffCheckpointCloseTag         = "</context-handoff-checkpoint>"
@@ -183,34 +184,110 @@ func (o *openAIHandoffCompactionObserver) ObserveEvent(eventType string, payload
 	}
 }
 
-// openAIQuotaInHandoffWarnBand 判断账号 A 的有效 5h 利用率是否处于交班预警带
-// [warn5h, 0.95)。即使 A 刚在本轮冲过 65% 硬暂停阈值进入 5h 休眠前，只要 < 95%，
-// A 仍保有真实上游余量，可立刻静默完成这 1 笔最后交班。
+// openAIHandoffWarn7dThreshold 计算账号的 7d 交班预警触发水位（位于 (0, 0.95) 内）。
+// 若配置了有效 7d 硬暂停阈值 hardStop7d，则取 max(softDrain7d, hardStop7d - 0.10)
+// （当 hardStop7d <= softDrain7d 时回退 hardStop7d - 0.10，避免 7d 预警被跳过）；
+// 未配置硬暂停时回退 max(softDrain7d, 0.75)。返回值 <= 0 表示关闭 7d 预警。
+func openAIHandoffWarn7dThreshold(ctx context.Context, account *Account, softDrain7d float64) float64 {
+	validSoft7d := !math.IsNaN(softDrain7d) && !math.IsInf(softDrain7d, 0) && softDrain7d > 0 && softDrain7d < 1
+	_, hardStop7d := resolveOpenAIQuotaAutoPauseThresholds(ctx, account)
+	disabled7d := account != nil && resolveAccountExtraBool(account.Extra, "auto_pause_7d_disabled")
+
+	var warn7d float64
+	if !disabled7d && hardStop7d > 0 {
+		warn7d = hardStop7d - 0.10
+		if validSoft7d && hardStop7d > softDrain7d && softDrain7d > warn7d {
+			warn7d = softDrain7d
+		}
+	} else if validSoft7d {
+		warn7d = math.Max(softDrain7d, defaultOpenAIHandoffWarn7dThreshold)
+	} else {
+		warn7d = defaultOpenAIHandoffWarn7dThreshold
+	}
+	if warn7d <= 0 {
+		warn7d = defaultOpenAIHandoffWarn7dThreshold
+	}
+	if warn7d >= openAIHandoffHardCeiling5h {
+		return 0
+	}
+	return warn7d
+}
+
+// openAIQuotaInHandoffWarnBand 判断账号 A 的有效 5h 或 7d 利用率是否处于交班预警带
+// （5h 处于 [warn5h, 0.95) 或 7d 处于 [warn7d, 0.95)，且两窗口均未触及 0.95 枯竭红线）。
+// 保留 4 参数签名向后兼容，内部采用默认 7d 软排水阈值（0.70）。
 func openAIQuotaInHandoffWarnBand(
 	ctx context.Context,
 	account *Account,
 	warn5h float64,
 	now time.Time,
-) (inBand bool, util5h float64, has5h bool) {
-	_ = ctx
+) (inBand bool, util float64, hasSignal bool) {
+	return openAIQuotaInHandoffWarnBandWith7d(ctx, account, warn5h, defaultOpenAISoftDrain7dThreshold, now)
+}
+
+// openAIQuotaInHandoffWarnBandWith7d 同时评估 5h 与 7d 两个窗口的交班预警带：
+// 即使 A 刚在本轮冲过 65% (5h) 或 85% (7d) 硬暂停阈值，只要任一窗口落入对应预警带且
+// 5h / 7d 均未 >= 0.95（仍有真实上游余量），即可立刻静默完成这 1 笔最后交班。
+func openAIQuotaInHandoffWarnBandWith7d(
+	ctx context.Context,
+	account *Account,
+	warn5h float64,
+	softDrain7d float64,
+	now time.Time,
+) (inBand bool, util float64, hasSignal bool) {
 	if account == nil || !account.IsOpenAIOAuthLike() || len(account.Extra) == 0 {
-		return false, 0, false
-	}
-	if math.IsNaN(warn5h) || math.IsInf(warn5h, 0) || warn5h <= 0 || warn5h >= openAIHandoffHardCeiling5h {
 		return false, 0, false
 	}
 	if now.IsZero() {
 		now = time.Now()
 	}
-	if openAICodexSnapshotStaleForPause(account.Extra, now) && !openAIQuotaWindowResetPending(account.Extra, "5h", now) {
+
+	validWarn5h := !math.IsNaN(warn5h) && !math.IsInf(warn5h, 0) && warn5h > 0 && warn5h < openAIHandoffHardCeiling5h
+	warn7d := openAIHandoffWarn7dThreshold(ctx, account, softDrain7d)
+	validWarn7d := warn7d > 0 && warn7d < openAIHandoffHardCeiling5h
+	if !validWarn5h && !validWarn7d {
 		return false, 0, false
 	}
-	window5h, _ := openAICanonicalQuotaWindows(account.Extra, now)
-	if !window5h.hasUsed || window5h.reset {
+
+	stale := openAICodexSnapshotStaleForPause(account.Extra, now)
+	window5h, window7d := openAICanonicalQuotaWindows(account.Extra, now)
+
+	var has5h, inBand5h bool
+	var util5h float64
+	if (!stale || openAIQuotaWindowResetPending(account.Extra, "5h", now)) && window5h.hasUsed && !window5h.reset {
+		has5h = true
+		util5h = clamp01(window5h.usedPercent / 100.0)
+		if validWarn5h && util5h >= warn5h && util5h < openAIHandoffHardCeiling5h {
+			inBand5h = true
+		}
+	}
+
+	var has7d, inBand7d bool
+	var util7d float64
+	if (!stale || openAIQuotaWindowResetPending(account.Extra, "7d", now)) && window7d.hasUsed && !window7d.reset {
+		has7d = true
+		util7d = clamp01(window7d.usedPercent / 100.0)
+		if validWarn7d && util7d >= warn7d && util7d < openAIHandoffHardCeiling5h {
+			inBand7d = true
+		}
+	}
+
+	if !has5h && !has7d {
 		return false, 0, false
 	}
-	util5h = clamp01(window5h.usedPercent / 100.0)
-	return util5h >= warn5h && util5h < openAIHandoffHardCeiling5h, util5h, true
+	switch {
+	case has5h && has7d:
+		util = math.Max(util5h, util7d)
+	case has5h:
+		util = util5h
+	default:
+		util = util7d
+	}
+	// 任一有效窗口已触及或超过 95% 枯竭红线时禁止再发后台蒸馏请求。
+	if (has5h && util5h >= openAIHandoffHardCeiling5h) || (has7d && util7d >= openAIHandoffHardCeiling5h) {
+		return false, util, true
+	}
+	return inBand5h || inBand7d, util, true
 }
 
 func accountWithLatestCodexHeaders(account *Account, headers http.Header, now time.Time) *Account {
@@ -236,16 +313,19 @@ func accountWithLatestCodexHeaders(account *Account, headers http.Header, now ti
 	for k, v := range updates {
 		mergedExtra[k] = v
 	}
-	// 当响应头刷新了 5h 利用率但未携带新的 reset_after_seconds 时，若既有
-	// codex_5h_reset_at 已过期（<= now），主动清理陈旧重置时间戳，避免误判为
-	// window5h.reset == true 导致交班预警漏触发。
-	_, hasFresh5hUsed := updates["codex_5h_used_percent"]
-	_, hasFresh5hResetAt := updates["codex_5h_reset_at"]
-	_, hasFresh5hResetAfter := updates["codex_5h_reset_after_seconds"]
-	if hasFresh5hUsed && !hasFresh5hResetAt && !hasFresh5hResetAfter {
-		if resetAtRaw, ok := mergedExtra["codex_5h_reset_at"]; ok {
-			if resetAt, err := parseTime(fmt.Sprint(resetAtRaw)); err == nil && !now.Before(resetAt) {
-				delete(mergedExtra, "codex_5h_reset_at")
+	// 当响应头刷新了 5h/7d 利用率但未携带新的 reset_after_seconds 时，若既有
+	// codex_{5h,7d}_reset_at 已过期（<= now），主动清理陈旧重置时间戳，避免误判为
+	// window.reset == true 导致交班预警漏触发。
+	for _, w := range [...]string{"5h", "7d"} {
+		_, hasFreshUsed := updates["codex_"+w+"_used_percent"]
+		_, hasFreshResetAt := updates["codex_"+w+"_reset_at"]
+		_, hasFreshResetAfter := updates["codex_"+w+"_reset_after_seconds"]
+		if hasFreshUsed && !hasFreshResetAt && !hasFreshResetAfter {
+			resetKey := "codex_" + w + "_reset_at"
+			if resetAtRaw, ok := mergedExtra[resetKey]; ok {
+				if resetAt, err := parseTime(fmt.Sprint(resetAtRaw)); err == nil && !now.Before(resetAt) {
+					delete(mergedExtra, resetKey)
+				}
 			}
 		}
 	}
@@ -402,10 +482,13 @@ func (s *OpenAIGatewayService) maybeTriggerOpenAIHandoffCheckpoint(
 	if account == nil || !account.IsOpenAIOAuthLike() || account.ID <= 0 || token == "" || s.httpUpstream == nil {
 		return
 	}
-	// Gate 3: 账号 A 有效 5h 利用率须处于 [handoff_warn_5h_threshold, 0.95) 预警带。
+	// Gate 3: 账号 A 有效 5h 或 7d 利用率须处于交班预警带（且两窗口均未 >= 0.95）。
+	if openAIQuotaAutoPauseSettingsFromContext(ctx) == (OpsOpenAIAccountQuotaAutoPauseSettings{}) && s.settingService != nil {
+		ctx = s.withOpenAIQuotaAutoPauseContext(ctx)
+	}
 	now := time.Now()
 	warn5h := openAIHandoffWarn5hThreshold(cfg)
-	if inBand, _, _ := openAIQuotaInHandoffWarnBand(ctx, account, warn5h, now); !inBand {
+	if inBand, _, _ := openAIQuotaInHandoffWarnBandWith7d(ctx, account, warn5h, cfg.SoftDrain7dThreshold, now); !inBand {
 		return
 	}
 	// Gate 4: 提取最新 compaction 项；响应刚产出的天然归属 A，否则从请求体提取并校验归属 == A。
@@ -474,7 +557,7 @@ func buildOpenAIHandoffCheckpointRequestBody(
 		maxTokens = defaultOpenAIHandoffSummaryMaxTokens
 	}
 	prompt := fmt.Sprintf(
-		"Distill the compacted conversation context above into a concise structured plain-text handoff checkpoint (target <= %d tokens). Include only: 1) Primary goal and scope; 2) Modified files, key symbols, and confirmed technical decisions; 3) Active constraints and caveats; 4) Current progress and exact next step. Output plain text only.",
+		"Distill the compacted conversation context above into a concise, factual, dense plain-text engineering handoff checkpoint (target <= %d tokens). Avoid boilerplate and include only: 1) Primary goal and scope; 2) Modified files, key symbols, and confirmed technical decisions; 3) Active constraints and caveats; 4) Current progress and exact next step. Output plain text only.",
 		maxTokens,
 	)
 	userMsg, err := marshalOpenAIUpstreamJSON(map[string]any{
@@ -494,13 +577,81 @@ func buildOpenAIHandoffCheckpointRequestBody(
 		Model:        handoffModel,
 		Store:        false,
 		Stream:       true,
-		Instructions: "You produce concise plain-text engineering handoff checkpoints from compacted context. Be factual, dense, and avoid boilerplate.",
+		Instructions: defaultCodexSynthInstructions(handoffModel),
 		Input: []json.RawMessage{
 			json.RawMessage(compactionRaw),
 			json.RawMessage(userMsg),
 		},
 	}
 	return marshalOpenAIUpstreamJSON(reqPayload)
+}
+
+// applyOpenAIHandoffCheckpointCodexHeaders 为后台交班蒸馏请求补齐与官方 Codex CLI
+// 推理请求一致的完整会话头（session-id / thread-id / x-client-request-id /
+// x-codex-window-id / x-codex-turn-metadata），基于 credAccount + digest 正交派生
+// 合法 RFC 9562 UUIDv7，按官方 Rust serde 字段序序列化元数据，零网关品牌痕迹。
+func applyOpenAIHandoffCheckpointCodexHeaders(headers http.Header, credAccount *Account, digest string, now time.Time) {
+	if headers == nil {
+		return
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	nowMs := now.UnixMilli()
+
+	acctScope := codexAccountIdentityNamespace(credAccount)
+	if acctScope == "" && credAccount != nil && credAccount.ID > 0 {
+		acctScope = fmt.Sprintf("acct:%d", credAccount.ID)
+	}
+	if acctScope == "" {
+		acctScope = "anon"
+	}
+
+	var sessionID, threadID, installationID string
+	if credAccount != nil {
+		if seed, ok := codexFingerprintSeed(credAccount.Extra); ok {
+			installationID = resolveConvergedInstallationID(credAccount, seed)
+			switch credAccount.GetCodexFingerprintMode() {
+			case codexFingerprintSession:
+				sessionID = resolveConvergedSessionID(credAccount, seed)
+				threadID = resolveConvergedThreadID(credAccount, seed, "handoff:"+digest)
+			case codexFingerprintFull:
+				sessionID = resolveConvergedSessionID(credAccount, seed)
+				threadID = sessionID
+			}
+		} else if deviceID := credAccount.GetOpenAIDeviceID(); deviceID != "" {
+			installationID = deviceID
+		}
+	}
+	if threadID == "" {
+		threadID = deriveStableCodexUUIDv7("codex-handoff:v1:thread:"+acctScope+":"+digest, nowMs)
+	}
+	if sessionID == "" {
+		sessionID = threadID
+	}
+	turnID := deriveStableCodexUUIDv7("codex-handoff:v1:turn:"+acctScope+":"+digest, nowMs)
+	windowID := threadID + ":0"
+
+	headers.Set("session-id", sessionID)
+	headers.Set("thread-id", threadID)
+	headers.Set("x-client-request-id", threadID)
+	headers.Set("x-codex-window-id", windowID)
+
+	turnMetadata := map[string]any{
+		"session_id":              sessionID,
+		"thread_id":               threadID,
+		"turn_id":                 turnID,
+		"window_id":               windowID,
+		"turn_started_at_unix_ms": nowMs,
+	}
+	if installationID != "" {
+		turnMetadata["installation_id"] = installationID
+	}
+	if rawMeta, err := marshalCodexTurnMetadata(turnMetadata); err == nil && len(rawMeta) > 0 {
+		headers.Set(openAIWSTurnMetadataHeader, string(rawMeta))
+	}
+
+	projectCodexOutboundHeaders(headers, false)
 }
 
 func (s *OpenAIGatewayService) runOpenAIHandoffCheckpointJob(
@@ -522,8 +673,37 @@ func (s *OpenAIGatewayService) runOpenAIHandoffCheckpointJob(
 	bgCtx, cancel := context.WithTimeout(context.Background(), openAIHandoffCheckpointRequestTimeout)
 	defer cancel()
 
-	// 代理 100% Fail-Closed：凡绑定代理失效、缺失或解析失败一律中止，严禁直连宿主机 IP。
-	proxyURL, proxyErr := resolveAccountBoundProxyURL(bgCtx, account, s.proxyRepo)
+	// 多副本分布式单飞锁：Redis NX 锁（60s TTL，500ms 超时封顶）避免多副本并发为同一
+	// compactionDigest 重复发起后台请求；Redis 不可用或出错时 Fail-Open 回退本机单飞锁。
+	if !stateStore.TryClaimHandoffCheckpointGeneration(bgCtx, digest, openAIHandoffCheckpointLockDefaultTTL) {
+		return
+	}
+
+	// 1. 先解析凭据主体（Spark 影子账号须先解析母号，缺失或解析失败一律 Fail-Closed），
+	//    确保后续代理校验、Rust TLS Bridge 池隔离与官方 Codex 身份头全程对齐母号。
+	credAccount := account
+	if account.IsShadow() {
+		if s.accountRepo == nil || account.ParentAccountID == nil || *account.ParentAccountID <= 0 {
+			s.recordOpenAIHandoffCheckpointFailure(digest)
+			return
+		}
+		resolved, resolveErr := resolveCredentialAccount(bgCtx, s.accountRepo, account)
+		if resolveErr != nil || resolved == nil {
+			s.recordOpenAIHandoffCheckpointFailure(digest)
+			return
+		}
+		credAccount = resolved
+	}
+
+	// 2. 代理 100% Fail-Closed：
+	//    - Spark 影子自身无有效 ProxyID（且未单独要求初始代理）时，继承母号代理并按母号 Fail-Closed 校验；
+	//    - 影子显式绑定自身 ProxyID 时，按影子自身代理 Fail-Closed 校验；
+	//    - 凡绑定代理失效、缺失或解析失败一律中止，严禁直连宿主机 IP。
+	proxyAccount := account
+	if account.IsShadow() && account.ProxyID == nil && !account.RequireInitialProxy() {
+		proxyAccount = credAccount
+	}
+	proxyURL, proxyErr := resolveAccountBoundProxyURL(bgCtx, proxyAccount, s.proxyRepo)
 	if proxyErr != nil || proxyURL == blockedInitialProxyURL {
 		s.recordOpenAIHandoffCheckpointFailure(digest)
 		return
@@ -541,7 +721,7 @@ func (s *OpenAIGatewayService) runOpenAIHandoffCheckpointJob(
 	}
 
 	reqCtx := WithHTTPUpstreamProfile(bgCtx, HTTPUpstreamProfileOpenAI)
-	reqCtx = withOpenAIBridgeAccountID(reqCtx, account)
+	reqCtx = withOpenAIBridgeAccountID(reqCtx, credAccount)
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, targetURL, bytes.NewReader(reqPayload))
 	if err != nil {
 		s.recordOpenAIHandoffCheckpointFailure(digest)
@@ -549,20 +729,6 @@ func (s *OpenAIGatewayService) runOpenAIHandoffCheckpointJob(
 	}
 	if targetURL == chatgptCodexURL {
 		req.Host = "chatgpt.com"
-	}
-
-	credAccount := account
-	if account.IsShadow() {
-		if s.accountRepo == nil || account.ParentAccountID == nil || *account.ParentAccountID <= 0 {
-			s.recordOpenAIHandoffCheckpointFailure(digest)
-			return
-		}
-		resolved, resolveErr := resolveCredentialAccount(bgCtx, s.accountRepo, account)
-		if resolveErr != nil || resolved == nil {
-			s.recordOpenAIHandoffCheckpointFailure(digest)
-			return
-		}
-		credAccount = resolved
 	}
 
 	identity := ResolveAccountCodexIdentity(credAccount)
@@ -573,8 +739,13 @@ func (s *OpenAIGatewayService) runOpenAIHandoffCheckpointJob(
 	setOpenAIChatGPTAccountHeaders(req.Header, credAccount)
 	req.Header.Set("Accept", "text/event-stream")
 	req.Header.Set("Content-Type", "application/json")
+	applyOpenAIHandoffCheckpointCodexHeaders(req.Header, credAccount, digest, time.Now())
 
-	resp, err := s.httpUpstream.Do(req, proxyURL, openAICredentialBridgeAccountID(account), account.Concurrency)
+	concurrency := credAccount.Concurrency
+	if concurrency <= 0 {
+		concurrency = account.Concurrency
+	}
+	resp, err := s.httpUpstream.Do(req, proxyURL, openAICredentialBridgeAccountID(credAccount), concurrency)
 	if err != nil {
 		// 后台交班失败严禁扣分或暂停账号 A，仅记失败计数并进入有界冷却。
 		s.recordOpenAIHandoffCheckpointFailure(digest)

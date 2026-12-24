@@ -1905,3 +1905,319 @@ func TestSessionContinuity_L3_HeavySwitchSingleTouchNoRedundantRelease(t *testin
 		assertHeavyTrackerReverseIndexConsistent(t, svc.continuityCoordinator().tracker)
 	})
 }
+
+func TestSessionContinuity_P0_7dSoftDrain_AdvancedAndLegacy(t *testing.T) {
+	now := time.Now().UTC()
+	ctxWithHard := withOpenAIQuotaAutoPauseSettings(context.Background(), OpsOpenAIAccountQuotaAutoPauseSettings{
+		DefaultThreshold5h: 0.65,
+		DefaultThreshold7d: 0.85,
+	})
+	heavyCtx := WithOpenAIWorkloadClassification(ctxWithHard, OpenAIWorkloadProfile{Class: OpenAIWorkloadHeavy, Reason: "tools"})
+	lightCtx := WithOpenAIWorkloadClassification(ctxWithHard, OpenAIWorkloadProfile{Class: OpenAIWorkloadLight, Reason: "light"})
+
+	makeDualWindowAcct := func(id int64, used5h, used7d float64) Account {
+		acc := continuityTestOAuthAccount(id, 50, used5h, now)
+		acc.Extra["codex_7d_used_percent"] = used7d
+		acc.Extra["codex_7d_reset_at"] = now.Add(48 * time.Hour).Format(time.RFC3339)
+		return acc
+	}
+
+	t.Run("openAIQuotaDrainStatusWith7d evaluates 5h and 7d independently with max util and anti-deadlock", func(t *testing.T) {
+		accA := makeDualWindowAcct(1001, 10, 84) // 5h fresh, 7d draining (>=70%, <85% hard stop)
+		accB := makeDualWindowAcct(1002, 20, 15) // both fresh
+
+		drainingA, utilA, okA := openAIQuotaDrainStatusWith7d(ctxWithHard, &accA, 0.40, 0.70, now)
+		require.True(t, okA)
+		require.True(t, drainingA, "5h=10%, 7d=84% must be classified as Draining")
+		require.InDelta(t, 0.84, utilA, 1e-9)
+
+		drainingB, utilB, okB := openAIQuotaDrainStatusWith7d(ctxWithHard, &accB, 0.40, 0.70, now)
+		require.True(t, okB)
+		require.False(t, drainingB, "5h=20%, 7d=15% must remain Fresh")
+		require.InDelta(t, 0.20, utilB, 1e-9)
+
+		// Anti-deadlock: hardStop7d <= softDrain7d skips 7d drain without breaking 5h evaluation.
+		deadlock7d := makeDualWindowAcct(1003, 10, 84)
+		deadlock7d.Extra["auto_pause_7d_threshold"] = 0.65
+		drainingDL, utilDL, okDL := openAIQuotaDrainStatusWith7d(ctxWithHard, &deadlock7d, 0.40, 0.70, now)
+		require.True(t, okDL)
+		require.False(t, drainingDL)
+		require.InDelta(t, 0.10, utilDL, 1e-9)
+
+		// Reset 7d window is NOT treated as draining.
+		reset7d := makeDualWindowAcct(1004, 10, 84)
+		reset7d.Extra["codex_7d_reset_at"] = now.Add(-1 * time.Minute).Format(time.RFC3339)
+		drainingReset, utilReset, okReset := openAIQuotaDrainStatusWith7d(ctxWithHard, &reset7d, 0.40, 0.70, now)
+		require.True(t, okReset)
+		require.False(t, drainingReset)
+		require.InDelta(t, 0.10, utilReset, 1e-9)
+
+		// Stale snapshot (>2h) without pending future 7d reset_at is NOT treated as draining.
+		stale7d := makeDualWindowAcct(1005, 10, 84)
+		delete(stale7d.Extra, "codex_5h_reset_at")
+		delete(stale7d.Extra, "codex_7d_reset_at")
+		stale7d.Extra["codex_usage_updated_at"] = now.Add(-3 * time.Hour).Format(time.RFC3339)
+		drainingStale, _, okStale := openAIQuotaDrainStatusWith7d(ctxWithHard, &stale7d, 0.40, 0.70, now)
+		require.False(t, okStale)
+		require.False(t, drainingStale)
+	})
+
+	cfg := DefaultOpenAISessionContinuityConfig()
+	cfg.Enabled = true
+	cfg.SoftDrain5hThreshold = 0.40
+	cfg.SoftDrain7dThreshold = 0.70
+
+	t.Run("advanced scheduler: A(5h=10%,7d=84%) is Draining -> Heavy picks B(5h=20%,7d=15%), Light picks A", func(t *testing.T) {
+		accA := makeDualWindowAcct(1011, 10, 84)
+		accB := makeDualWindowAcct(1012, 20, 15)
+		cache := &schedulerTestGatewayCache{sessionBindings: map[string]int64{}}
+		svc := newContinuityAdvancedTestService([]Account{accA, accB}, cache, cfg, false)
+
+		selHeavy, decHeavy, err := svc.SelectAccountWithScheduler(heavyCtx, nil, "", "sess-7d-adv-heavy", "gpt-5.4", nil, OpenAIUpstreamTransportAny, false)
+		require.NoError(t, err)
+		require.Equal(t, int64(1012), selHeavy.Account.ID, "Advanced Heavy must prefer Fresh B over 7d-draining A")
+		require.False(t, decHeavy.SelectedAccountDraining)
+
+		selLight, decLight, err := svc.SelectAccountWithScheduler(lightCtx, nil, "", "sess-7d-adv-light", "gpt-5.4", nil, OpenAIUpstreamTransportAny, false)
+		require.NoError(t, err)
+		require.Equal(t, int64(1011), selLight.Account.ID, "Advanced Light must harvest 7d-draining A")
+		require.True(t, decLight.SelectedAccountDraining)
+	})
+
+	for _, loadBatch := range []bool{true, false} {
+		t.Run(fmt.Sprintf("legacy scheduler load_batch=%v: A(5h=10%%,7d=84%%) is Draining -> Heavy picks B, Light picks A", loadBatch), func(t *testing.T) {
+			recent := now.Add(-1 * time.Minute)
+			accA := makeDualWindowAcct(1021, 10, 84) // LastUsedAt==nil (LRU would prefer A if misclassified Fresh!)
+			accB := makeDualWindowAcct(1022, 20, 15)
+			accB.LastUsedAt = &recent
+
+			cache := &schedulerTestGatewayCache{sessionBindings: map[string]int64{}}
+			svc := newContinuityLegacyTestService([]Account{accA, accB}, cache, cfg, loadBatch)
+
+			selHeavy, err := svc.SelectAccountWithLoadAwareness(heavyCtx, nil, "sess-7d-leg-heavy", "gpt-5.4", nil)
+			require.NoError(t, err)
+			require.Equal(t, int64(1022), selHeavy.Account.ID, "Legacy Heavy must prefer Fresh B over 7d-draining A")
+			require.False(t, selHeavy.selectedAccountDraining)
+
+			selLight, err := svc.SelectAccountWithLoadAwareness(lightCtx, nil, "sess-7d-leg-light", "gpt-5.4", nil)
+			require.NoError(t, err)
+			require.Equal(t, int64(1021), selLight.Account.ID, "Legacy Light must harvest 7d-draining A")
+			require.True(t, selLight.selectedAccountDraining)
+		})
+	}
+
+	t.Run("Tier 3 draining overflow never ranks A(5h=10%,7d=84%) ahead of C(5h=45%,7d=20%)", func(t *testing.T) {
+		recent := now.Add(-1 * time.Minute)
+		accA := makeDualWindowAcct(1031, 10, 84) // draining via 7d, drainUtil=0.84
+		accC := makeDualWindowAcct(1032, 45, 20) // draining via 5h, drainUtil=0.45
+		accC.LastUsedAt = &recent
+
+		// Advanced
+		advSvc := newContinuityAdvancedTestService([]Account{accA, accC}, &schedulerTestGatewayCache{sessionBindings: map[string]int64{}}, cfg, false)
+		selAdv, decAdv, err := advSvc.SelectAccountWithScheduler(heavyCtx, nil, "", "sess-7d-ovf-adv", "gpt-5.4", nil, OpenAIUpstreamTransportAny, false)
+		require.NoError(t, err)
+		require.Equal(t, int64(1032), selAdv.Account.ID, "Advanced Tier 3 overflow must pick lower max-util C (0.45) over A (0.84)")
+		require.True(t, decAdv.SelectedAccountDraining)
+
+		// Legacy
+		legSvc := newContinuityLegacyTestService([]Account{accA, accC}, &schedulerTestGatewayCache{sessionBindings: map[string]int64{}}, cfg, true)
+		selLeg, err := legSvc.SelectAccountWithLoadAwareness(heavyCtx, nil, "sess-7d-ovf-leg", "gpt-5.4", nil)
+		require.NoError(t, err)
+		require.Equal(t, int64(1032), selLeg.Account.ID, "Legacy Tier 3 overflow must pick lower max-util C (0.45) over A (0.84)")
+		require.True(t, selLeg.selectedAccountDraining)
+	})
+}
+
+type legacyRateOrderLoadErrCache struct {
+	schedulerTestConcurrencyCache
+	loadErr   error
+	loadCount int
+}
+
+func (c legacyRateOrderLoadErrCache) GetAccountsLoadBatch(_ context.Context, accounts []AccountWithConcurrency) (map[int64]*AccountLoadInfo, error) {
+	if c.loadErr != nil {
+		return nil, c.loadErr
+	}
+	out := make(map[int64]*AccountLoadInfo, len(accounts))
+	for _, acc := range accounts {
+		loadRate := 0
+		if acc.MaxConcurrency > 0 && c.loadCount > 0 {
+			loadRate = (c.loadCount * 100) / acc.MaxConcurrency
+		}
+		out[acc.ID] = &AccountLoadInfo{
+			AccountID:          acc.ID,
+			CurrentConcurrency: c.loadCount,
+			LoadRate:           loadRate,
+		}
+	}
+	return out, nil
+}
+
+func TestSessionContinuity_P0_LegacyRateOrderPreservesContinuityTiers(t *testing.T) {
+	now := time.Now().UTC()
+	ctxWithHard := withOpenAIQuotaAutoPauseSettings(context.Background(), OpsOpenAIAccountQuotaAutoPauseSettings{
+		DefaultThreshold5h: 0.65,
+		DefaultThreshold7d: 0.85,
+	})
+	heavyCtx := WithOpenAIWorkloadClassification(ctxWithHard, OpenAIWorkloadProfile{Class: OpenAIWorkloadHeavy, Reason: "tools"})
+
+	cfg := DefaultOpenAISessionContinuityConfig()
+	cfg.Enabled = true
+	cfg.SoftDrain5hThreshold = 0.40
+	cfg.SoftDrain7dThreshold = 0.70
+
+	ratePtr := func(v float64) *float64 { return &v }
+
+	newLegacyRateSvc := func(accounts []Account, loadBatch bool, concCache ConcurrencyCache) *OpenAIGatewayService {
+		resetOpenAIAdvancedSchedulerSettingCacheForTest()
+		appCfg := &config.Config{}
+		appCfg.Gateway.Scheduling.LoadBatchEnabled = loadBatch
+		appCfg.Gateway.Scheduling.StickySessionMaxWaiting = 3
+		appCfg.Gateway.Scheduling.StickySessionWaitTimeout = 5 * time.Second
+		appCfg.Gateway.Scheduling.FallbackWaitTimeout = 5 * time.Second
+		appCfg.Gateway.Scheduling.FallbackMaxWaiting = 10
+		appCfg.Gateway.OpenAISessionContinuity = cfg
+
+		settings := &openAIAdvancedSchedulerSettingRepoStub{values: map[string]string{
+			openAIAdvancedSchedulerSettingKey:              "false",
+			SettingKeyOpenAILowUpstreamRatePriorityEnabled: "true",
+			// Disable global OAuth fixed-rate override so per-account BillingRateMultiplier
+			// produces genuinely distinct rates (rateOrder.enabled == true) across OAuth accounts.
+			SettingKeyOpenAIOAuthSchedulingRateMultiplier: "-1",
+		}}
+		if concCache == nil {
+			concCache = schedulerTestConcurrencyCache{}
+		}
+		return &OpenAIGatewayService{
+			accountRepo:        schedulerTestOpenAIAccountRepo{accounts: accounts},
+			cache:              &schedulerTestGatewayCache{sessionBindings: map[string]int64{}},
+			cfg:                appCfg,
+			concurrencyService: NewConcurrencyService(concCache),
+			rateLimitService:   &RateLimitService{settingService: NewSettingService(settings, appCfg)},
+		}
+	}
+
+	modes := []struct {
+		name      string
+		loadBatch bool
+		concCache ConcurrencyCache
+	}{
+		{name: "load_batch_normal", loadBatch: true, concCache: schedulerTestConcurrencyCache{}},
+		{name: "selectBestAccount_no_load_batch", loadBatch: false, concCache: schedulerTestConcurrencyCache{}},
+		{name: "load_batch_error_fallback", loadBatch: true, concCache: legacyRateOrderLoadErrCache{loadErr: errors.New("redis load err")}},
+		{name: "layer3_fallback_wait_all_saturated", loadBatch: true, concCache: legacyRateOrderLoadErrCache{loadCount: 2}},
+	}
+
+	for _, mode := range modes {
+		t.Run(mode.name+": low-rate Draining never beats high-rate Fresh for Heavy", func(t *testing.T) {
+			recent := now.Add(-1 * time.Minute)
+			cheapDraining := continuityTestOAuthAccount(1101, 50, 55, now) // Draining, lower rate 0.2, LastUsedAt==nil
+			cheapDraining.RateMultiplier = ratePtr(0.2)
+
+			expensiveFresh := continuityTestOAuthAccount(1102, 50, 10, now) // Fresh, higher rate 2.0, recently used
+			expensiveFresh.RateMultiplier = ratePtr(2.0)
+			expensiveFresh.LastUsedAt = &recent
+
+			svc := newLegacyRateSvc([]Account{cheapDraining, expensiveFresh}, mode.loadBatch, mode.concCache)
+			require.True(t, newOpenAILegacyUpstreamRateOrder([]*Account{&cheapDraining, &expensiveFresh}, now, svc.openAIOAuthSchedulingRateMultiplier(heavyCtx)).enabled, "test precondition: rateOrder.enabled must be true")
+			sel, err := svc.SelectAccountWithLoadAwareness(heavyCtx, nil, "sess-rate-"+mode.name, "gpt-5.4", nil)
+			require.NoError(t, err)
+			require.Equal(t, int64(1102), sel.Account.ID, "low-rate Draining account MUST NOT outrank high-rate Fresh account")
+		})
+
+		t.Run(mode.name+": among two Fresh accounts, low-rate still beats high-rate as tie-breaker", func(t *testing.T) {
+			recent := now.Add(-1 * time.Minute)
+			expensiveFresh := continuityTestOAuthAccount(1111, 50, 10, now) // Fresh, higher rate 2.0, LastUsedAt==nil
+			expensiveFresh.RateMultiplier = ratePtr(2.0)
+
+			cheapFresh := continuityTestOAuthAccount(1112, 50, 12, now) // Fresh, lower rate 0.3, recently used
+			cheapFresh.RateMultiplier = ratePtr(0.3)
+			cheapFresh.LastUsedAt = &recent
+
+			svc := newLegacyRateSvc([]Account{expensiveFresh, cheapFresh}, mode.loadBatch, mode.concCache)
+			require.True(t, newOpenAILegacyUpstreamRateOrder([]*Account{&expensiveFresh, &cheapFresh}, now, svc.openAIOAuthSchedulingRateMultiplier(heavyCtx)).enabled, "test precondition: rateOrder.enabled must be true")
+			sel, err := svc.SelectAccountWithLoadAwareness(heavyCtx, nil, "sess-rate-tie-"+mode.name, "gpt-5.4", nil)
+			require.NoError(t, err)
+			require.Equal(t, int64(1112), sel.Account.ID, "within the same Fresh continuity tier, lower upstream rate must still win")
+		})
+	}
+}
+
+func TestSessionContinuity_P0_DisabledZeroRedisZSETWriteAmplification(t *testing.T) {
+	now := time.Now().UTC()
+	ctxWithHard := withOpenAIQuotaAutoPauseSettings(context.Background(), OpsOpenAIAccountQuotaAutoPauseSettings{
+		DefaultThreshold5h: 0.65,
+		DefaultThreshold7d: 0.85,
+	})
+	heavyCtx := WithOpenAIWorkloadClassification(ctxWithHard, OpenAIWorkloadProfile{Class: OpenAIWorkloadHeavy, Reason: "tools"})
+	lightCtx := WithOpenAIWorkloadClassification(ctxWithHard, OpenAIWorkloadProfile{Class: OpenAIWorkloadLight, Reason: "light"})
+
+	disabledCfg := DefaultOpenAISessionContinuityConfig()
+	disabledCfg.Enabled = false
+
+	t.Run("advanced + WS refresh + manual touch with Enabled=false invoke ZERO Redis ZSET operations while tracking L1 baseline", func(t *testing.T) {
+		mockStore := newMockDistributedHeavySessionGatewayCache()
+		accA := continuityTestOAuthAccount(1201, 50, 10, now)
+		accB := continuityTestOAuthAccount(1202, 50, 12, now)
+		svc := newContinuityAdvancedTestServiceWithCache([]Account{accA, accB}, mockStore, disabledCfg)
+
+		// Round 1: Heavy session S1 lands on accA.
+		sel1, _, err := svc.SelectAccountWithScheduler(heavyCtx, nil, "", "sess-disabled-1", "gpt-5.4", map[int64]struct{}{1202: {}}, OpenAIUpstreamTransportAny, false)
+		require.NoError(t, err)
+		require.Equal(t, int64(1201), sel1.Account.ID)
+
+		// Round 2: Heavy session S1 forced switch from accA -> accB.
+		sel2, _, err := svc.SelectAccountWithScheduler(heavyCtx, nil, "", "sess-disabled-1", "gpt-5.4", map[int64]struct{}{1201: {}}, OpenAIUpstreamTransportAny, false)
+		require.NoError(t, err)
+		require.Equal(t, int64(1202), sel2.Account.ID)
+
+		// Round 3: Heavy session S2 lands on accA.
+		sel3, _, err := svc.SelectAccountWithScheduler(heavyCtx, nil, "", "sess-disabled-2", "gpt-5.4", map[int64]struct{}{1202: {}}, OpenAIUpstreamTransportAny, false)
+		require.NoError(t, err)
+		require.Equal(t, int64(1201), sel3.Account.ID)
+
+		// Round 4: WS renewal path (RefreshIfTracked + Touch) + Light switch releasing S2.
+		require.True(t, svc.RefreshOpenAIActiveHeavySessionIfTracked(1202, "sess-disabled-1"))
+		svc.TouchOpenAIActiveHeavySession(1202, "sess-disabled-3")
+		_, _, err = svc.SelectAccountWithScheduler(lightCtx, nil, "", "sess-disabled-2", "gpt-5.4", map[int64]struct{}{1201: {}}, OpenAIUpstreamTransportAny, false)
+		require.NoError(t, err)
+
+		svc.waitHeavySessionPersistForTest()
+
+		mockStore.mu.Lock()
+		require.Equal(t, 0, mockStore.touchCalls, "Enabled=false must emit ZERO Redis TouchActiveHeavySession calls")
+		require.Equal(t, 0, mockStore.releaseCalls, "Enabled=false must emit ZERO Redis ReleaseActiveHeavySession calls")
+		require.Equal(t, 0, mockStore.batchCalls, "Enabled=false must emit ZERO Redis BatchCountActiveHeavySessionsExcluding calls")
+		mockStore.mu.Unlock()
+
+		// Passive local L1 baseline metrics must still accurately reflect active sessions (sess-disabled-1 & sess-disabled-3 on 1202).
+		snap := svc.SnapshotOpenAISessionContinuityMetrics()
+		require.False(t, snap.Enabled)
+		require.Equal(t, 1, snap.TrackedHeavyAccounts)
+		require.Equal(t, 2, snap.ActiveHeavySessions)
+	})
+
+	t.Run("legacy scheduler with Enabled=false invokes ZERO Redis ZSET operations while tracking L1 baseline", func(t *testing.T) {
+		mockStore := newMockDistributedHeavySessionGatewayCache()
+		accA := continuityTestOAuthAccount(1211, 50, 10, now)
+		accB := continuityTestOAuthAccount(1212, 50, 12, now)
+		svc := newContinuityLegacyTestServiceWithCache([]Account{accA, accB}, mockStore, disabledCfg, true)
+
+		_, err := svc.SelectAccountWithLoadAwareness(heavyCtx, nil, "sess-leg-dis-1", "gpt-5.4", map[int64]struct{}{1212: {}})
+		require.NoError(t, err)
+		_, err = svc.SelectAccountWithLoadAwareness(heavyCtx, nil, "sess-leg-dis-1", "gpt-5.4", map[int64]struct{}{1211: {}})
+		require.NoError(t, err)
+		require.True(t, svc.RefreshOpenAIActiveHeavySessionIfTracked(1212, "sess-leg-dis-1"))
+		svc.waitHeavySessionPersistForTest()
+
+		mockStore.mu.Lock()
+		require.Equal(t, 0, mockStore.touchCalls)
+		require.Equal(t, 0, mockStore.releaseCalls)
+		require.Equal(t, 0, mockStore.batchCalls)
+		mockStore.mu.Unlock()
+
+		snap := svc.SnapshotOpenAISessionContinuityMetrics()
+		require.Equal(t, 1, snap.TrackedHeavyAccounts)
+		require.Equal(t, 1, snap.ActiveHeavySessions)
+	})
+}

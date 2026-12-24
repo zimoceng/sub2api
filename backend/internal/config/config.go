@@ -1538,6 +1538,8 @@ type GatewayOpenAISessionContinuityConfig struct {
 	Enabled bool `mapstructure:"enabled"`
 	// SoftDrain5hThreshold: 5h utilization ratio [0, 1] where an OAuth account enters Draining.
 	SoftDrain5hThreshold float64 `mapstructure:"soft_drain_5h_threshold"`
+	// SoftDrain7dThreshold: 7d utilization ratio [0, 1) where an OAuth account enters Draining (0 disables, default 0.70).
+	SoftDrain7dThreshold float64 `mapstructure:"soft_drain_7d_threshold"`
 	// MaxActiveHeavySessions: soft cap of distinct concurrent active heavy sessions per account (<=0 disables).
 	MaxActiveHeavySessions int `mapstructure:"max_active_heavy_sessions"`
 	// HeavySessionTTLSeconds: sliding TTL (seconds) for an active heavy session slot.
@@ -2843,6 +2845,7 @@ func setEnvReachableDefaults() {
 
 	viper.SetDefault("gateway.openai_session_continuity.enabled", false)
 	viper.SetDefault("gateway.openai_session_continuity.soft_drain_5h_threshold", 0.40)
+	viper.SetDefault("gateway.openai_session_continuity.soft_drain_7d_threshold", 0.70)
 	viper.SetDefault("gateway.openai_session_continuity.max_active_heavy_sessions", 1)
 	viper.SetDefault("gateway.openai_session_continuity.heavy_session_ttl_seconds", 900)
 	viper.SetDefault("gateway.openai_session_continuity.heavy_input_bytes_threshold", 24576)
@@ -3843,6 +3846,12 @@ func (c *Config) Validate() error {
 		c.Gateway.OpenAISessionContinuity.SoftDrain5hThreshold < 0 ||
 		c.Gateway.OpenAISessionContinuity.SoftDrain5hThreshold > 1 {
 		return fmt.Errorf("gateway.openai_session_continuity.soft_drain_5h_threshold must be between 0 and 1")
+	}
+	if math.IsNaN(c.Gateway.OpenAISessionContinuity.SoftDrain7dThreshold) ||
+		math.IsInf(c.Gateway.OpenAISessionContinuity.SoftDrain7dThreshold, 0) ||
+		c.Gateway.OpenAISessionContinuity.SoftDrain7dThreshold < 0 ||
+		c.Gateway.OpenAISessionContinuity.SoftDrain7dThreshold >= 1 {
+		return fmt.Errorf("gateway.openai_session_continuity.soft_drain_7d_threshold must be >= 0 and < 1")
 	}
 	if c.Gateway.OpenAISessionContinuity.HeavySessionTTLSeconds < 0 {
 		return fmt.Errorf("gateway.openai_session_continuity.heavy_session_ttl_seconds must be non-negative")

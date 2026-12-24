@@ -17,6 +17,7 @@ import (
 
 const (
 	defaultOpenAISoftDrain5hThreshold     = 0.40
+	defaultOpenAISoftDrain7dThreshold     = 0.70
 	defaultOpenAIMaxActiveHeavySessions   = 1
 	defaultOpenAIHeavySessionTTLSeconds   = 900
 	defaultOpenAIHeavyInputBytesThreshold = 24576
@@ -53,6 +54,7 @@ func DefaultOpenAISessionContinuityConfig() config.GatewayOpenAISessionContinuit
 	return config.GatewayOpenAISessionContinuityConfig{
 		Enabled:                  false,
 		SoftDrain5hThreshold:     defaultOpenAISoftDrain5hThreshold,
+		SoftDrain7dThreshold:     defaultOpenAISoftDrain7dThreshold,
 		MaxActiveHeavySessions:   defaultOpenAIMaxActiveHeavySessions,
 		HeavySessionTTLSeconds:   defaultOpenAIHeavySessionTTLSeconds,
 		HeavyInputBytesThreshold: defaultOpenAIHeavyInputBytesThreshold,
@@ -459,37 +461,85 @@ func ClassifyOpenAIWorkload(
 	return profile
 }
 
-// openAIQuotaDrainStatus evaluates the dual-watermark soft-drain status for an OpenAI
-// account. API Key accounts, non-OpenAI accounts, stale/reset/missing 5h snapshots,
-// disabled soft-drain thresholds, and accounts where hardStop5h <= softDrain5h return
-// (false, 0, false).
+// openAIQuotaDrainStatus evaluates the 5h soft-drain status for an OpenAI
+// account (backward-compatible 5h-only wrapper over openAIQuotaDrainStatusWith7d).
 func openAIQuotaDrainStatus(
 	ctx context.Context,
 	account *Account,
 	softDrain5h float64,
 	now time.Time,
 ) (draining bool, util5h float64, has5h bool) {
+	return openAIQuotaDrainStatusWith7d(ctx, account, softDrain5h, 0, now)
+}
+
+// openAIQuotaDrainStatusWith7d evaluates the dual-window (5h & 7d) soft-drain
+// status for an OpenAI OAuth account. API Key accounts, non-OpenAI accounts,
+// stale/reset/missing snapshots, disabled thresholds, and windows where
+// hardStop <= softDrain (anti-deadlock) are ignored independently per window.
+// When both windows have usable signals, draining = draining5h || draining7d
+// and util = max(util5h, util7d) so Tier 3 overflow ordering never ranks a
+// near-7d-exhausted account ahead of a healthier draining account.
+func openAIQuotaDrainStatusWith7d(
+	ctx context.Context,
+	account *Account,
+	softDrain5h float64,
+	softDrain7d float64,
+	now time.Time,
+) (draining bool, util float64, hasSignal bool) {
 	if account == nil || !account.IsOpenAIOAuthLike() || len(account.Extra) == 0 {
 		return false, 0, false
 	}
-	if math.IsNaN(softDrain5h) || math.IsInf(softDrain5h, 0) || softDrain5h <= 0 || softDrain5h >= 1 {
+	if now.IsZero() {
+		now = time.Now()
+	}
+
+	valid5h := !math.IsNaN(softDrain5h) && !math.IsInf(softDrain5h, 0) && softDrain5h > 0 && softDrain5h < 1
+	valid7d := !math.IsNaN(softDrain7d) && !math.IsInf(softDrain7d, 0) && softDrain7d > 0 && softDrain7d < 1
+	if !valid5h && !valid7d {
 		return false, 0, false
 	}
-	if !resolveAccountExtraBool(account.Extra, "auto_pause_5h_disabled") {
-		hardStop5h, _ := resolveOpenAIQuotaAutoPauseThresholds(ctx, account)
-		if hardStop5h > 0 && hardStop5h <= softDrain5h {
-			return false, 0, false
-		}
-	}
-	if openAICodexSnapshotStaleForPause(account.Extra, now) && !openAIQuotaWindowResetPending(account.Extra, "5h", now) {
+
+	hardStop5h, hardStop7d := resolveOpenAIQuotaAutoPauseThresholds(ctx, account)
+	disabled5h := resolveAccountExtraBool(account.Extra, "auto_pause_5h_disabled")
+	disabled7d := resolveAccountExtraBool(account.Extra, "auto_pause_7d_disabled")
+
+	check5h := valid5h && (disabled5h || hardStop5h <= 0 || hardStop5h > softDrain5h)
+	check7d := valid7d && (disabled7d || hardStop7d <= 0 || hardStop7d > softDrain7d)
+	if !check5h && !check7d {
 		return false, 0, false
 	}
-	window5h, _ := openAICanonicalQuotaWindows(account.Extra, now)
-	if !window5h.hasUsed || window5h.reset {
+
+	stale := openAICodexSnapshotStaleForPause(account.Extra, now)
+	window5h, window7d := openAICanonicalQuotaWindows(account.Extra, now)
+
+	var draining5h, has5h bool
+	var util5h float64
+	if check5h && (!stale || openAIQuotaWindowResetPending(account.Extra, "5h", now)) && window5h.hasUsed && !window5h.reset {
+		util5h = clamp01(window5h.usedPercent / 100.0)
+		has5h = true
+		draining5h = util5h >= softDrain5h
+	}
+
+	var draining7d, has7d bool
+	var util7d float64
+	if check7d && (!stale || openAIQuotaWindowResetPending(account.Extra, "7d", now)) && window7d.hasUsed && !window7d.reset {
+		util7d = clamp01(window7d.usedPercent / 100.0)
+		has7d = true
+		draining7d = util7d >= softDrain7d
+	}
+
+	if !has5h && !has7d {
 		return false, 0, false
 	}
-	util5h = clamp01(window5h.usedPercent / 100.0)
-	return util5h >= softDrain5h, util5h, true
+	switch {
+	case has5h && has7d:
+		util = math.Max(util5h, util7d)
+	case has5h:
+		util = util5h
+	default:
+		util = util7d
+	}
+	return draining5h || draining7d, util, true
 }
 
 // GatewayActiveHeavySessionStore is an optional GatewayCache sub-interface backed
@@ -730,15 +780,20 @@ func (t *openAIActiveHeavySessionTracker) deleteFromAccountLocked(accountID int6
 // If sessionHash was previously tracked on a different account, that old slot is
 // atomically released before inserting into accountID.
 func (t *openAIActiveHeavySessionTracker) Touch(accountID int64, sessionHash string, ttl time.Duration, now time.Time) {
-	t.touchWithPrevAccount(accountID, 0, sessionHash, ttl, now)
+	t.touchWithPrevAccountAndSync(accountID, 0, sessionHash, ttl, now, true)
 }
 
-// touchWithPrevAccount records or refreshes (accountID, sessionHash) and also
-// cleans up prevAccountID in L1 when migrating across accounts (e.g. when this
-// pod's L1 had a stale/disconnected slot for prevAccountID), while issuing only
-// a single atomic TouchActiveHeavySession Lua write that clears the prior owner
-// remotely.
-func (t *openAIActiveHeavySessionTracker) touchWithPrevAccount(accountID, prevAccountID int64, sessionHash string, ttl time.Duration, now time.Time) {
+// touchWithPrevAccountAndSync records or refreshes (accountID, sessionHash) and
+// also cleans up prevAccountID in L1 when migrating across accounts. When
+// syncDistributed is false (e.g. session continuity master switch disabled),
+// only L1 memory is updated for passive baseline metrics with zero Redis writes.
+func (t *openAIActiveHeavySessionTracker) touchWithPrevAccountAndSync(
+	accountID, prevAccountID int64,
+	sessionHash string,
+	ttl time.Duration,
+	now time.Time,
+	syncDistributed bool,
+) {
 	if t == nil || accountID <= 0 || ttl <= 0 {
 		return
 	}
@@ -751,7 +806,10 @@ func (t *openAIActiveHeavySessionTracker) touchWithPrevAccount(accountID, prevAc
 	}
 	nowNano := now.UnixNano()
 	expiresAt := now.Add(ttl).UnixNano()
-	store := t.distributedStore()
+	var store GatewayActiveHeavySessionStore
+	if syncDistributed {
+		store = t.distributedStore()
+	}
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -917,6 +975,10 @@ func (t *openAIActiveHeavySessionTracker) recordReleaseLocked(store GatewayActiv
 
 // Delete removes sessionHash from accountID (e.g. when a session switches to another account).
 func (t *openAIActiveHeavySessionTracker) Delete(accountID int64, sessionHash string) {
+	t.deleteWithSync(accountID, sessionHash, true)
+}
+
+func (t *openAIActiveHeavySessionTracker) deleteWithSync(accountID int64, sessionHash string, syncDistributed bool) {
 	if t == nil || accountID <= 0 {
 		return
 	}
@@ -924,7 +986,10 @@ func (t *openAIActiveHeavySessionTracker) Delete(accountID int64, sessionHash st
 	if sessionHash == "" {
 		return
 	}
-	store := t.distributedStore()
+	var store GatewayActiveHeavySessionStore
+	if syncDistributed {
+		store = t.distributedStore()
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	oldExp := int64(0)
@@ -939,6 +1004,10 @@ func (t *openAIActiveHeavySessionTracker) Delete(accountID int64, sessionHash st
 // other than currentAccountID (preserving a Heavy slot if the session stayed on
 // currentAccountID during a Light turn, while releasing it immediately on switch).
 func (t *openAIActiveHeavySessionTracker) ReleaseOtherAccount(currentAccountID int64, sessionHash string) {
+	t.releaseOtherAccountWithSync(currentAccountID, sessionHash, true)
+}
+
+func (t *openAIActiveHeavySessionTracker) releaseOtherAccountWithSync(currentAccountID int64, sessionHash string, syncDistributed bool) {
 	if t == nil {
 		return
 	}
@@ -946,7 +1015,10 @@ func (t *openAIActiveHeavySessionTracker) ReleaseOtherAccount(currentAccountID i
 	if sessionHash == "" {
 		return
 	}
-	store := t.distributedStore()
+	var store GatewayActiveHeavySessionStore
+	if syncDistributed {
+		store = t.distributedStore()
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if oldAccID, ok := t.sessionAccount[sessionHash]; ok && oldAccID != currentAccountID {
@@ -962,6 +1034,10 @@ func (t *openAIActiveHeavySessionTracker) ReleaseOtherAccount(currentAccountID i
 // RefreshIfTracked extends the sliding TTL for (accountID, sessionHash) only if
 // the session is currently actively tracked on accountID.
 func (t *openAIActiveHeavySessionTracker) RefreshIfTracked(accountID int64, sessionHash string, ttl time.Duration, now time.Time) bool {
+	return t.refreshIfTrackedWithSync(accountID, sessionHash, ttl, now, true)
+}
+
+func (t *openAIActiveHeavySessionTracker) refreshIfTrackedWithSync(accountID int64, sessionHash string, ttl time.Duration, now time.Time, syncDistributed bool) bool {
 	if t == nil || accountID <= 0 || ttl <= 0 {
 		return false
 	}
@@ -974,7 +1050,10 @@ func (t *openAIActiveHeavySessionTracker) RefreshIfTracked(accountID int64, sess
 	}
 	nowNano := now.UnixNano()
 	expiresAt := now.Add(ttl).UnixNano()
-	store := t.distributedStore()
+	var store GatewayActiveHeavySessionStore
+	if syncDistributed {
+		store = t.distributedStore()
+	}
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -1210,7 +1289,7 @@ type openAISessionContinuityCandidateMeta struct {
 	priority    int
 	tier        int
 	draining    bool
-	util5h      float64
+	drainUtil   float64
 	activeHeavy int
 }
 
@@ -1223,18 +1302,19 @@ func openAISessionContinuityTierWithCount(
 	account *Account,
 	workloadClass OpenAIWorkloadClass,
 	softDrain5h float64,
+	softDrain7d float64,
 	maxActiveHeavy int,
 	activeHeavy int,
 	now time.Time,
 ) openAISessionContinuityCandidateMeta {
-	draining, util5h, _ := openAIQuotaDrainStatus(ctx, account, softDrain5h, now)
+	draining, drainUtil, _ := openAIQuotaDrainStatusWith7d(ctx, account, softDrain5h, softDrain7d, now)
 	if activeHeavy < 0 {
 		activeHeavy = 0
 	}
 	meta := openAISessionContinuityCandidateMeta{
 		priority:    openAIAccountSchedulingPriority(account),
 		draining:    draining,
-		util5h:      util5h,
+		drainUtil:   drainUtil,
 		activeHeavy: activeHeavy,
 	}
 	switch workloadClass {
@@ -1269,8 +1349,8 @@ func isContinuityMetaBetter(
 		return true, a.tier < b.tier
 	}
 	if workloadClass == OpenAIWorkloadHeavy && a.tier == openAIContinuityTierHeavyDraining {
-		if a.util5h != b.util5h {
-			return true, a.util5h < b.util5h
+		if a.drainUtil != b.drainUtil {
+			return true, a.drainUtil < b.drainUtil
 		}
 		if a.activeHeavy != b.activeHeavy {
 			return true, a.activeHeavy < b.activeHeavy
@@ -1317,7 +1397,7 @@ func reorderAccountsBySessionContinuity(
 			account: acc,
 			meta: openAISessionContinuityTierWithCount(
 				ctx, acc, workloadClass,
-				cfg.SoftDrain5hThreshold, cfg.MaxActiveHeavySessions, activeHeavy, now,
+				cfg.SoftDrain5hThreshold, cfg.SoftDrain7dThreshold, cfg.MaxActiveHeavySessions, activeHeavy, now,
 			),
 		}
 	}
@@ -1371,7 +1451,7 @@ func reorderAccountWithLoadBySessionContinuity(
 			candidate: cand,
 			meta: openAISessionContinuityTierWithCount(
 				ctx, cand.account, workloadClass,
-				cfg.SoftDrain5hThreshold, cfg.MaxActiveHeavySessions, activeHeavy, now,
+				cfg.SoftDrain5hThreshold, cfg.SoftDrain7dThreshold, cfg.MaxActiveHeavySessions, activeHeavy, now,
 			),
 		}
 	}
@@ -1463,7 +1543,7 @@ func buildContinuityOpenAISelectionOrder(
 			candidate: cand,
 			meta: openAISessionContinuityTierWithCount(
 				ctx, cand.account, req.Workload.Class,
-				cfg.SoftDrain5hThreshold, cfg.MaxActiveHeavySessions, activeHeavy, now,
+				cfg.SoftDrain5hThreshold, cfg.SoftDrain7dThreshold, cfg.MaxActiveHeavySessions, activeHeavy, now,
 			),
 		}
 	}
@@ -1488,8 +1568,8 @@ func buildContinuityOpenAISelectionOrder(
 		group := items[start:end]
 		if req.Workload.Class == OpenAIWorkloadHeavy && group[0].meta.tier == openAIContinuityTierHeavyDraining {
 			sort.SliceStable(group, func(i, j int) bool {
-				if group[i].meta.util5h != group[j].meta.util5h {
-					return group[i].meta.util5h < group[j].meta.util5h
+				if group[i].meta.drainUtil != group[j].meta.drainUtil {
+					return group[i].meta.drainUtil < group[j].meta.drainUtil
 				}
 				if group[i].meta.activeHeavy != group[j].meta.activeHeavy {
 					return group[i].meta.activeHeavy < group[j].meta.activeHeavy
@@ -1543,6 +1623,7 @@ func buildContinuityOpenAISelectionOrder(
 type OpenAISessionContinuityMetricsSnapshot struct {
 	Enabled                  bool    `json:"enabled"`
 	SoftDrain5hThreshold     float64 `json:"soft_drain_5h_threshold"`
+	SoftDrain7dThreshold     float64 `json:"soft_drain_7d_threshold"`
 	MaxActiveHeavySessions   int     `json:"max_active_heavy_sessions"`
 	HeavySessionTTLSeconds   int     `json:"heavy_session_ttl_seconds"`
 	HeavyInputBytesThreshold int     `json:"heavy_input_bytes_threshold"`
@@ -1590,6 +1671,7 @@ func DefaultOpenAISessionContinuityMetricsSnapshot() OpenAISessionContinuityMetr
 	return OpenAISessionContinuityMetricsSnapshot{
 		Enabled:                  cfg.Enabled,
 		SoftDrain5hThreshold:     cfg.SoftDrain5hThreshold,
+		SoftDrain7dThreshold:     cfg.SoftDrain7dThreshold,
 		MaxActiveHeavySessions:   cfg.MaxActiveHeavySessions,
 		HeavySessionTTLSeconds:   cfg.HeavySessionTTLSeconds,
 		HeavyInputBytesThreshold: cfg.HeavyInputBytesThreshold,
@@ -1626,6 +1708,7 @@ func (s OpenAISessionContinuityMetricsSnapshot) RenderPrometheus() string {
 
 	writeGaugeInt("sub2api_openai_session_continuity_enabled", "Whether OpenAI session-continuity scheduling is enabled (1=enabled, 0=passive baseline).", int64(enabledVal))
 	writeGaugeFloat("sub2api_openai_session_continuity_soft_drain_5h_threshold", "Configured 5h soft-drain watermark ratio [0, 1].", s.SoftDrain5hThreshold)
+	writeGaugeFloat("sub2api_openai_session_continuity_soft_drain_7d_threshold", "Configured 7d soft-drain watermark ratio [0, 1).", s.SoftDrain7dThreshold)
 	writeGaugeInt("sub2api_openai_session_continuity_max_active_heavy_sessions", "Configured soft cap of active heavy sessions per account.", int64(s.MaxActiveHeavySessions))
 
 	writeCounterInt("sub2api_openai_session_continuity_selections_total", "Total successful OpenAI account selections observed.", s.TotalOpenAISelections)
@@ -1727,7 +1810,7 @@ func (c *openAISessionContinuityCoordinator) touchHeavySession(
 	if c == nil || c.tracker == nil || accountID <= 0 || strings.TrimSpace(sessionHash) == "" {
 		return
 	}
-	c.tracker.Touch(accountID, sessionHash, heavySessionTTLFromConfig(cfg), now)
+	c.tracker.touchWithPrevAccountAndSync(accountID, 0, sessionHash, heavySessionTTLFromConfig(cfg), now, cfg.Enabled)
 }
 
 func (c *openAISessionContinuityCoordinator) recordFailoverSwitch() {
@@ -1813,13 +1896,13 @@ func (c *openAISessionContinuityCoordinator) updateTrackerForSelection(
 		if midwaySwitch && prevStickyAccountID > 0 && prevStickyAccountID != selectedAccount.ID {
 			prevAccID = prevStickyAccountID
 		}
-		c.tracker.touchWithPrevAccount(selectedAccount.ID, prevAccID, trimmedSession, heavySessionTTLFromConfig(cfg), now)
+		c.tracker.touchWithPrevAccountAndSync(selectedAccount.ID, prevAccID, trimmedSession, heavySessionTTLFromConfig(cfg), now, cfg.Enabled)
 		return
 	}
 	if midwaySwitch && prevStickyAccountID > 0 && prevStickyAccountID != selectedAccount.ID {
-		c.tracker.Delete(prevStickyAccountID, trimmedSession)
+		c.tracker.deleteWithSync(prevStickyAccountID, trimmedSession, cfg.Enabled)
 	}
-	c.tracker.ReleaseOtherAccount(selectedAccount.ID, trimmedSession)
+	c.tracker.releaseOtherAccountWithSync(selectedAccount.ID, trimmedSession, cfg.Enabled)
 }
 
 func (c *openAISessionContinuityCoordinator) recordSelectionCounters(
@@ -1876,7 +1959,7 @@ func (c *openAISessionContinuityCoordinator) recordSelection(
 		return false, false
 	}
 
-	draining, _, _ = openAIQuotaDrainStatus(ctx, selectedAccount, cfg.SoftDrain5hThreshold, now)
+	draining, _, _ = openAIQuotaDrainStatusWith7d(ctx, selectedAccount, cfg.SoftDrain5hThreshold, cfg.SoftDrain7dThreshold, now)
 	midwaySwitch = c.recordSelectionCounters(prevStickyAccountID, selectedAccount.ID, stickyHit, draining, workload.Class)
 	c.updateTrackerForSelection(prevStickyAccountID, selectedAccount, midwaySwitch, workload, sessionHash, cfg, now)
 
@@ -1890,6 +1973,7 @@ func (c *openAISessionContinuityCoordinator) snapshot(
 	snap := OpenAISessionContinuityMetricsSnapshot{
 		Enabled:                  cfg.Enabled,
 		SoftDrain5hThreshold:     cfg.SoftDrain5hThreshold,
+		SoftDrain7dThreshold:     cfg.SoftDrain7dThreshold,
 		MaxActiveHeavySessions:   cfg.MaxActiveHeavySessions,
 		HeavySessionTTLSeconds:   cfg.HeavySessionTTLSeconds,
 		HeavyInputBytesThreshold: cfg.HeavyInputBytesThreshold,
@@ -2105,7 +2189,8 @@ func (s *OpenAIGatewayService) RefreshOpenAIActiveHeavySessionIfTracked(accountI
 	if coord == nil || coord.tracker == nil {
 		return false
 	}
-	return coord.tracker.RefreshIfTracked(accountID, sessionHash, heavySessionTTLFromConfig(s.openAISessionContinuityConfig()), time.Now())
+	cfg := s.openAISessionContinuityConfig()
+	return coord.tracker.refreshIfTrackedWithSync(accountID, sessionHash, heavySessionTTLFromConfig(cfg), time.Now(), cfg.Enabled)
 }
 
 func (s *OpenAIGatewayService) lookupPreviousResponseOwnerAccountID(ctx context.Context, groupID *int64, previousResponseID string) int64 {
@@ -2221,7 +2306,7 @@ func (s *OpenAIGatewayService) recordOpenAISessionContinuitySelection(
 	if state := OpenAIRequestContinuityStateFromContext(ctx); state != nil {
 		effectivePrevStickyID := state.CaptureInitialStickyOnce(prevStickyAccountID)
 		midwaySwitch := effectivePrevStickyID > 0 && selectedAccount.ID != effectivePrevStickyID
-		draining, _, _ := openAIQuotaDrainStatus(ctx, selectedAccount, cfg.SoftDrain5hThreshold, now)
+		draining, _, _ := openAIQuotaDrainStatusWith7d(ctx, selectedAccount, cfg.SoftDrain5hThreshold, cfg.SoftDrain7dThreshold, now)
 		coord.updateTrackerForSelection(effectivePrevStickyID, selectedAccount, midwaySwitch, workload, sessionHash, cfg, now)
 		state.RecordTentativeSelection(selectedAccount.ID, stickyHit, workload, sessionHash)
 		if decision != nil {
@@ -2269,7 +2354,7 @@ func (s *OpenAIGatewayService) recordLegacySessionContinuitySelection(
 	if state := OpenAIRequestContinuityStateFromContext(ctx); state != nil {
 		effectivePrevStickyID := state.CaptureInitialStickyOnce(prevStickyAccountID)
 		midwaySwitch := effectivePrevStickyID > 0 && selection.Account.ID != effectivePrevStickyID
-		draining, _, _ := openAIQuotaDrainStatus(ctx, selection.Account, cfg.SoftDrain5hThreshold, now)
+		draining, _, _ := openAIQuotaDrainStatusWith7d(ctx, selection.Account, cfg.SoftDrain5hThreshold, cfg.SoftDrain7dThreshold, now)
 		coord.updateTrackerForSelection(effectivePrevStickyID, selection.Account, midwaySwitch, workload, sessionHash, cfg, now)
 		state.RecordTentativeSelection(selection.Account.ID, selection.stickySessionHit, workload, sessionHash)
 		selection.midwaySwitch = midwaySwitch

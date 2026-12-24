@@ -1203,12 +1203,12 @@ func (s *OpenAIGatewayService) selectBestAccount(ctx context.Context, groupID *i
 		sort.SliceStable(eligible, func(i, j int) bool {
 			return s.isBetterAccount(eligible[i], eligible[j])
 		})
-		reorderAccountsBySessionContinuity(ctx, eligible, workload.Class, sessionHash, continuityCfg, s.continuityCoordinator().tracker, time.Now())
 		if rateOrder.enabled {
 			sort.SliceStable(eligible, func(i, j int) bool {
 				return rateOrder.compare(eligible[i], eligible[j]) < 0
 			})
 		}
+		reorderAccountsBySessionContinuity(ctx, eligible, workload.Class, sessionHash, continuityCfg, s.continuityCoordinator().tracker, time.Now())
 		if requireCompact {
 			sort.SliceStable(eligible, func(i, j int) bool {
 				return compactTiers[eligible[i].ID] > compactTiers[eligible[j].ID]
@@ -1520,13 +1520,13 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwarenessCore(ctx context.Co
 			}
 		})
 		shuffleWithinSortGroups(available)
-		if useContinuity {
-			reorderAccountWithLoadBySessionContinuity(ctx, available, workload.Class, sessionHash, continuityCfg, s.continuityCoordinator().tracker, time.Now())
-		}
 		if rateOrder.enabled {
 			sort.SliceStable(available, func(i, j int) bool {
 				return rateOrder.compare(available[i].account, available[j].account) < 0
 			})
+		}
+		if useContinuity {
+			reorderAccountWithLoadBySessionContinuity(ctx, available, workload.Class, sessionHash, continuityCfg, s.continuityCoordinator().tracker, time.Now())
 		}
 
 		selectionOrder := make([]accountWithLoad, 0, len(available))
@@ -1579,13 +1579,13 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwarenessCore(ctx context.Co
 	if err != nil {
 		ordered := append([]*Account(nil), candidates...)
 		sortAccountsByPriorityAndLastUsed(ordered, false)
-		if useContinuity {
-			reorderAccountsBySessionContinuity(ctx, ordered, workload.Class, sessionHash, continuityCfg, s.continuityCoordinator().tracker, time.Now())
-		}
 		if rateOrder.enabled {
 			sort.SliceStable(ordered, func(i, j int) bool {
 				return rateOrder.compare(ordered[i], ordered[j]) < 0
 			})
+		}
+		if useContinuity {
+			reorderAccountsBySessionContinuity(ctx, ordered, workload.Class, sessionHash, continuityCfg, s.continuityCoordinator().tracker, time.Now())
 		}
 		if requireCompact {
 			ordered = prioritizeOpenAICompactAccounts(ordered)
@@ -1632,13 +1632,13 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwarenessCore(ctx context.Co
 
 	// ============ Layer 3: Fallback wait ============
 	sortAccountsByPriorityAndLastUsed(candidates, false)
-	if useContinuity {
-		reorderAccountsBySessionContinuity(ctx, candidates, workload.Class, sessionHash, continuityCfg, s.continuityCoordinator().tracker, time.Now())
-	}
 	if rateOrder.enabled {
 		sort.SliceStable(candidates, func(i, j int) bool {
 			return rateOrder.compare(candidates[i], candidates[j]) < 0
 		})
+	}
+	if useContinuity {
+		reorderAccountsBySessionContinuity(ctx, candidates, workload.Class, sessionHash, continuityCfg, s.continuityCoordinator().tracker, time.Now())
 	}
 	if requireCompact {
 		candidates = prioritizeOpenAICompactAccounts(candidates)
