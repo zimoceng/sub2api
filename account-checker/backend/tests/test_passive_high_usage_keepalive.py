@@ -635,8 +635,31 @@ def test_api_passive_ingest_keepalive_and_settings_validation(tmp_path: Path) ->
         assert r_put.status_code == 200
         saved = r_put.json()
         assert saved["quota_guard"]["high_usage_skip_5h_percent"] == 99
-        assert saved["passive_degraded"]["ingest_token"] == "secret-gateway-hook-123"
+        # ingest_token MUST be masked on API responses (never leak plaintext back) while setting has_ingest_token=True
+        assert saved["passive_degraded"]["has_ingest_token"] is True
+        assert saved["passive_degraded"]["ingest_token"] == "secr****-123"
+        assert "secret-gateway-hook-123" not in saved["passive_degraded"]["ingest_token"]
         assert saved["quarantine_keepalive"]["enabled"] is True
+
+        # Echoing masked ingest_token back on subsequent PUT MUST preserve original plaintext token!
+        r_get_masked = client.get("/api/settings", headers=headers)
+        assert r_get_masked.status_code == 200
+        assert r_get_masked.json()["passive_degraded"]["ingest_token"] == "secr****-123"
+        assert r_get_masked.json()["passive_degraded"]["has_ingest_token"] is True
+        r_put_echo = client.put(
+            "/api/settings",
+            headers=headers,
+            json={
+                "passive_degraded": {
+                    "ingest_token": r_get_masked.json()["passive_degraded"]["ingest_token"],
+                    "probe_cooldown_min": 20,
+                }
+            },
+        )
+        assert r_put_echo.status_code == 200
+        assert r_put_echo.json()["passive_degraded"]["probe_cooldown_min"] == 20
+        assert r_put_echo.json()["passive_degraded"]["ingest_token"] == "secr****-123"
+        assert r_put_echo.json()["passive_degraded"]["has_ingest_token"] is True
 
         # 4. Passive ingest rejects unauthorized caller, accepts X-Passive-Token
         payload_deg = {
@@ -1095,9 +1118,314 @@ async def test_same_proxy_keepalive_stagger_reschedule_protection_clock_skew_and
     assert migrated_state["passive_degraded_streak"] == 0
     assert migrated_state["keepalive_daily_count"] == 0
     assert migrated_state["keepalive_history"] == []
+    assert migrated_state["keepalive_turn_state"] is None
 
     migrated_settings = await upgraded_db.get_all_settings()
     assert migrated_settings["passive_degraded"]["enabled"] is True
     assert migrated_settings["quarantine_keepalive"]["enabled"] is False
     assert migrated_settings["quota_guard"]["high_usage_probe_skip_enabled"] is True
     await upgraded_db.close()
+
+
+# ======================================================================
+# 6. v4.2.1 Hardening Regression Coverage
+# ======================================================================
+@pytest.mark.asyncio
+async def test_keepalive_captures_persists_resends_and_clears_turn_state_on_session_change(
+    tmp_path: Path,
+) -> None:
+    db = Database(tmp_path / "keepalive_turn_state.db")
+    await db.init()
+    await db.update_settings(
+        {
+            "quarantine_keepalive": {
+                "enabled": True,
+                "window_start": "00:00",
+                "window_end": "00:00",
+                "max_daily_turns": 6,
+                "prompts": ["hello", "hi"],
+            }
+        }
+    )
+
+    fake = FakeSub2APIClient()
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    q_until = to_iso(now + timedelta(days=4))
+    fake.accounts[1]["schedulable"] = False
+    await db.update_account_state(
+        1,
+        health_state="quarantined",
+        quarantine_started_at=to_iso(now - timedelta(days=1)),
+        quarantine_until=q_until,
+        next_check_at=q_until,
+        cached_account=fake.accounts[1],
+    )
+
+    prober = AccountProber(fake)
+    sent_headers: list[dict[str, str]] = []
+    turn_responses = [
+        ("ts-blob-round-1", "Hi! Turn 1."),
+        ("ts-blob-round-2", "Hi! Turn 2."),
+        ("", "Hi! Turn 3 after rotation."),
+    ]
+
+    async def mock_post_ts(headers, body, timeout, proxy_url, account_id=None):
+        idx = len(sent_headers)
+        sent_headers.append(dict(headers))
+        resp_ts, reply = turn_responses[idx]
+        resp_hdrs = {"x-request-id": f"req-ts-{idx + 1}"}
+        if resp_ts:
+            resp_hdrs["x-codex-turn-state"] = resp_ts
+        return (
+            200,
+            reply,
+            None,
+            {
+                "headers": resp_hdrs,
+                "observed_top_p": 1.0,
+                "response_model": "gpt-6.2-sol",
+            },
+        )
+
+    prober._post_codex_sse = mock_post_ts  # type: ignore[method-assign]
+    sm = AccountStateMachine(db, fake, Notifier())
+    scheduler = ProbeScheduler(db, fake, prober, sm)
+
+    # Turn 1: fresh session -> NO x-codex-turn-state sent; captures ts-blob-round-1
+    r1 = await scheduler._execute_keepalive_locked(1, account_hint=fake.accounts[1], now=now)
+    assert r1.ok is True
+    assert r1.turn_state == "ts-blob-round-1"
+    assert "x-codex-turn-state" not in sent_headers[0]
+    st1 = await db.get_account_state(1)
+    assert st1 is not None
+    assert st1["keepalive_turn_state"] == "ts-blob-round-1"
+    sid_1 = st1["keepalive_session_id"]
+    assert sid_1
+
+    # Turn 2: same session -> sends x-codex-turn-state: ts-blob-round-1, captures updated ts-blob-round-2
+    r2 = await scheduler._execute_keepalive_locked(1, account_hint=fake.accounts[1], now=now + timedelta(hours=1))
+    assert r2.ok is True
+    assert sent_headers[1]["session-id"] == sid_1
+    assert sent_headers[1]["x-codex-turn-state"] == "ts-blob-round-1"
+    st2 = await db.get_account_state(1)
+    assert st2 is not None and st2["keepalive_turn_state"] == "ts-blob-round-2"
+
+    # Turn 3: session reset (keepalive_session_id cleared) -> MUST NOT send stale turn_state and clears DB turn_state!
+    await db.update_account_state(1, keepalive_session_id=None)
+    r3 = await scheduler._execute_keepalive_locked(1, account_hint=fake.accounts[1], now=now + timedelta(hours=2))
+    assert r3.ok is True
+    assert "x-codex-turn-state" not in sent_headers[2]
+    assert sent_headers[2]["session-id"] != sid_1
+    st3 = await db.get_account_state(1)
+    assert st3 is not None and st3["keepalive_turn_state"] is None
+
+    # Release quarantine also clears keepalive_turn_state
+    await db.update_account_state(1, keepalive_turn_state="ts-before-release")
+    st_rel = await sm.manual_release(1, now=now + timedelta(hours=3))
+    assert st_rel["health_state"] == "normal"
+    assert st_rel["keepalive_session_id"] is None
+    assert st_rel["keepalive_turn_state"] is None
+
+    await db.close()
+
+
+@pytest.mark.asyncio
+async def test_passive_signal_not_blocked_by_slow_active_probe_and_manual_action_epoch_guard(
+    tmp_path: Path,
+) -> None:
+    import asyncio
+    import time
+    import httpx
+    from app.models import ProbeQuestionResult
+
+    fake = FakeSub2APIClient()
+    cfg = AppConfig(
+        sub2api_base_url="http://mock-sub2api:8080",
+        sub2api_admin_api_key="test-admin-key",
+        data_dir=tmp_path,
+        public_base_path="",
+        log_level="WARNING",
+    )
+    app = create_app(cfg, start_scheduler=False, sub2api_client=fake)
+
+    async with app.router.lifespan_context(app):
+        container = app.state.container
+        await container.db.update_settings(
+            {
+                "passive_degraded": {
+                    "enabled": True,
+                    "action": "trigger_probe",
+                    "consecutive_threshold": 1,
+                    "probe_cooldown_min": 15,
+                    "ingest_token": "fast-ingest-tok",
+                }
+            }
+        )
+        await container.db.update_account_state(1, health_state="normal", cached_account=fake.accounts[1])
+
+        probe_started = asyncio.Event()
+        release_probe = asyncio.Event()
+
+        async def slow_probe_account(account_id, questions, request_config, **kwargs):
+            probe_started.set()
+            await release_probe.wait()
+            return [
+                ProbeQuestionResult(
+                    question_id="q_ciallo",
+                    question_name="Ciallo 暗号",
+                    question_role="judge",
+                    prompt="ciallo",
+                    model_used="gpt-6.3-astra",
+                    proxy_used="direct",
+                    status="normal",
+                    http_status=200,
+                    raw_answer="Ciallo～(∠・ω< )⌒★",
+                )
+            ]
+
+        container.prober.probe_account = slow_probe_account  # type: ignore[method-assign]
+
+        # Start slow active probe on account 1 (holds probe_lock during network IO)
+        probe_task = asyncio.create_task(
+            container.scheduler.probe_single_account(1, trigger_type="scheduled", account_hint=fake.accounts[1])
+        )
+        await asyncio.wait_for(probe_started.wait(), timeout=2.0)
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            # 1. Passive signal for the SAME account 1 MUST return 200 OK immediately (< 100ms!) without waiting for slow probe
+            t0 = time.perf_counter()
+            r_passive = await client.post(
+                "/api/passive-signals/codex",
+                headers={"X-Passive-Token": "fast-ingest-tok"},
+                json={
+                    "account_id": 1,
+                    "model": "gpt-6.3-astra",
+                    "response_headers": {"cf-ray": "cf-fast-1", "x-request-id": "req-fast-1"},
+                    "observed_top_p": 0.98,
+                    "source": "gateway",
+                },
+            )
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            assert r_passive.status_code == 200
+            assert elapsed_ms < 100.0, f"passive ingest was head-of-line blocked: {elapsed_ms:.1f}ms"
+            body_p = r_passive.json()
+            assert body_p["degraded"] is True
+            assert body_p["streak"] == 1
+            # Already probing -> deduplicated cleanly without blocking
+            assert body_p["probe_triggered"] is False
+
+            # 2. Admin manual quarantine while old probe is still in-flight MUST complete without
+            #    waiting for release_probe and bump state epoch so stale probe never overwrites it!
+            r_manual = await asyncio.wait_for(
+                client.post(
+                    "/api/accounts/1/quarantine",
+                    headers={"X-API-Key": "test-admin-key"},
+                    json={"reason": "管理员手动隔离"},
+                ),
+                timeout=2.0,
+            )
+            assert r_manual.status_code == 200
+            assert r_manual.json()["state"]["health_state"] == "quarantined"
+
+        # Now let the stale in-flight probe finish with status=normal
+        release_probe.set()
+        summary = await asyncio.wait_for(probe_task, timeout=2.0)
+        assert summary.overall_status == "normal"
+
+        # Stale probe MUST NOT have overridden the admin's manual quarantine!
+        final_state = await container.db.get_account_state(1)
+        assert final_state is not None
+        assert final_state["health_state"] == "quarantined"
+        assert final_state["passive_degraded_streak"] == 1
+
+
+@pytest.mark.asyncio
+async def test_sub2api_client_update_account_omits_extra_and_credentials_unless_explicit() -> None:
+    import json
+    import httpx
+    from app.sub2api_client import Sub2APIClient
+
+    put_bodies: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == "/api/v1/admin/accounts/42":
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        "id": 42,
+                        "name": "acc-42",
+                        "notes": "orig",
+                        "type": "oauth",
+                        "status": "active",
+                        "schedulable": True,
+                        "proxy_id": 10,
+                        "extra": {"codex_5h_used_percent": 42, "codex_7d_used_percent": 55},
+                        "credentials": {"access_token": "tok-old"},
+                        "groups": [{"id": 1, "name": "default"}],
+                    },
+                },
+            )
+        if request.method == "PUT" and request.url.path == "/api/v1/admin/accounts/42":
+            body = json.loads(request.content.decode("utf-8"))
+            put_bodies.append(body)
+            return httpx.Response(200, json={"code": 0, "data": body})
+        return httpx.Response(404)
+
+    client = Sub2APIClient("http://mock-sub2api:8080", admin_api_key="k1")
+    client._http = httpx.AsyncClient(base_url="http://mock-sub2api:8080", transport=httpx.MockTransport(handler))
+    try:
+        # 1. Updating proxy_id / notes / group_ids MUST omit extra & credentials to avoid clobbering gateway snapshots
+        await client.update_account(42, notes="updated", group_ids=[9], proxy_id=12)
+        assert "extra" not in put_bodies[0]
+        assert "credentials" not in put_bodies[0]
+        assert put_bodies[0]["notes"] == "updated"
+        assert put_bodies[0]["group_ids"] == [9]
+        assert put_bodies[0]["proxy_id"] == 12
+
+        # 2. Explicitly passing extra or credentials includes them intentionally
+        await client.update_account(42, extra={"custom_flag": True})
+        assert put_bodies[1]["extra"] == {"custom_flag": True}
+        assert "credentials" not in put_bodies[1]
+    finally:
+        await client.close()
+
+
+def test_settings_ingest_token_clear_replace_and_repo_privacy_scrub(tmp_path: Path) -> None:
+    fake = FakeSub2APIClient()
+    cfg = AppConfig(
+        sub2api_base_url="http://mock-sub2api:8080",
+        sub2api_admin_api_key="test-admin-key",
+        data_dir=tmp_path,
+        public_base_path="",
+        log_level="WARNING",
+    )
+    app = create_app(cfg, start_scheduler=False, sub2api_client=fake)
+    headers = {"X-API-Key": "test-admin-key"}
+
+    with TestClient(app) as client:
+        # Initially empty -> has_ingest_token=False, ingest_token=""
+        r0 = client.get("/api/settings", headers=headers)
+        assert r0.status_code == 200
+        assert r0.json()["passive_degraded"]["has_ingest_token"] is False
+        assert r0.json()["passive_degraded"]["ingest_token"] == ""
+
+        # Short token (<=8 chars) -> masked as "********"
+        r1 = client.put("/api/settings", headers=headers, json={"passive_degraded": {"ingest_token": "short77"}})
+        assert r1.status_code == 200
+        assert r1.json()["passive_degraded"]["has_ingest_token"] is True
+        assert r1.json()["passive_degraded"]["ingest_token"] == "********"
+
+        # Explicit empty string clears token
+        r2 = client.put("/api/settings", headers=headers, json={"passive_degraded": {"ingest_token": ""}})
+        assert r2.status_code == 200
+        assert r2.json()["passive_degraded"]["has_ingest_token"] is False
+        assert r2.json()["passive_degraded"]["ingest_token"] == ""
+
+    # Verify hardening test fixture uses RFC 5737 documentation IP rather than any public proxy IP
+    hardening_path = Path(__file__).resolve().parent / "test_hardening_fixes.py"
+    hardening_text = hardening_path.read_text(encoding="utf-8")
+    assert "198.51.100.27" in hardening_text
+    assert "优-复出27-测试" in hardening_text

@@ -409,6 +409,25 @@ class AccountStateMachine:
         self.sub2api = sub2api
         self.notifier = notifier
         self._proxy_assignment_lock = asyncio.Lock()
+        self._account_state_locks: dict[int, asyncio.Lock] = {}
+        self._account_state_epochs: dict[int, int] = {}
+
+    def get_account_state_lock(self, account_id: int) -> asyncio.Lock:
+        aid = int(account_id)
+        lock = self._account_state_locks.get(aid)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._account_state_locks[aid] = lock
+        return lock
+
+    def get_state_epoch(self, account_id: int) -> int:
+        return self._account_state_epochs.get(int(account_id), 0)
+
+    def bump_state_epoch(self, account_id: int) -> int:
+        aid = int(account_id)
+        nxt = self._account_state_epochs.get(aid, 0) + 1
+        self._account_state_epochs[aid] = nxt
+        return nxt
 
     async def _remember_platform_group_id(
         self,
@@ -1844,6 +1863,7 @@ class AccountStateMachine:
             minor_entered_at=None,
             minor_reason=None,
             keepalive_session_id=None,
+            keepalive_turn_state=None,
             keepalive_history=None,
             next_keepalive_at=None,
             next_check_at=next_iso,
@@ -2219,6 +2239,7 @@ class AccountStateMachine:
             quarantine_until=None,
             quarantine_reason="",
             keepalive_session_id=None,
+            keepalive_turn_state=None,
             keepalive_history=None,
             next_keepalive_at=None,
             next_check_at=next_iso,
@@ -2995,6 +3016,7 @@ class AccountStateMachine:
         request_id: Optional[str] = None,
         allow_trigger_probe: bool = True,
         allow_quarantine: bool = True,
+        skip_remote_fetch: bool = False,
         now: Optional[datetime] = None,
     ) -> dict[str, Any]:
         """Record a conclusive Codex passive degradation observation and execute configured policy.
@@ -3003,6 +3025,8 @@ class AccountStateMachine:
         - NEVER resets or extends `quarantine_until` on already isolated accounts.
         - Healthy signal immediately clears `passive_degraded_streak` to 0.
         - Degraded signal increments streak and enforces `observe` / `trigger_probe` / `quarantine`.
+        - When `skip_remote_fetch=True` (used by POST /api/passive-signals/codex under lightweight
+          state_lock), zero remote network IO is performed.
         """
         now_dt = now or utc_now()
         now_iso = to_iso(now_dt) or ""
@@ -3015,6 +3039,13 @@ class AccountStateMachine:
         if account is None:
             if existing_state and isinstance(existing_state.get("cached_account"), dict):
                 account = existing_state["cached_account"]
+            elif skip_remote_fetch:
+                account = {
+                    "id": aid,
+                    "name": f"#{aid}",
+                    "platform": "openai",
+                    "type": "oauth",
+                }
             else:
                 try:
                     account = await self.sub2api.get_account(aid)
@@ -3026,7 +3057,10 @@ class AccountStateMachine:
                         "type": "oauth",
                     }
         account_name = str(account.get("name") or f"#{aid}")
-        state = await self.db.ensure_account_state(aid, cached_account=account)
+        state = await self.db.ensure_account_state(
+            aid,
+            cached_account=None if (skip_remote_fetch and existing_state and existing_state.get("cached_account")) else account,
+        )
 
         if not bool(pd_cfg.get("enabled", True)):
             return {
@@ -3035,6 +3069,7 @@ class AccountStateMachine:
                 "streak": int(state.get("passive_degraded_streak") or 0),
                 "action_taken": "disabled",
                 "should_trigger_probe": False,
+                "should_quarantine": False,
                 "health_state": str(state.get("health_state") or "unknown"),
             }
 
@@ -3060,6 +3095,7 @@ class AccountStateMachine:
                 "streak": 0,
                 "action_taken": "cleared",
                 "should_trigger_probe": False,
+                "should_quarantine": False,
                 "health_state": str(updated.get("health_state") or "unknown"),
             }
 
@@ -3084,6 +3120,8 @@ class AccountStateMachine:
 
         action_taken = "observed"
         should_trigger_probe = False
+        should_quarantine = False
+        quarantine_reason = ""
 
         if cur_health in ("quarantined", "recovering", "manual_hold"):
             action_taken = "observed_already_isolated"
@@ -3091,20 +3129,25 @@ class AccountStateMachine:
             action_taken = "observed_mode_skip"
         elif new_streak < threshold or action == "observe":
             action_taken = "observed"
-        elif action == "quarantine" and allow_quarantine:
-            strategy, _ = resolve_account_strategy(account, updated, settings)
+        elif action == "quarantine":
             q_reason = f"被动降智命中 ({new_streak}/{threshold}, {source}): {detail}"
-            updated = await self.enter_quarantine(
-                account=account,
-                state=updated,
-                strategy=strategy,
-                settings=settings,
-                reason=q_reason,
-                now=now_dt,
-                manual=False,
-            )
-            updated = await self.db.update_account_state(aid, passive_degraded_streak=0)
-            action_taken = "quarantined"
+            if allow_quarantine:
+                strategy, _ = resolve_account_strategy(account, updated, settings)
+                updated = await self.enter_quarantine(
+                    account=account,
+                    state=updated,
+                    strategy=strategy,
+                    settings=settings,
+                    reason=q_reason,
+                    now=now_dt,
+                    manual=False,
+                )
+                updated = await self.db.update_account_state(aid, passive_degraded_streak=0)
+                action_taken = "quarantined"
+            else:
+                action_taken = "quarantine_scheduled"
+                should_quarantine = True
+                quarantine_reason = q_reason
         elif action == "trigger_probe" and allow_trigger_probe:
             last_trig = parse_iso(updated.get("last_passive_probe_triggered_at"))
             if last_trig is not None and (now_dt - last_trig).total_seconds() < cooldown_min * 60:
@@ -3135,15 +3178,19 @@ class AccountStateMachine:
             created_at=now_iso,
         )
 
-        return {
+        res_out: dict[str, Any] = {
             "handled": True,
             "degraded": True,
             "streak": int(updated.get("passive_degraded_streak") or 0),
             "threshold": threshold,
             "action_taken": action_taken,
             "should_trigger_probe": should_trigger_probe,
+            "should_quarantine": should_quarantine,
             "health_state": str(updated.get("health_state") or "unknown"),
         }
+        if quarantine_reason:
+            res_out["quarantine_reason"] = quarantine_reason
+        return res_out
 
     async def manual_quarantine(
         self,

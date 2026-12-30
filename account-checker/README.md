@@ -22,6 +22,8 @@
    - **高用量跳过主动探测与保活**：在 5h/7d 软上限保护基础上提供独立高用量跳过底线（支持自定义 50–100% 及无 `reset_at` 新鲜快照兜底），可选冷却复测高用量短顺延（绝不延长 5 天冷却期）。
    - **隔离期保活养号（默认关闭，按需开启）**：在 5 天隔离期间保持 `schedulable=false` 不接业务单，按活跃时段、时区、抖动间隔与每日上限，通过绑定代理与 `codex-tls-bridge` 发送低频多轮日常对话（会话持久化于 SQLite），并顺带采集被动恢复信号；遇高用量/限流自动跳过，临时异常绝不顺延冷却期。
    - Go 网关对接环境变量（参见根目录 `docker-compose.rust-gateway.yml`）：`GATEWAY_OPENAI_CODEX_PASSIVE_SIGNAL_ENABLED=true`、`GATEWAY_OPENAI_CODEX_PASSIVE_SIGNAL_ENDPOINT_URL=http://sub2api-checker:8090/api/passive-signals/codex`、`GATEWAY_OPENAI_CODEX_PASSIVE_SIGNAL_TOKEN=<token>`。
+   - **Rust TLS Bridge 透传与指纹对齐**：生产环境务必在 `.env` 配置 `CODEX_TLS_BRIDGE_URL=http://codex-tls-bridge:8090` 与 `CODEX_TLS_BRIDGE_AUTH=<secret>`（由 `docker-compose.yml` 显式透传），使探测与保活复用与 Go 网关一致的 `X-Bridge-Account-Id: sub2api-<id>`、精确 `X-Bridge-Header-Order`、`Content-Encoding: zstd`、`codex_cli_rs` 版本与官方 Codex `instructions`，避免回退 `curl_cffi(chrome)` 造成 TLS/UA 错配。
+   - **`quota_guard` 与 Go 网关 Milestone 1/3 软排水协同**：Go 网关在 2xx 首包响应头实时落库 `codex_5h_used_percent` / `codex_7d_used_percent` 水位快照并执行选号软排水；`account-checker` 仅在达到更高保护阈值（如 85%/92%）时通过 `POST /schedulable` 停单、在 95%+ 时跳过探测/保活，且修改备注/分组/代理时绝不回传旧 `extra`，二者分层互补、互不覆盖水位。
 5. **可视化管理面板**：
    - 顶部连接/同步状态、多维筛选与排序、策略覆盖概览与可用并发统计；
    - 每账号 `5h / 7d` 额度进度条、状态演变时间轴（`降智 X 天 → 正常 Y 小时`）、每题最近 20 次彩色短柱 sparkline（悬停看详情、点击看完整原始回答历史）；

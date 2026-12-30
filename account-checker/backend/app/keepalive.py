@@ -244,3 +244,32 @@ def build_keepalive_input_messages(
         }
     )
     return messages
+
+
+def sanitize_keepalive_turn_state(value: Any) -> Optional[str]:
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if not cleaned or "\r" in cleaned or "\n" in cleaned:
+        return None
+    return cleaned
+
+
+def resolve_next_keepalive_turn_state(
+    prev_session_id: Optional[str],
+    next_session_id: Optional[str],
+    prev_turn_state: Optional[str],
+    captured_turn_state: Optional[str],
+) -> Optional[str]:
+    """Maintain x-codex-turn-state across turns of the same session; clear immediately on session rotation/reset."""
+    next_sid = (next_session_id or "").strip()
+    if not next_sid:
+        return None
+    prev_sid = (prev_session_id or "").strip()
+    captured = sanitize_keepalive_turn_state(captured_turn_state)
+    if not prev_sid or next_sid != prev_sid:
+        # Fresh session or rotated/reset session: NEVER carry over stale turn_state from prior session!
+        return captured
+    if captured is not None:
+        return captured
+    return sanitize_keepalive_turn_state(prev_turn_state)

@@ -68,7 +68,8 @@ async def test_sub2api_client_safe_update_preserves_fields_and_omits_schedulable
     assert put_body["priority"] == 80
     assert put_body["rate_multiplier"] == 1.2
     assert put_body["proxy_id"] == 42
-    assert put_body["extra"] == {"chatgpt_plan_type": "plus"}
+    assert "extra" not in put_body
+    assert "credentials" not in put_body
     assert put_body["notes"] == "[降智隔离] 测试"
     assert put_body["group_ids"] == [99]
     assert "schedulable" not in put_body
@@ -150,7 +151,7 @@ async def test_prober_oauth_401_refresh_and_400_instructions_fallback_and_503_42
     assert res1[0].status == "normal"
     assert res1[0].http_status == 200
 
-    # Case 2: 400 mentioning instructions -> fallback instructions retry succeeds
+    # Case 2: 400 mentioning instructions -> fallback instructions retry succeeds without stale GPT-5 text
     attempts_2: list[str] = []
 
     async def mock_post_400(headers, body, timeout, proxy_url):
@@ -162,7 +163,11 @@ async def test_prober_oauth_401_refresh_and_400_instructions_fallback_and_503_42
     prober._post_codex_sse = mock_post_400  # type: ignore[method-assign]
     res2 = await prober.probe_account(1, [q_ciallo], req_cfg)
     assert len(attempts_2) == 2
-    assert "Codex" in attempts_2[1]
+    assert "Codex" in attempts_2[0] and "GPT-6" in attempts_2[0]
+    assert "GPT-5" not in attempts_2[0]
+    assert "Codex" in attempts_2[1] and "GPT-6" in attempts_2[1]
+    assert "GPT-5" not in attempts_2[1]
+    assert attempts_2[1] != attempts_2[0]
     assert res2[0].status == "degraded"
 
     # Case 3: HTTP 429 -> rate_limited; HTTP 503 -> upstream_503; HTTP 500 -> error

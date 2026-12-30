@@ -23,10 +23,8 @@ SAFE_PUT_FIELDS = (
     "concurrency",
     "priority",
     "rate_multiplier",
-    "extra",
     "proxy_id",
     "group_ids",
-    "credentials",
     "expires_at",
     "auto_pause_on_expired",
 )
@@ -722,8 +720,16 @@ class Sub2APIClient:
         notes: Any = _UNSET,
         group_ids: Any = _UNSET,
         proxy_id: Any = _UNSET,
+        extra: Any = _UNSET,
+        credentials: Any = _UNSET,
     ) -> dict[str, Any]:
-        """Safely update notes/group_ids/proxy_id by fetching existing account first and preserving mutable fields."""
+        """Safely update mutable account fields without sending stale extra/credentials snapshots.
+
+        Sub2API's PUT /api/v1/admin/accounts/:id strictly preserves existing `extra` and
+        `credentials` when omitted (nil). Omitting them by default prevents read-modify-write
+        races from clobbering fresh gateway `codex_5h_used_percent` / `codex_7d_used_percent`
+        usage snapshots or refreshed OAuth tokens.
+        """
         current = await self.get_account(account_id)
         payload: dict[str, Any] = {}
         for field_name in SAFE_PUT_FIELDS:
@@ -745,6 +751,10 @@ class Sub2APIClient:
             payload["group_ids"] = deduped
         if proxy_id is not _UNSET:
             payload["proxy_id"] = None if proxy_id is None else int(proxy_id)
+        if extra is not _UNSET:
+            payload["extra"] = extra
+        if credentials is not _UNSET:
+            payload["credentials"] = credentials
 
         # Never send schedulable on PUT /api/v1/admin/accounts/:id
         payload.pop("schedulable", None)

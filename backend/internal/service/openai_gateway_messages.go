@@ -693,6 +693,9 @@ func (s *OpenAIGatewayService) handleAnthropicBufferedStreamingResponse(
 	prior.apply(observer)
 	observer.Observe(finalResponse.Model, true)
 	observer.ObserveServiceTier(finalResponse.ServiceTier, true)
+	if finalResponse.TopP != nil {
+		observer.ObserveTopP(*finalResponse.TopP, true)
+	}
 
 	if strings.TrimSpace(finalResponse.Status) == "failed" {
 		payload, _ := json.Marshal(gin.H{"type": "response.failed", "response": finalResponse})
@@ -856,8 +859,9 @@ func openAICompatBufferedPriorModel(event *apicompat.ResponsesStreamEvent) (stri
 // 只有 Grok 折叠非终止 model：保留一条按既有上限截断的声明和冲突位。
 // 后面的不同声明只置冲突，不按事件数量或原文长度继续保存。
 type openAICompatPriorModelAudit struct {
-	enabled  bool
-	observer upstreamResponseModelObserver
+	enabled   bool
+	observer  upstreamResponseModelObserver
+	priorTopP *float64
 }
 
 func newOpenAICompatPriorModelAudit(account *Account) openAICompatPriorModelAudit {
@@ -865,7 +869,14 @@ func newOpenAICompatPriorModelAudit(account *Account) openAICompatPriorModelAudi
 }
 
 func (a *openAICompatPriorModelAudit) record(event *apicompat.ResponsesStreamEvent) {
-	if a == nil || !a.enabled {
+	if a == nil || event == nil || event.Response == nil || isOpenAICompatResponsesTerminalEvent(event.Type) {
+		return
+	}
+	if a.priorTopP == nil && event.Response.TopP != nil {
+		val := *event.Response.TopP
+		a.priorTopP = &val
+	}
+	if !a.enabled {
 		return
 	}
 	model, ok := openAICompatBufferedPriorModel(event)
@@ -876,7 +887,13 @@ func (a *openAICompatPriorModelAudit) record(event *apicompat.ResponsesStreamEve
 }
 
 func (a openAICompatPriorModelAudit) apply(observer *upstreamResponseModelObserver) {
-	if !a.enabled || observer == nil {
+	if observer == nil {
+		return
+	}
+	if a.priorTopP != nil {
+		observer.ObserveTopP(*a.priorTopP, false)
+	}
+	if !a.enabled {
 		return
 	}
 	if a.observer.first != "" {

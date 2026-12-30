@@ -584,3 +584,171 @@ def test_create_app_wires_bridge_config_into_prober_without_logging_auth(
     combined_logs = "\n".join(rec.getMessage() for rec in caplog.records)
     assert "http://codex-tls-bridge:8090" in combined_logs
     assert "never-log-this-secret-123" not in combined_logs
+
+
+def test_build_codex_bridge_request_header_order_matches_go_rust_bridge_v4() -> None:
+    # Exact preferred order from Go backend/internal/pkg/httpclient/rust_tls_bridge.go
+    base_headers = {
+        "User-Agent": "codex_cli_rs/0.177.3 (Ubuntu 22.4.0; x86_64) xterm-256color",
+        "Authorization": "Bearer tok-order",
+        "chatgpt-account-id": "acct_order_1",
+        "originator": "codex_cli_rs",
+        "Content-Type": "application/json",
+        "Accept": "text/event-stream",
+        "x-codex-beta-features": "remote_compaction_v2",
+        "x-codex-turn-metadata": '{"turn_id":"t1"}',
+        "x-codex-window-id": "sid1:0",
+        "x-client-request-id": "sid1",
+        "thread-id": "sid1",
+        "session-id": "sid1",
+        "version": "0.177.3",
+        "x-codex-routing-hint": "model=gpt-6.2-sol",
+        # Spoofed/hop-by-hop headers MUST be stripped from X-Bridge-Header-Order
+        "X-Bridge-Header-Order": "evil,order",
+        "Connection": "keep-alive, x-custom-hop",
+        "x-custom-hop": "drop-me",
+        "Host": "chatgpt.com",
+    }
+
+    # 1. Without Content-Encoding and without x-codex-turn-state
+    res_plain = _build_codex_bridge_request(
+        CODEX_RESPONSES_URL,
+        base_headers,
+        None,
+        bridge_url="http://codex-tls-bridge:8090",
+        bridge_auth="sec",
+        account_id=7,
+    )
+    assert res_plain is not None
+    _, hdrs_plain = res_plain
+    assert hdrs_plain["X-Bridge-Header-Order"] == ",".join(
+        [
+            "version",
+            "session-id",
+            "thread-id",
+            "x-client-request-id",
+            "x-codex-window-id",
+            "x-codex-turn-metadata",
+            "x-codex-beta-features",
+            "accept",
+            "content-type",
+            "originator",
+            "chatgpt-account-id",
+            "authorization",
+            "user-agent",
+            "x-codex-routing-hint",
+        ]
+    )
+    assert "content-encoding" not in hdrs_plain["X-Bridge-Header-Order"]
+    assert "x-codex-turn-state" not in hdrs_plain["X-Bridge-Header-Order"]
+
+    # 2. With BOTH Content-Encoding: zstd AND x-codex-turn-state -> exact Go slots
+    with_both = {
+        **base_headers,
+        "Content-Encoding": "zstd",
+        "x-codex-turn-state": "opaque-turn-state-v1",
+    }
+    res_both = _build_codex_bridge_request(
+        CODEX_RESPONSES_URL,
+        with_both,
+        "socks5://u:p@198.51.100.10:1080",
+        bridge_url="http://codex-tls-bridge:8090",
+        bridge_auth="sec",
+        account_id=7,
+    )
+    assert res_both is not None
+    _, hdrs_both = res_both
+    assert hdrs_both["X-Bridge-Header-Order"] == ",".join(
+        [
+            "version",
+            "session-id",
+            "thread-id",
+            "x-client-request-id",
+            "x-codex-window-id",
+            "x-codex-turn-metadata",
+            "x-codex-turn-state",
+            "x-codex-beta-features",
+            "accept",
+            "content-type",
+            "content-encoding",
+            "originator",
+            "chatgpt-account-id",
+            "authorization",
+            "user-agent",
+            "x-codex-routing-hint",
+        ]
+    )
+
+
+@pytest.mark.asyncio
+async def test_prober_bridge_optional_zstd_compression_legacy_instructions_upgrade_and_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return _make_sse_response(
+            [("response.output_text.delta", {"type": "response.output_text.delta", "delta": "Ciallo～(∠・ω< )⌒★"})]
+        )
+
+    fake = _make_fake_client_with_socks5_proxy()
+    prober = AccountProber(
+        fake,
+        codex_tls_bridge_url="http://codex-tls-bridge:8090",
+        codex_tls_bridge_auth="auth-zstd",
+    )
+    q_ciallo = copy.deepcopy(DEFAULT_SETTINGS["questions"][0])
+    # Simulate legacy SQLite config holding old placeholder instructions
+    legacy_cfg = {
+        **copy.deepcopy(DEFAULT_SETTINGS["request_config"]),
+        "instructions": "You are a helpful coding assistant.",
+    }
+
+    # Case A: zstandard available -> compresses body, sets Content-Encoding: zstd, and aligns X-Bridge-Header-Order
+    compressed_inputs: list[bytes] = []
+
+    class FakeZstdCompressor:
+        def __init__(self, level: int = 3) -> None:
+            self.level = level
+
+        def compress(self, data: bytes) -> bytes:
+            compressed_inputs.append(data)
+            return b"FAKE_ZSTD_FRAME:" + data
+
+    class FakeZstdModule:
+        ZstdCompressor = FakeZstdCompressor
+
+    monkeypatch.setattr(prober_module, "_zstd", FakeZstdModule)
+    _, reqs_zstd = _patch_httpx_transport(monkeypatch, handler)
+    res_zstd = await prober.probe_account(1, [q_ciallo], legacy_cfg)
+    assert res_zstd[0].status == "normal"
+    assert len(reqs_zstd) == 1
+    req_z = reqs_zstd[0]
+    assert req_z.headers["content-encoding"] == "zstd"
+    assert req_z.content.startswith(b"FAKE_ZSTD_FRAME:")
+    order_z = req_z.headers["x-bridge-header-order"].split(",")
+    assert order_z.index("content-type") + 1 == order_z.index("content-encoding")
+    assert order_z.index("content-encoding") + 1 == order_z.index("originator")
+    # Legacy placeholder upgraded to official Codex GPT-6 base prompt
+    sent_payload = json.loads(compressed_inputs[0].decode("utf-8"))
+    assert sent_payload["instructions"] == prober_module.DEFAULT_CODEX_INSTRUCTIONS
+    assert "GPT-6" in sent_payload["instructions"]
+    assert "GPT-5" not in sent_payload["instructions"]
+
+    # Case B: zstandard missing (_zstd is None) -> gracefully falls back to uncompressed JSON, never crashes
+    monkeypatch.setattr(prober_module, "_zstd", None)
+    _, reqs_plain = _patch_httpx_transport(monkeypatch, handler)
+    res_plain = await prober.probe_account(1, [q_ciallo], legacy_cfg)
+    assert res_plain[0].status == "normal"
+    assert len(reqs_plain) == 1
+    req_p = reqs_plain[0]
+    assert "content-encoding" not in {k.lower() for k in req_p.headers.keys()}
+    assert "content-encoding" not in req_p.headers["x-bridge-header-order"].split(",")
+    plain_payload = json.loads(req_p.content.decode("utf-8"))
+    assert plain_payload["instructions"] == prober_module.DEFAULT_CODEX_INSTRUCTIONS
+
+    # Case C: zstandard available but codex_compress_zstd=False -> stays uncompressed
+    monkeypatch.setattr(prober_module, "_zstd", FakeZstdModule)
+    _, reqs_off = _patch_httpx_transport(monkeypatch, handler)
+    res_off = await prober.probe_account(1, [q_ciallo], {**legacy_cfg, "codex_compress_zstd": False})
+    assert res_off[0].status == "normal"
+    assert "content-encoding" not in {k.lower() for k in reqs_off[0].headers.keys()}
+    assert "content-encoding" not in reqs_off[0].headers["x-bridge-header-order"].split(",")

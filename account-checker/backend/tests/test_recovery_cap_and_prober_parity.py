@@ -392,11 +392,12 @@ async def test_concurrent_releases_do_not_double_book_last_seat_on_recovery_prox
 # 4. Prober Header Parity with sub2api v0.2.30
 # ======================================================================
 def test_prober_defaults_and_sub2api_v0230_installation_id_byte_parity() -> None:
-    # 1. Default version & User-Agent aligned to 0.179.0
-    assert DEFAULT_CODEX_CLIENT_VERSION == "0.179.0"
-    assert "codex_cli_rs/0.179.0" in DEFAULT_CODEX_USER_AGENT
-    assert DEFAULT_SETTINGS["request_config"]["codex_client_version"] == "0.179.0"
-    assert "codex_cli_rs/0.179.0" in DEFAULT_SETTINGS["request_config"]["codex_user_agent"]
+    # 1. Default version & User-Agent aligned to Go sub2api codexCLIVersion (0.177.3)
+    assert DEFAULT_CODEX_CLIENT_VERSION == "0.177.3"
+    assert "codex_cli_rs/0.177.3" in DEFAULT_CODEX_USER_AGENT
+    assert DEFAULT_SETTINGS["request_config"]["codex_client_version"] == "0.177.3"
+    assert "codex_cli_rs/0.177.3" in DEFAULT_SETTINGS["request_config"]["codex_user_agent"]
+    assert "You are Codex, an agent based on GPT-6." in DEFAULT_SETTINGS["request_config"]["instructions"]
 
     # 2. Byte-for-byte parity with Go sub2api deriveStableUUIDv4("sub2api:codex-install-id:v2:" + seed)
     seed = "11111111-1111-4111-8111-111111111111"
@@ -616,17 +617,17 @@ async def test_prober_emits_aligned_headers_on_wire_and_safe_accept_encoding(
     assert "x-codex-installation-id" not in lower_header_keys
     assert "openai-beta" not in lower_header_keys
 
-    # Official codex_cli_rs 0.179.0 HTTP headers with deterministic per-account persona
+    # Official codex_cli_rs 0.177.3 HTTP headers with deterministic per-account persona
     expected_persona_ua = resolve_codex_account_user_agent(
         fake.accounts[1],
         DEFAULT_CODEX_USER_AGENT,
         DEFAULT_CODEX_CLIENT_VERSION,
     )
-    assert expected_persona_ua == "codex_cli_rs/0.179.0 (Ubuntu 24.4.0; aarch64) xterm-256color"
+    assert expected_persona_ua == "codex_cli_rs/0.177.3 (Ubuntu 24.4.0; aarch64) xterm-256color"
     assert req.headers["user-agent"] == expected_persona_ua
-    assert "0.179.0" in req.headers["user-agent"]
+    assert "0.177.3" in req.headers["user-agent"]
     assert req.headers["originator"] == "codex_cli_rs"
-    assert req.headers["version"] == "0.179.0"
+    assert req.headers["version"] == "0.177.3"
     assert req.headers["chatgpt-account-id"] == "acct_parity_1"
     assert req.headers["authorization"] == "Bearer tok_test_1"
     assert req.headers["content-type"] == "application/json"
@@ -918,17 +919,17 @@ async def test_prober_wire_persona_stability_override_uuidv7_and_bridge_account_
 
     # Same account always emits byte-identical persona UA across repeated probes
     assert req_a1.headers["user-agent"] == req_a2.headers["user-agent"]
-    assert req_a1.headers["user-agent"] == "codex_cli_rs/0.179.0 (Ubuntu 24.4.0; aarch64) xterm-256color"
+    assert req_a1.headers["user-agent"] == "codex_cli_rs/0.177.3 (Ubuntu 24.4.0; aarch64) xterm-256color"
 
     # Different account/seed emits its own deterministic persona UA
-    expected_ua_b = resolve_codex_account_user_agent(fake.accounts[77], DEFAULT_CODEX_USER_AGENT, "0.179.0")
+    expected_ua_b = resolve_codex_account_user_agent(fake.accounts[77], DEFAULT_CODEX_USER_AGENT, "0.177.3")
     assert req_b.headers["user-agent"] == expected_ua_b
     assert req_b.headers["user-agent"] != req_a1.headers["user-agent"]
 
     # Admin per-account UA override is respected and rebuilt with current client_version
-    assert req_ovr.headers["user-agent"] == "codex_cli_rs/0.179.0 (Mac OS 15.1.0; arm64) WezTerm"
+    assert req_ovr.headers["user-agent"] == "codex_cli_rs/0.177.3 (Mac OS 15.1.0; arm64) WezTerm"
     assert req_ovr.headers["originator"] == "codex_cli_rs"
-    assert req_ovr.headers["version"] == "0.179.0"
+    assert req_ovr.headers["version"] == "0.177.3"
 
     # Verify X-Bridge-Account-Id + UUIDv7 (nibble '7') + UUIDv4 installation_id (nibble '4') on ALL requests
     for req, expected_acct_id in ((req_a1, 1), (req_a2, 1), (req_b, 77), (req_ovr, 88)):

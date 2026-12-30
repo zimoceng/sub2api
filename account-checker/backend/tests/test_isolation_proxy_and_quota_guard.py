@@ -192,8 +192,8 @@ async def test_sub2api_client_update_account_proxy_id_preserves_credentials_extr
     assert len(captured_put) == 1
     body = captured_put[0]
     assert body["proxy_id"] == 9
-    assert body["credentials"] == {"access_token": "tok_secret_11", "refresh_token": "rt_11"}
-    assert body["extra"] == {"chatgpt_plan_type": "plus", "codex_5h_used_percent": 30}
+    assert "credentials" not in body
+    assert "extra" not in body
     assert body["notes"] == "保留备注"
     assert body["group_ids"] == [2]
     assert "schedulable" not in body

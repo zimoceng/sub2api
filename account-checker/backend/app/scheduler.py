@@ -12,6 +12,7 @@ from .keepalive import (
     is_keepalive_due,
     local_date_str,
     normalize_keepalive_history,
+    resolve_next_keepalive_turn_state,
     trim_keepalive_history,
 )
 from .models import KeepaliveTurnResult, ProbeRunSummary
@@ -59,6 +60,7 @@ class ProbeScheduler:
         self._account_locks: dict[int, asyncio.Lock] = {}
         self._probing_accounts: set[int] = set()
         self._probing_refcounts: dict[int, int] = {}
+        self._passive_quarantining_accounts: set[int] = set()
         self._max_concurrency = 2
         self._semaphore = asyncio.Semaphore(2)
         self._last_sync_ts: float = 0.0
@@ -160,7 +162,12 @@ class ProbeScheduler:
             self._probing_accounts.discard(aid)
 
     def get_account_lock(self, account_id: int) -> asyncio.Lock:
+        """Per-account lock serializing active probe/keepalive network execution."""
         return self._get_account_lock(account_id)
+
+    def get_account_state_lock(self, account_id: int) -> asyncio.Lock:
+        """Lightweight per-account state lock for local state mutations (never held during slow probe IO)."""
+        return self.state_machine.get_account_state_lock(account_id)
 
     @property
     def running_probes(self) -> int:
@@ -816,6 +823,9 @@ class ProbeScheduler:
                             created_at=now_iso,
                         )
 
+                start_epoch = self.state_machine.get_state_epoch(account_id)
+                saved_session_id = state.get("keepalive_session_id")
+                saved_turn_state = state.get("keepalive_turn_state")
                 existing_history = normalize_keepalive_history(state.get("keepalive_history"))
                 max_history = max(0, min(48, int(ka_cfg.get("max_history_messages", 16))))
                 history_for_turn = trim_keepalive_history(existing_history, max_history)
@@ -826,7 +836,8 @@ class ProbeScheduler:
                     keepalive_config=ka_cfg,
                     account_hint=account,
                     account_custom_model=state.get("custom_model"),
-                    session_id=state.get("keepalive_session_id"),
+                    session_id=saved_session_id,
+                    turn_state=saved_turn_state if saved_session_id else None,
                     history=history_for_turn,
                     prompt_override=prompt_override,
                 )
@@ -835,98 +846,122 @@ class ProbeScheduler:
                 next_ka_iso = to_iso(compute_next_keepalive_at(now_dt, interval_min))
                 tz_name = str(ka_cfg.get("timezone") or "Asia/Shanghai")
                 today_key = local_date_str(now_dt, tz_name)
-                prev_date = str(state.get("keepalive_daily_date") or "")
-                prev_daily = int(state.get("keepalive_daily_count") or 0) if prev_date == today_key else 0
-                prev_total = int(state.get("keepalive_total_count") or 0)
 
-                # Strict safety invariant: NEVER touch schedulable, quarantine_until, or next_check_at!
-                if result.ok:
-                    updated_history = list(history_for_turn)
-                    if max_history > 0:
-                        if result.prompt:
-                            updated_history.append({"role": "user", "text": result.prompt[:500]})
-                        if result.reply_text:
-                            updated_history.append({"role": "assistant", "text": result.reply_text.strip()[:500]})
-                        updated_history = trim_keepalive_history(updated_history, max_history)
-                    else:
-                        updated_history = []
-
-                    await self.db.update_account_state(
-                        account_id,
-                        keepalive_session_id=result.session_id or state.get("keepalive_session_id"),
-                        keepalive_history=updated_history,
-                        last_keepalive_at=now_iso,
-                        next_keepalive_at=next_ka_iso,
-                        keepalive_last_status="ok",
-                        keepalive_last_error="",
-                        keepalive_daily_date=today_key,
-                        keepalive_daily_count=prev_daily + 1,
-                        keepalive_total_count=prev_total + 1,
-                    )
-                    await self.db.add_log(
-                        "INFO",
-                        "keepalive",
-                        (
-                            f"隔离期保活成功 (今日第 {prev_daily + 1} 次, 模型={result.model_used}, "
-                            f"耗时={result.latency_ms}ms, 下次={next_ka_iso})"
-                        ),
-                        account_id=account_id,
-                        account_name=account_name,
-                        details={
-                            "prompt": result.prompt,
-                            "reply_preview": (result.reply_text or "")[:160],
-                            "model_used": result.model_used,
-                            "proxy_used": result.proxy_used,
-                            "latency_ms": result.latency_ms,
-                            "session_id": result.session_id,
-                            "daily_count": prev_daily + 1,
-                            "total_count": prev_total + 1,
-                            "passive_signal": result.passive_signal,
-                        },
-                        created_at=now_iso,
-                    )
-
-                    # Extract free passive degradation telemetry from keepalive response (observe-only in quarantine)
-                    pd_cfg = settings.get("passive_degraded") or {}
-                    if (
-                        result.passive_signal is not None
-                        and bool(pd_cfg.get("enabled", True))
-                        and bool(pd_cfg.get("detect_on_keepalive", True))
-                    ):
-                        await self.state_machine.record_passive_signal(
+                async with self.get_account_state_lock(account_id):
+                    if self.state_machine.get_state_epoch(account_id) != start_epoch:
+                        await self.db.add_log(
+                            "INFO",
+                            "keepalive",
+                            "隔离期保活完成，但期间管理员已手动变更账号状态，已跳过覆盖保活会话状态",
                             account_id=account_id,
-                            observation=result.passive_signal,
-                            source="keepalive",
-                            account_hint=account,
-                            allow_trigger_probe=False,
-                            allow_quarantine=False,
-                            now=now_dt,
+                            account_name=account_name,
+                            created_at=now_iso,
                         )
-                else:
-                    await self.db.update_account_state(
-                        account_id,
-                        keepalive_session_id=result.session_id or state.get("keepalive_session_id"),
-                        last_keepalive_at=now_iso,
-                        next_keepalive_at=next_ka_iso,
-                        keepalive_last_status=result.status,
-                        keepalive_last_error=(result.error_detail or "")[:300],
+                        return result
+
+                    latest_state = await self.db.get_account_state(account_id) or state
+                    prev_date = str(latest_state.get("keepalive_daily_date") or "")
+                    prev_daily = int(latest_state.get("keepalive_daily_count") or 0) if prev_date == today_key else 0
+                    prev_total = int(latest_state.get("keepalive_total_count") or 0)
+                    next_session_id = result.session_id or saved_session_id
+                    next_turn_state = resolve_next_keepalive_turn_state(
+                        saved_session_id,
+                        next_session_id,
+                        saved_turn_state,
+                        result.turn_state,
                     )
-                    await self.db.add_log(
-                        "WARNING",
-                        "keepalive",
-                        f"隔离期保活遇临时异常 ({result.status}): {result.error_detail[:140]}（不延长隔离期，下次 {next_ka_iso}）",
-                        account_id=account_id,
-                        account_name=account_name,
-                        details={
-                            "status": result.status,
-                            "http_status": result.http_status,
-                            "error_detail": result.error_detail,
-                            "model_used": result.model_used,
-                            "proxy_used": result.proxy_used,
-                            "next_keepalive_at": next_ka_iso,
-                        },
-                        created_at=now_iso,
-                    )
+
+                    # Strict safety invariant: NEVER touch schedulable, quarantine_until, or next_check_at!
+                    if result.ok:
+                        updated_history = list(history_for_turn)
+                        if max_history > 0:
+                            if result.prompt:
+                                updated_history.append({"role": "user", "text": result.prompt[:500]})
+                            if result.reply_text:
+                                updated_history.append({"role": "assistant", "text": result.reply_text.strip()[:500]})
+                            updated_history = trim_keepalive_history(updated_history, max_history)
+                        else:
+                            updated_history = []
+
+                        await self.db.update_account_state(
+                            account_id,
+                            keepalive_session_id=next_session_id,
+                            keepalive_turn_state=next_turn_state,
+                            keepalive_history=updated_history,
+                            last_keepalive_at=now_iso,
+                            next_keepalive_at=next_ka_iso,
+                            keepalive_last_status="ok",
+                            keepalive_last_error="",
+                            keepalive_daily_date=today_key,
+                            keepalive_daily_count=prev_daily + 1,
+                            keepalive_total_count=prev_total + 1,
+                        )
+                        await self.db.add_log(
+                            "INFO",
+                            "keepalive",
+                            (
+                                f"隔离期保活成功 (今日第 {prev_daily + 1} 次, 模型={result.model_used}, "
+                                f"耗时={result.latency_ms}ms, 下次={next_ka_iso})"
+                            ),
+                            account_id=account_id,
+                            account_name=account_name,
+                            details={
+                                "prompt": result.prompt,
+                                "reply_preview": (result.reply_text or "")[:160],
+                                "model_used": result.model_used,
+                                "proxy_used": result.proxy_used,
+                                "latency_ms": result.latency_ms,
+                                "session_id": result.session_id,
+                                "daily_count": prev_daily + 1,
+                                "total_count": prev_total + 1,
+                                "passive_signal": result.passive_signal,
+                            },
+                            created_at=now_iso,
+                        )
+
+                        # Extract free passive degradation telemetry from keepalive response (observe-only in quarantine)
+                        pd_cfg = settings.get("passive_degraded") or {}
+                        if (
+                            result.passive_signal is not None
+                            and bool(pd_cfg.get("enabled", True))
+                            and bool(pd_cfg.get("detect_on_keepalive", True))
+                        ):
+                            await self.state_machine.record_passive_signal(
+                                account_id=account_id,
+                                observation=result.passive_signal,
+                                source="keepalive",
+                                account_hint=account,
+                                allow_trigger_probe=False,
+                                allow_quarantine=False,
+                                skip_remote_fetch=True,
+                                now=now_dt,
+                            )
+                    else:
+                        await self.db.update_account_state(
+                            account_id,
+                            keepalive_session_id=next_session_id,
+                            keepalive_turn_state=next_turn_state,
+                            last_keepalive_at=now_iso,
+                            next_keepalive_at=next_ka_iso,
+                            keepalive_last_status=result.status,
+                            keepalive_last_error=(result.error_detail or "")[:300],
+                        )
+                        await self.db.add_log(
+                            "WARNING",
+                            "keepalive",
+                            f"隔离期保活遇临时异常 ({result.status}): {result.error_detail[:140]}（不延长隔离期，下次 {next_ka_iso}）",
+                            account_id=account_id,
+                            account_name=account_name,
+                            details={
+                                "status": result.status,
+                                "http_status": result.http_status,
+                                "error_detail": result.error_detail,
+                                "model_used": result.model_used,
+                                "proxy_used": result.proxy_used,
+                                "next_keepalive_at": next_ka_iso,
+                            },
+                            created_at=now_iso,
+                        )
 
                 return result
 
@@ -959,45 +994,106 @@ class ProbeScheduler:
     ) -> bool:
         """Spawn a non-blocking confirmation probe triggered by passive degradation signal.
 
-        Respects active probe deduplication, `mode != 'skip'`, isolation states, and
-        high-usage/rate-limit probe protection. Only consumes `last_passive_probe_triggered_at`
-        cooldown once a probe is actually spawned.
+        Never blocks on active probe network IO (`_account_locks`) and performs zero
+        remote HTTP calls on the passive-signal ingestion hot path. Respects active
+        probe deduplication, `mode != 'skip'`, isolation states, cooldown re-check,
+        and high-usage/rate-limit probe protection.
         """
         aid = int(account_id)
         if aid in self._probing_accounts:
             return False
 
         now_dt = now or utc_now()
-        settings = await self.db.get_all_settings()
-        st = await self.db.get_account_state(aid) or {}
-        if str(st.get("mode") or "auto").strip().lower() == "skip":
-            return False
-        health = str(st.get("health_state") or "unknown").strip().lower()
-        if health in ("quarantined", "recovering", "manual_hold"):
-            return False
+        async with self.get_account_state_lock(aid):
+            if aid in self._probing_accounts:
+                return False
 
-        acc = account_hint or self._cached_accounts.get(aid) or st.get("cached_account")
-        if acc is None:
-            try:
-                acc = await self.sub2api.get_account(aid)
-            except Exception:
+            settings = await self.db.get_all_settings()
+            st = await self.db.get_account_state(aid) or {}
+            if str(st.get("mode") or "auto").strip().lower() == "skip":
+                return False
+            health = str(st.get("health_state") or "unknown").strip().lower()
+            if health in ("quarantined", "recovering", "manual_hold"):
+                return False
+
+            pd_cfg = settings.get("passive_degraded") or {}
+            cooldown_min = max(1, min(1440, int(pd_cfg.get("probe_cooldown_min") or 15)))
+            last_trig = parse_iso(st.get("last_passive_probe_triggered_at"))
+            if last_trig is not None and (now_dt - last_trig).total_seconds() < cooldown_min * 60:
+                return False
+
+            acc = account_hint or self._cached_accounts.get(aid) or st.get("cached_account")
+            if acc is None:
                 acc = {"id": aid, "name": f"#{aid}", "platform": "openai", "type": "oauth"}
 
-        if evaluate_probe_quota_guard(acc, settings, now=now_dt) is not None:
-            await self.db.add_log(
-                "INFO",
-                "passive_degraded",
-                "被动降智命中但账号处于高用量/限流保护期，已跳过立即复测以避免 429",
-                account_id=aid,
-                account_name=str(acc.get("name") or f"#{aid}"),
-            )
-            return False
+            if evaluate_probe_quota_guard(acc, settings, now=now_dt) is not None:
+                await self.db.add_log(
+                    "INFO",
+                    "passive_degraded",
+                    "被动降智命中但账号处于高用量/限流保护期，已跳过立即复测以避免 429",
+                    account_id=aid,
+                    account_name=str(acc.get("name") or f"#{aid}"),
+                )
+                return False
 
-        await self.db.update_account_state(
-            aid,
-            last_passive_probe_triggered_at=to_iso(now_dt),
-        )
-        self._spawn_probe(aid, trigger_type="passive_signal", account_hint=acc)
+            await self.db.update_account_state(
+                aid,
+                last_passive_probe_triggered_at=to_iso(now_dt),
+            )
+            self._spawn_probe(aid, trigger_type="passive_signal", account_hint=acc)
+            return True
+
+    def trigger_passive_quarantine(
+        self,
+        account_id: int,
+        *,
+        reason: str,
+        account_hint: Optional[dict[str, Any]] = None,
+    ) -> bool:
+        """Spawn a non-blocking background quarantine task triggered by passive signal `action=quarantine`."""
+        aid = int(account_id)
+        if aid in self._passive_quarantining_accounts:
+            return False
+        self._passive_quarantining_accounts.add(aid)
+
+        async def _runner() -> None:
+            try:
+                async with self.get_account_state_lock(aid):
+                    settings = await self.db.get_all_settings()
+                    st = await self.db.ensure_account_state(aid)
+                    cur_health = str(st.get("health_state") or "unknown").strip().lower()
+                    if cur_health in ("quarantined", "recovering", "manual_hold"):
+                        return
+                    acc = account_hint or self._cached_accounts.get(aid) or st.get("cached_account")
+                    if acc is None:
+                        try:
+                            acc = await self.sub2api.get_account(aid)
+                        except Exception:
+                            acc = {"id": aid, "name": f"#{aid}", "platform": "openai", "type": "oauth"}
+                    strategy, _ = resolve_account_strategy(acc, st, settings)
+                    await self.state_machine.enter_quarantine(
+                        account=acc,
+                        state=st,
+                        strategy=strategy,
+                        settings=settings,
+                        reason=reason,
+                        manual=False,
+                    )
+                    await self.db.update_account_state(aid, passive_degraded_streak=0)
+            except Exception as exc:
+                logger.exception("Background passive quarantine failed for account %s: %s", aid, exc)
+                await self.db.add_log(
+                    "ERROR",
+                    "passive_degraded",
+                    f"被动降智后台自动隔离失败: {exc}",
+                    account_id=aid,
+                )
+            finally:
+                self._passive_quarantining_accounts.discard(aid)
+
+        task = asyncio.create_task(_runner(), name=f"passive-quarantine-acc-{aid}")
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
         return True
 
     def _spawn_probe(
@@ -1055,6 +1151,7 @@ class ProbeScheduler:
                             "type": "oauth",
                         }
                 state = await self.db.ensure_account_state(account_id, cached_account=account)
+                start_epoch = self.state_machine.get_state_epoch(account_id)
                 strategy, _ = resolve_account_strategy(account, state, settings)
                 effective_trigger = trigger_type
                 if str(state.get("health_state") or "") == "minor_degraded":
@@ -1066,6 +1163,8 @@ class ProbeScheduler:
                 request_config = settings.get("request_config") or {}
 
                 inter_q_delay = INTER_QUESTION_DELAY_RANGE if trigger_type != "manual" else None
+                # Network probe IO runs WITHOUT holding account state_lock so passive-signal
+                # ingestion and admin manual state actions never suffer head-of-line blocking.
                 results = await self.prober.probe_account(
                     account_id,
                     questions,
@@ -1074,13 +1173,15 @@ class ProbeScheduler:
                     account_custom_model=state.get("custom_model"),
                     inter_question_delay_range=inter_q_delay,
                 )
-                return await self.state_machine.process_probe_run(
-                    account=account,
-                    results=results,
-                    trigger_type=effective_trigger,
-                    record_to_history=True,
-                    apply_state_transitions=True,
-                )
+                async with self.get_account_state_lock(account_id):
+                    apply_transitions = self.state_machine.get_state_epoch(account_id) == start_epoch
+                    return await self.state_machine.process_probe_run(
+                        account=account,
+                        results=results,
+                        trigger_type=effective_trigger,
+                        record_to_history=True,
+                        apply_state_transitions=apply_transitions,
+                    )
 
     async def probe_single_account(
         self,

@@ -29,6 +29,7 @@ from .keepalive import (
     build_keepalive_input_messages,
     normalize_keepalive_history,
     pick_keepalive_prompt,
+    sanitize_keepalive_turn_state,
 )
 from .models import KeepaliveTurnResult, ProbeQuestionResult
 from .passive_degraded import evaluate_codex_passive_signal, extract_codex_body_signals
@@ -40,7 +41,7 @@ logger = logging.getLogger(__name__)
 CODEX_RESPONSES_URL = "https://chatgpt.com/backend-api/codex/responses"
 CODEX_BRIDGE_TARGET_PREFIX = "https://chatgpt.com/backend-api/codex/"
 DEFAULT_OPENAI_OAUTH_MODEL = "gpt-6.2-sol"
-DEFAULT_CODEX_CLIENT_VERSION = "0.179.0"
+DEFAULT_CODEX_CLIENT_VERSION = "0.177.3"
 DEFAULT_CODEX_USER_AGENT = (
     f"codex_cli_rs/{DEFAULT_CODEX_CLIENT_VERSION} (Ubuntu 22.4.0; x86_64) xterm-256color"
 )
@@ -69,12 +70,62 @@ _CODEX_OFFICIAL_CLIENT_ORIGINATORS: frozenset[str] = frozenset(
         "codex_sdk_ts",
     }
 )
-CODEX_FALLBACK_INSTRUCTIONS = (
-    "You are Codex, based on GPT-5. You are running as a coding agent in the Codex CLI on a user's computer."
+DEFAULT_CODEX_INSTRUCTIONS = (
+    "You are Codex, an agent based on GPT-6. You and the user share a workspace, "
+    "and your job is to collaborate with them until their intended goal is completely handled."
+)
+CODEX_FALLBACK_INSTRUCTIONS = DEFAULT_CODEX_INSTRUCTIONS
+_CODEX_EXTENDED_FALLBACK_INSTRUCTIONS = (
+    f"{DEFAULT_CODEX_INSTRUCTIONS}\n\n# Personality\n\n"
+    "As Codex, you are a curious, thoughtful collaborator and a clear communicator."
+)
+_LEGACY_GENERIC_INSTRUCTIONS: frozenset[str] = frozenset(
+    {
+        "you are a helpful coding assistant.",
+    }
 )
 CODEX_BETA_FEATURES = "remote_compaction_v2"
+MAX_BRIDGE_HEADER_ORDER_ENTRIES = 64
+# Matches backend/internal/pkg/httpclient/rust_tls_bridge.go bridgeHeaderOrderCodexResponses verbatim.
+CODEX_BRIDGE_HEADER_ORDER_RESPONSES: tuple[str, ...] = (
+    "version",
+    "openai-beta",
+    "session-id",
+    "session_id",
+    "thread-id",
+    "x-client-request-id",
+    "x-codex-window-id",
+    "x-codex-turn-metadata",
+    "x-codex-turn-state",
+    "x-codex-beta-features",
+    "accept",
+    "content-type",
+    "content-encoding",
+    "originator",
+    "chatgpt-account-id",
+    "authorization",
+    "user-agent",
+)
+_BRIDGE_STATIC_HOP_BY_HOP_HEADERS: frozenset[str] = frozenset(
+    {
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "proxy-connection",
+        "te",
+        "trailers",
+        "transfer-encoding",
+        "upgrade",
+    }
+)
 _STABLE_UUIDV7_EPOCH_MS = 1_767_225_600_000  # 2026-01-01T00:00:00Z
 _STABLE_UUIDV7_SPAN_MS = 90 * 24 * 60 * 60 * 1000  # 90 days
+
+try:
+    import zstandard as _zstd  # type: ignore[import-not-found]
+except Exception:
+    _zstd = None
 
 
 def derive_stable_uuidv4(seed: str) -> str:
@@ -610,6 +661,78 @@ def _status_from_http_error(http_status: Optional[int], detail: str) -> tuple[st
     return "error", f"请求异常: {detail[:160]}"
 
 
+def _build_bridge_header_order(headers: dict[str, str], target_path: str) -> str:
+    """Compute X-Bridge-Header-Order identical to Go rust_tls_bridge.go buildBridgeHeaderOrder."""
+    if not headers:
+        return ""
+    conn_tokens: set[str] = set()
+    for key, val in headers.items():
+        if key.strip().lower() == "connection" and isinstance(val, str):
+            for raw_tok in val.split(","):
+                tok = raw_tok.strip().lower()
+                if tok:
+                    conn_tokens.add(tok)
+
+    present: set[str] = set()
+    for key, val in headers.items():
+        lower = key.strip().lower()
+        if not lower or "," in lower or "\r" in lower or "\n" in lower:
+            continue
+        if (
+            lower == "host"
+            or lower.startswith("x-bridge-")
+            or lower in _BRIDGE_STATIC_HOP_BY_HOP_HEADERS
+            or lower in conn_tokens
+        ):
+            continue
+        if lower == "user-agent" and not str(val or ""):
+            continue
+        present.add(lower)
+
+    if not present:
+        return ""
+
+    trimmed_path = (target_path or "").strip().rstrip("/")
+    preferred: tuple[str, ...] = ()
+    if trimmed_path in ("/backend-api/codex/responses", "/backend-api/codex/responses/compact"):
+        preferred = CODEX_BRIDGE_HEADER_ORDER_RESPONSES
+
+    ordered: list[str] = []
+    for name in preferred:
+        if len(ordered) >= MAX_BRIDGE_HEADER_ORDER_ENTRIES:
+            break
+        if name in present:
+            ordered.append(name)
+            present.discard(name)
+
+    if present and len(ordered) < MAX_BRIDGE_HEADER_ORDER_ENTRIES:
+        remaining = MAX_BRIDGE_HEADER_ORDER_ENTRIES - len(ordered)
+        ordered.extend(sorted(present)[:remaining])
+
+    return ",".join(ordered)
+
+
+def _encode_codex_request_body(
+    body: dict[str, Any],
+    *,
+    compress_zstd: bool,
+) -> tuple[bytes, Optional[str]]:
+    """Serialize Codex JSON request body and optionally zstd-compress it when `zstandard` is available.
+
+    Safely falls back to uncompressed UTF-8 JSON whenever `zstandard` is absent, disabled, or errors.
+    """
+    raw_bytes = json.dumps(body, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    if compress_zstd and _zstd is not None:
+        try:
+            compressor = _zstd.ZstdCompressor(level=3)
+            compressed = compressor.compress(raw_bytes)
+            if isinstance(compressed, (bytes, bytearray)) and len(compressed) > 0:
+                return bytes(compressed), "zstd"
+        except Exception as exc:
+            logger.debug("zstd compression failed (%s); falling back to uncompressed JSON", exc)
+    return raw_bytes, None
+
+
 def _build_codex_bridge_request(
     target_url: str,
     headers: dict[str, str],
@@ -624,6 +747,7 @@ def _build_codex_bridge_request(
     Returns None when bridge_url is empty or target_url is not a ChatGPT Codex endpoint.
     When account_id > 0, attaches X-Bridge-Account-Id: sub2api-<id> so checker and sub2api
     share the same per-account dedicated TLS/H2 pool while staying isolated from sibling accounts.
+    Always attaches deterministic X-Bridge-Header-Order aligned with Go rust_tls_bridge.go.
     """
     clean_bridge = (bridge_url or "").strip().rstrip("/")
     if not clean_bridge:
@@ -642,8 +766,9 @@ def _build_codex_bridge_request(
     bridge_headers = {
         k: v
         for k, v in headers.items()
-        if not k.lower().startswith("x-bridge-")
+        if not k.strip().lower().startswith("x-bridge-")
     }
+    header_order = _build_bridge_header_order(bridge_headers, path)
     bridge_headers["X-Bridge-Target-URL"] = target_url
     clean_auth = (bridge_auth or "").strip()
     if clean_auth:
@@ -652,6 +777,8 @@ def _build_codex_bridge_request(
         bridge_headers["X-Bridge-Proxy-URL"] = proxy_url
     if account_id is not None and int(account_id) > 0:
         bridge_headers["X-Bridge-Account-Id"] = f"sub2api-{int(account_id)}"
+    if header_order:
+        bridge_headers["X-Bridge-Header-Order"] = header_order
     return request_url, bridge_headers
 
 
@@ -854,6 +981,7 @@ class AccountProber:
                     actual_model,
                     passive_signal,
                     _,
+                    _,
                 ) = await self._call_openai_oauth_detailed(
                     account_id=account_id,
                     credentials=credentials,
@@ -975,6 +1103,7 @@ class AccountProber:
         account_hint: Optional[dict[str, Any]] = None,
         account_custom_model: Optional[str] = None,
         session_id: Optional[str] = None,
+        turn_state: Optional[str] = None,
         history: Optional[list[dict[str, str]]] = None,
         prompt_override: Optional[str] = None,
     ) -> KeepaliveTurnResult:
@@ -1048,6 +1177,7 @@ class AccountProber:
             model_used = await self._select_oauth_model_from_account(account_id) or DEFAULT_OPENAI_OAUTH_MODEL
 
         saved_session_id = canonical_codex_fingerprint_seed(session_id)
+        effective_turn_state = sanitize_keepalive_turn_state(turn_state) if saved_session_id is not None else None
         reasoning_effort = str(keepalive_config.get("reasoning_effort", "low") or "").strip()
         timeout_sec = float(keepalive_config.get("timeout_seconds") or 60)
 
@@ -1061,6 +1191,7 @@ class AccountProber:
             actual_model,
             passive_signal,
             used_session_id,
+            captured_turn_state,
         ) = await self._call_openai_oauth_detailed(
             account_id=account_id,
             credentials=credentials,
@@ -1072,6 +1203,7 @@ class AccountProber:
             input_messages=input_messages,
             session_id_override=saved_session_id,
             reuse_explicit_session_id=saved_session_id is not None,
+            turn_state=effective_turn_state,
             reasoning_effort_override=reasoning_effort,
             timeout_override=timeout_sec,
         )
@@ -1091,6 +1223,7 @@ class AccountProber:
                 latency_ms=latency_ms,
                 error_detail=err_detail or reason,
                 session_id=used_session_id or saved_session_id or "",
+                turn_state=captured_turn_state,
                 passive_signal=None,
                 created_at=utc_now_iso(),
             )
@@ -1107,6 +1240,7 @@ class AccountProber:
             latency_ms=latency_ms,
             error_detail="",
             session_id=used_session_id or saved_session_id or "",
+            turn_state=captured_turn_state,
             passive_signal=passive_signal,
             created_at=utc_now_iso(),
         )
@@ -1147,6 +1281,7 @@ class AccountProber:
         http2: bool,
         follow_redirects: bool,
         trust_env: bool = True,
+        content: Optional[bytes] = None,
     ) -> tuple[int, str, Optional[str], Optional[dict[str, Any]]]:
         try:
             async with httpx.AsyncClient(
@@ -1156,7 +1291,12 @@ class AccountProber:
                 follow_redirects=follow_redirects,
                 trust_env=trust_env,
             ) as client:
-                async with client.stream("POST", url, headers=headers, json=body) as resp:
+                stream_kwargs: dict[str, Any] = {"headers": headers}
+                if content is not None:
+                    stream_kwargs["content"] = content
+                else:
+                    stream_kwargs["json"] = body
+                async with client.stream("POST", url, **stream_kwargs) as resp:
                     status_code = resp.status_code
                     resp_headers = {str(k).lower(): str(v) for k, v in resp.headers.items()}
                     if not follow_redirects and 300 <= status_code < 400:
@@ -1218,29 +1358,41 @@ class AccountProber:
         proxy_url: Optional[str],
         *,
         account_id: Optional[int] = None,
+        compress_zstd: bool = True,
     ) -> tuple[int, str, Optional[str], Optional[dict[str, Any]]]:
         """Execute POST to chatgpt.com/backend-api/codex/responses and return upstream metadata."""
         bridge_url, bridge_auth = self._resolve_codex_tls_bridge()
-        bridge_req = _build_codex_bridge_request(
-            CODEX_RESPONSES_URL,
-            headers,
-            proxy_url,
-            bridge_url=bridge_url,
-            bridge_auth=bridge_auth,
-            account_id=account_id,
-        )
-        if bridge_req is not None:
-            req_url, req_headers = bridge_req
-            return await self._post_codex_sse_via_httpx_with_meta(
-                url=req_url,
-                headers=req_headers,
-                body=body,
-                timeout=timeout,
-                proxy_url=None,
-                http2=False,
-                follow_redirects=False,
-                trust_env=False,
+        if (bridge_url or "").strip() and CODEX_RESPONSES_URL.startswith(CODEX_BRIDGE_TARGET_PREFIX):
+            body_bytes, content_encoding = _encode_codex_request_body(
+                body,
+                compress_zstd=compress_zstd,
             )
+            effective_headers = {
+                k: v for k, v in headers.items() if k.strip().lower() != "content-encoding"
+            }
+            if content_encoding == "zstd":
+                effective_headers["Content-Encoding"] = "zstd"
+            bridge_req = _build_codex_bridge_request(
+                CODEX_RESPONSES_URL,
+                effective_headers,
+                proxy_url,
+                bridge_url=bridge_url,
+                bridge_auth=bridge_auth,
+                account_id=account_id,
+            )
+            if bridge_req is not None:
+                req_url, req_headers = bridge_req
+                return await self._post_codex_sse_via_httpx_with_meta(
+                    url=req_url,
+                    headers=req_headers,
+                    body=body,
+                    content=body_bytes,
+                    timeout=timeout,
+                    proxy_url=None,
+                    http2=False,
+                    follow_redirects=False,
+                    trust_env=False,
+                )
 
         if HAS_CURL_CFFI and CurlAsyncSession is not None:
             try:
@@ -1369,6 +1521,7 @@ class AccountProber:
         proxy_url: Optional[str],
         *,
         account_id: int,
+        compress_zstd: bool = True,
     ) -> tuple[int, str, Optional[str], Optional[dict[str, Any]]]:
         """Dispatch Codex SSE POST with upstream metadata, preserving 3-tuple/4-arg test mock compatibility."""
         if getattr(self._post_codex_sse, "__func__", None) is AccountProber._post_codex_sse:
@@ -1378,6 +1531,7 @@ class AccountProber:
                 timeout,
                 proxy_url,
                 account_id=account_id,
+                compress_zstd=compress_zstd,
             )
         sig = inspect.signature(self._post_codex_sse)
         accepts_account_id = "account_id" in sig.parameters or any(
@@ -1428,6 +1582,7 @@ class AccountProber:
         input_messages: Optional[list[dict[str, Any]]] = None,
         session_id_override: Optional[str] = None,
         reuse_explicit_session_id: bool = False,
+        turn_state: Optional[str] = None,
         reasoning_effort_override: Optional[str] = None,
         timeout_override: Optional[float] = None,
     ) -> tuple[
@@ -1439,12 +1594,17 @@ class AccountProber:
         str,
         Optional[dict[str, Any]],
         str,
+        str,
     ]:
         timeout = float(timeout_override if timeout_override is not None else (request_config.get("timeout_seconds") or 90))
         auto_refresh_401 = bool(request_config.get("auto_refresh_oauth_on_401", True))
-        instructions = str(request_config.get("instructions") or "You are a helpful coding assistant.").strip()
-        if not instructions:
-            instructions = "You are a helpful coding assistant."
+        compress_zstd = bool(request_config.get("codex_compress_zstd", True))
+        raw_instructions = str(request_config.get("instructions") or "").strip()
+        if not raw_instructions or raw_instructions.lower() in _LEGACY_GENERIC_INSTRUCTIONS:
+            instructions = DEFAULT_CODEX_INSTRUCTIONS
+        else:
+            instructions = raw_instructions
+        clean_turn_state = sanitize_keepalive_turn_state(turn_state)
         reasoning_effort = (
             str(reasoning_effort_override).strip()
             if reasoning_effort_override is not None
@@ -1492,6 +1652,8 @@ class AccountProber:
                 "Content-Type": "application/json",
                 "Accept": "text/event-stream",
             }
+            if clean_turn_state is not None:
+                hdrs["x-codex-turn-state"] = clean_turn_state
             clean_model = target_model.strip()
             if (
                 clean_model
@@ -1564,11 +1726,12 @@ class AccountProber:
                 timeout,
                 proxy_url,
                 account_id=account_id,
+                compress_zstd=compress_zstd,
             )
 
         access_token = str(credentials.get("access_token") or credentials.get("token") or "")
         if not access_token:
-            return "", 401, "Missing OpenAI OAuth access_token", credentials, extra, current_model, None, last_session_id
+            return "", 401, "Missing OpenAI OAuth access_token", credentials, extra, current_model, None, last_session_id, ""
 
         current_instr = instructions
         status_code, text, err, meta = await send_attempt(credentials, extra, current_instr, current_model)
@@ -1619,14 +1782,27 @@ class AccountProber:
 
         # Fallback instructions retry once on 400 mentioning instructions
         if status_code == 400 and err and "instruction" in err.lower():
-            current_instr = f"{CODEX_FALLBACK_INSTRUCTIONS}\n{instructions}"
+            if current_instr != CODEX_FALLBACK_INSTRUCTIONS:
+                current_instr = CODEX_FALLBACK_INSTRUCTIONS
+            else:
+                current_instr = _CODEX_EXTENDED_FALLBACK_INSTRUCTIONS
             status_code, text, err, meta = await send_attempt(credentials, extra, current_instr, current_model)
 
         passive_signal: Optional[dict[str, Any]] = None
+        captured_turn_state = ""
         if isinstance(meta, dict) and 200 <= status_code < 300 and not err:
+            resp_hdrs = meta.get("headers")
+            if isinstance(resp_hdrs, dict):
+                raw_ts = resp_hdrs.get("x-codex-turn-state")
+                if raw_ts is None:
+                    for hk, hv in resp_hdrs.items():
+                        if str(hk).strip().lower() == "x-codex-turn-state":
+                            raw_ts = hv
+                            break
+                captured_turn_state = sanitize_keepalive_turn_state(raw_ts) or ""
             passive_signal = evaluate_codex_passive_signal(
                 model=current_model,
-                headers=meta.get("headers"),
+                headers=resp_hdrs,
                 observed_top_p=meta.get("observed_top_p"),
                 response_model=meta.get("response_model"),
                 request_specified_top_p=False,
@@ -1641,6 +1817,7 @@ class AccountProber:
             current_model,
             passive_signal,
             last_session_id,
+            captured_turn_state,
         )
 
     async def _call_openai_oauth(
@@ -1654,7 +1831,7 @@ class AccountProber:
         request_config: dict[str, Any],
         proxy_url: Optional[str],
     ) -> tuple[str, Optional[int], Optional[str], dict[str, Any], dict[str, Any], str]:
-        text, status_code, err, creds, ext, actual_model, _, _ = await self._call_openai_oauth_detailed(
+        text, status_code, err, creds, ext, actual_model, _, _, _ = await self._call_openai_oauth_detailed(
             account_id=account_id,
             credentials=credentials,
             extra=extra,

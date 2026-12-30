@@ -20,6 +20,7 @@ const (
 	defaultCodexPassiveSignalTimeoutSec = 3
 	defaultCodexPassiveSignalQueueSize  = 256
 	maxCodexPassiveSignalQueueSize      = 4096
+	openAICodexPassiveSignalWorkers     = 4
 )
 
 var codexPassiveSignalExcludedTokens = map[string]struct{}{
@@ -136,6 +137,19 @@ type openAICodexPassiveSignalReporter struct {
 	wg        sync.WaitGroup
 }
 
+func isCodexPassiveSignalCompactPath(rawPath string) bool {
+	trimmed := strings.TrimRight(strings.TrimSpace(rawPath), "/")
+	if trimmed == "" {
+		return false
+	}
+	idx := strings.LastIndex(trimmed, "/responses")
+	if idx < 0 {
+		return false
+	}
+	suffix := trimmed[idx+len("/responses"):]
+	return suffix == "/compact" || strings.HasPrefix(suffix, "/compact/")
+}
+
 func newOpenAICodexPassiveSignalReporter(cfg config.GatewayOpenAICodexPassiveSignalConfig) *openAICodexPassiveSignalReporter {
 	endpointURL := strings.TrimSpace(cfg.EndpointURL)
 	if !cfg.Enabled || endpointURL == "" {
@@ -155,16 +169,25 @@ func newOpenAICodexPassiveSignalReporter(cfg config.GatewayOpenAICodexPassiveSig
 	if queueSize > maxCodexPassiveSignalQueueSize {
 		queueSize = maxCodexPassiveSignalQueueSize
 	}
+	transport := &http.Transport{
+		Proxy:               nil,
+		MaxIdleConns:        16,
+		MaxIdleConnsPerHost: 16,
+		IdleConnTimeout:     60 * time.Second,
+	}
 	r := &openAICodexPassiveSignalReporter{
 		endpointURL: endpointURL,
 		token:       strings.TrimSpace(cfg.Token),
 		client: &http.Client{
-			Timeout: time.Duration(timeoutSec) * time.Second,
+			Timeout:   time.Duration(timeoutSec) * time.Second,
+			Transport: transport,
 		},
 		queue: make(chan openAICodexPassiveSignalPayload, queueSize),
 	}
-	r.wg.Add(1)
-	go r.worker()
+	for i := 0; i < openAICodexPassiveSignalWorkers; i++ {
+		r.wg.Add(1)
+		go r.worker()
+	}
 	return r
 }
 
@@ -196,6 +219,11 @@ func (r *openAICodexPassiveSignalReporter) Close() {
 		close(r.queue)
 		r.mu.Unlock()
 		r.wg.Wait()
+		if r.client != nil {
+			if tr, ok := r.client.Transport.(*http.Transport); ok && tr != nil {
+				tr.CloseIdleConnections()
+			}
+		}
 	})
 }
 
@@ -241,9 +269,18 @@ func (s *OpenAIGatewayService) getCodexPassiveSignalReporter() *openAICodexPassi
 	if s == nil || s.cfg == nil {
 		return nil
 	}
-	s.openaiCodexPassiveSignalOnce.Do(func() {
-		s.openaiCodexPassiveSignal = newOpenAICodexPassiveSignalReporter(s.cfg.Gateway.OpenAICodexPassiveSignal)
-	})
+	passiveCfg := s.cfg.Gateway.OpenAICodexPassiveSignal
+	if !passiveCfg.Enabled || strings.TrimSpace(passiveCfg.EndpointURL) == "" {
+		return nil
+	}
+	s.openaiCodexPassiveSignalMu.Lock()
+	defer s.openaiCodexPassiveSignalMu.Unlock()
+	if s.openaiCodexPassiveSignalClosed {
+		return nil
+	}
+	if s.openaiCodexPassiveSignal == nil {
+		s.openaiCodexPassiveSignal = newOpenAICodexPassiveSignalReporter(passiveCfg)
+	}
 	return s.openaiCodexPassiveSignal
 }
 
@@ -251,8 +288,13 @@ func (s *OpenAIGatewayService) closeCodexPassiveSignalReporter() {
 	if s == nil {
 		return
 	}
-	if s.openaiCodexPassiveSignal != nil {
-		s.openaiCodexPassiveSignal.Close()
+	s.openaiCodexPassiveSignalMu.Lock()
+	s.openaiCodexPassiveSignalClosed = true
+	reporter := s.openaiCodexPassiveSignal
+	s.openaiCodexPassiveSignal = nil
+	s.openaiCodexPassiveSignalMu.Unlock()
+	if reporter != nil {
+		reporter.Close()
 	}
 }
 
@@ -273,6 +315,9 @@ func (s *OpenAIGatewayService) reportCodexPassiveSignal(
 		return
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return
+	}
+	if resp.Request != nil && resp.Request.URL != nil && isCodexPassiveSignalCompactPath(resp.Request.URL.Path) {
 		return
 	}
 	if !account.UsesOpenAICodexProtocol() || account.IsShadow() || account.ID <= 0 {

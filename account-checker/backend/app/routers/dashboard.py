@@ -662,16 +662,25 @@ async def batch_update_account_settings(
     if body.action == "probe" and body.account_ids:
         action_count = await state.scheduler.enqueue_batch_probe(account_ids=body.account_ids)
     elif body.action == "release":
-        for aid in body.account_ids:
-            await state.state_machine.manual_release(int(aid))
+        for raw_aid in body.account_ids:
+            aid_int = int(raw_aid)
+            async with state.scheduler.get_account_state_lock(aid_int):
+                state.state_machine.bump_state_epoch(aid_int)
+                await state.state_machine.manual_release(aid_int)
             action_count += 1
     elif body.action == "quarantine":
-        for aid in body.account_ids:
-            await state.state_machine.manual_quarantine(int(aid))
+        for raw_aid in body.account_ids:
+            aid_int = int(raw_aid)
+            async with state.scheduler.get_account_state_lock(aid_int):
+                state.state_machine.bump_state_epoch(aid_int)
+                await state.state_machine.manual_quarantine(aid_int)
             action_count += 1
     elif body.action == "minor_degrade":
-        for aid in body.account_ids:
-            await state.state_machine.manual_minor_degrade(int(aid))
+        for raw_aid in body.account_ids:
+            aid_int = int(raw_aid)
+            async with state.scheduler.get_account_state_lock(aid_int):
+                state.state_machine.bump_state_epoch(aid_int)
+                await state.state_machine.manual_minor_degrade(aid_int)
             action_count += 1
 
     return {"ok": True, "updated": updated, "action_count": action_count}
@@ -813,11 +822,13 @@ async def manual_quarantine_account(
     _admin: AdminPrincipal = Depends(require_admin),
     state: AppState = Depends(get_app_state),
 ) -> dict[str, Any]:
-    updated = await state.state_machine.manual_quarantine(
-        account_id,
-        reason=body.reason,
-        cooldown_days=body.cooldown_days,
-    )
+    async with state.scheduler.get_account_state_lock(account_id):
+        state.state_machine.bump_state_epoch(account_id)
+        updated = await state.state_machine.manual_quarantine(
+            account_id,
+            reason=body.reason,
+            cooldown_days=body.cooldown_days,
+        )
     return {"ok": True, "state": updated}
 
 
@@ -828,11 +839,13 @@ async def manual_minor_degrade_account(
     _admin: AdminPrincipal = Depends(require_admin),
     state: AppState = Depends(get_app_state),
 ) -> dict[str, Any]:
-    updated = await state.state_machine.manual_minor_degrade(
-        account_id,
-        reason=body.reason,
-        retest_wait_min=body.retest_wait_min,
-    )
+    async with state.scheduler.get_account_state_lock(account_id):
+        state.state_machine.bump_state_epoch(account_id)
+        updated = await state.state_machine.manual_minor_degrade(
+            account_id,
+            reason=body.reason,
+            retest_wait_min=body.retest_wait_min,
+        )
     return {"ok": True, "state": updated}
 
 
@@ -843,11 +856,13 @@ async def manual_release_account(
     _admin: AdminPrincipal = Depends(require_admin),
     state: AppState = Depends(get_app_state),
 ) -> dict[str, Any]:
-    updated = await state.state_machine.manual_release(
-        account_id,
-        restore_groups=body.restore_groups,
-        enable_schedulable=body.enable_schedulable,
-    )
+    async with state.scheduler.get_account_state_lock(account_id):
+        state.state_machine.bump_state_epoch(account_id)
+        updated = await state.state_machine.manual_release(
+            account_id,
+            restore_groups=body.restore_groups,
+            enable_schedulable=body.enable_schedulable,
+        )
     return {"ok": True, "state": updated}
 
 

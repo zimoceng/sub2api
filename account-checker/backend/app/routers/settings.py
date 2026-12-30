@@ -16,6 +16,26 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api", tags=["settings"])
 
 
+def _mask_secret_token(token: Any) -> str:
+    raw = str(token or "").strip()
+    if not raw:
+        return ""
+    if len(raw) <= 8:
+        return "********"
+    return f"{raw[:4]}****{raw[-4:]}"
+
+
+def _sanitize_settings_response(settings: dict[str, Any]) -> dict[str, Any]:
+    """Mask sensitive tokens (such as passive_degraded.ingest_token) in API responses."""
+    sanitized = copy.deepcopy(settings)
+    pd = sanitized.get("passive_degraded")
+    if isinstance(pd, dict):
+        raw_token = str(pd.get("ingest_token") or "").strip()
+        pd["has_ingest_token"] = bool(raw_token)
+        pd["ingest_token"] = _mask_secret_token(raw_token)
+    return sanitized
+
+
 @router.get("/settings")
 async def get_settings(
     _admin: AdminPrincipal = Depends(require_admin),
@@ -42,7 +62,7 @@ async def get_settings(
         live_groups = await state.sub2api.list_all_groups()
     except Exception as exc:
         logger.debug("GET /api/settings skipped live group merge: %s", exc)
-        return settings
+        return _sanitize_settings_response(settings)
 
     merged_policies: list[dict[str, Any]] = []
     by_gid: dict[int, dict[str, Any]] = {}
@@ -85,7 +105,7 @@ async def get_settings(
     new_entries.sort(key=lambda item: item["group_id"])
     merged_policies.extend(new_entries)
     settings["channel_policies"] = merged_policies
-    return settings
+    return _sanitize_settings_response(settings)
 
 
 @router.put("/settings")
@@ -95,6 +115,15 @@ async def put_settings(
     state: AppState = Depends(get_app_state),
 ) -> dict[str, Any]:
     payload = body.model_dump(exclude_none=True)
+    pd_incoming = payload.get("passive_degraded")
+    if isinstance(pd_incoming, dict) and "ingest_token" in pd_incoming:
+        current_settings = await state.db.get_all_settings()
+        existing_token = str((current_settings.get("passive_degraded") or {}).get("ingest_token") or "").strip()
+        incoming_token = str(pd_incoming.get("ingest_token") or "").strip()
+        if existing_token and incoming_token == _mask_secret_token(existing_token):
+            # Caller echoed back the masked token unchanged -> preserve stored plaintext token!
+            pd_incoming.pop("ingest_token", None)
+
     updated = await state.db.update_settings(payload)
     await state.scheduler.reschedule_all()
     await state.db.add_log(
@@ -103,7 +132,7 @@ async def put_settings(
         f"更新插件配置项: {', '.join(sorted(payload.keys())) or 'none'}",
         details={"keys": list(payload.keys())},
     )
-    return updated
+    return _sanitize_settings_response(updated)
 
 
 @router.post("/settings/admin-key")

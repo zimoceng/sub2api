@@ -16,6 +16,8 @@ services:
       - CHECKER_DATA_DIR=/app/data
       - CHECKER_PUBLIC_BASE_PATH=${CHECKER_PUBLIC_BASE_PATH:-/ext/account-checker}
       - CHECKER_LOG_LEVEL=${CHECKER_LOG_LEVEL:-INFO}
+      - CODEX_TLS_BRIDGE_URL=${CODEX_TLS_BRIDGE_URL:-}
+      - CODEX_TLS_BRIDGE_AUTH=${CODEX_TLS_BRIDGE_AUTH:-}
     volumes:
       - ./data:/app/data
     networks:

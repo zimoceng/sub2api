@@ -221,22 +221,28 @@ async def ingest_codex_passive_signal(
             "probe_triggered": False,
         }
 
-    account_lock = state.scheduler.get_account_lock(body.account_id)
-    async with account_lock:
+    state_lock = state.scheduler.get_account_state_lock(body.account_id)
+    async with state_lock:
         result = await state.state_machine.record_passive_signal(
             account_id=body.account_id,
             observation=observation,
             source=body.source,
             request_id=body.request_id,
             allow_trigger_probe=True,
-            allow_quarantine=True,
+            allow_quarantine=False,
+            skip_remote_fetch=True,
         )
 
-        probe_triggered = False
-        if result.get("should_trigger_probe"):
-            probe_triggered = await state.scheduler.trigger_passive_confirmation_probe(body.account_id)
-            if not probe_triggered:
-                result["action_taken"] = "probe_skipped"
+    probe_triggered = False
+    if result.get("should_trigger_probe"):
+        probe_triggered = await state.scheduler.trigger_passive_confirmation_probe(body.account_id)
+        if not probe_triggered:
+            result["action_taken"] = "probe_skipped"
+    elif result.get("should_quarantine"):
+        state.scheduler.trigger_passive_quarantine(
+            body.account_id,
+            reason=str(result.get("quarantine_reason") or "被动降智命中"),
+        )
 
     return {
         "ok": True,

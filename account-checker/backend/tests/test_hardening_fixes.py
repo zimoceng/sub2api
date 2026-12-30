@@ -707,7 +707,7 @@ async def test_release_quarantine_live_proxy_health_precheck_original_fallback_r
     fake = FakeSub2APIClient()
     fake.proxies.extend(
         [
-            {"id": 27, "name": "优-复出27-坏", "protocol": "http", "host": "9.249.19.88", "port": 7022, "status": "active"},
+            {"id": 27, "name": "优-复出27-测试", "protocol": "http", "host": "198.51.100.27", "port": 1080, "status": "active"},
             {"id": 28, "name": "优-复出28-好", "protocol": "http", "host": "10.0.0.28", "port": 8080, "status": "active"},
         ]
     )

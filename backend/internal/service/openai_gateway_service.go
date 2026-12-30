@@ -1303,8 +1303,9 @@ type OpenAIGatewayService struct {
 	openaiHandoffWG          sync.WaitGroup
 	openaiHandoffUpstreamURL string // 测试注入专用；为空时固定走 chatgptCodexURL
 
-	openaiCodexPassiveSignalOnce sync.Once
-	openaiCodexPassiveSignal     *openAICodexPassiveSignalReporter
+	openaiCodexPassiveSignalMu     sync.Mutex
+	openaiCodexPassiveSignalClosed bool
+	openaiCodexPassiveSignal       *openAICodexPassiveSignalReporter
 }
 
 // NewOpenAIGatewayService creates a new OpenAIGatewayService

@@ -507,6 +507,7 @@ class KeepaliveTurnResult:
     latency_ms: int = 0
     error_detail: str = ""
     session_id: str = ""
+    turn_state: str = ""
     passive_signal: Optional[dict[str, Any]] = None
     created_at: str = ""
 
@@ -523,6 +524,7 @@ class KeepaliveTurnResult:
             "latency_ms": self.latency_ms,
             "error_detail": self.error_detail,
             "session_id": self.session_id,
+            "turn_state": self.turn_state,
             "passive_signal": self.passive_signal,
             "created_at": self.created_at,
         }

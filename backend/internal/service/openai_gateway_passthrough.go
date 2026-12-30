@@ -552,22 +552,24 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		notifyOpenAIAutoReset(*account.ParentAccountID)
 	}
 	s.maybeTriggerOpenAIHandoffCheckpointWithHeaders(ctx, account, resp.Header, body, handoffCompactionRaw, handoffModel, token)
-	passiveModel := upstreamPassthroughModel
-	if passiveModel == "" {
-		passiveModel = handoffModel
+	if !isOpenAIResponsesCompactPath(c) {
+		passiveModel := upstreamPassthroughModel
+		if passiveModel == "" {
+			passiveModel = handoffModel
+		}
+		if passiveModel == "" {
+			passiveModel = reqModel
+		}
+		s.reportCodexPassiveSignal(
+			account,
+			resp,
+			body,
+			passiveModel,
+			observedUpstreamResponseModel(c),
+			observedUpstreamResponseTopP(c),
+			"http",
+		)
 	}
-	if passiveModel == "" {
-		passiveModel = reqModel
-	}
-	s.reportCodexPassiveSignal(
-		account,
-		resp,
-		body,
-		passiveModel,
-		observedUpstreamResponseModel(c),
-		observedUpstreamResponseTopP(c),
-		"http",
-	)
 
 	if usage == nil {
 		usage = &OpenAIUsage{}

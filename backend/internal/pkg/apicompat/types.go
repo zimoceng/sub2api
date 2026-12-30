@@ -510,6 +510,7 @@ type ResponsesResponse struct {
 	Output      []ResponsesOutput `json:"output"`
 	Usage       *ResponsesUsage   `json:"usage,omitempty"`
 	ServiceTier string            `json:"service_tier,omitempty"` // upstream tier, echoed back verbatim
+	TopP        *float64          `json:"top_p,omitempty"`        // upstream response.top_p for passive Codex degradation observation
 
 	// incomplete_details is present when status="incomplete"
 	IncompleteDetails *ResponsesIncompleteDetails `json:"incomplete_details,omitempty"`
