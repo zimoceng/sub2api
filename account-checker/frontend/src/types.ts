@@ -221,6 +221,7 @@ export interface AccountCheckerInfo {
   pro_baseline_at: string | null
   pro_tier_override: ProTierOverride
   pro_tier_changed_at: string | null
+  pro_tier_changed_tier?: ProTier | null
   original_proxy_id: number | null
   isolation_proxy_applied: boolean
   quota_guard_paused: boolean

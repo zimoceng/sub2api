@@ -120,6 +120,8 @@ def _account_snapshot_changed(cached: Any, fresh: dict[str, Any]) -> bool:
     for k in _SNAPSHOT_KEYS:
         if cached.get(k) != fresh.get(k):
             return True
+    if extract_account_plan_type(cached) != extract_account_plan_type(fresh):
+        return True
     return False
 
 
@@ -230,40 +232,79 @@ async def get_dashboard(
         aid = int(acc["id"])
         account_ids.append(aid)
         if aid not in existing_states:
-            existing_states[aid] = await state.db.ensure_account_state(aid, cached_account=acc)
+            existing_states[aid] = await state.db.ensure_account_state(
+                aid,
+                cached_account=acc if sub2api_connected else None,
+            )
         st_cur = existing_states[aid]
-        state_patch: dict[str, Any] = {}
-        if sub2api_connected and _account_snapshot_changed(st_cur.get("cached_account"), acc):
-            state_patch["cached_account"] = acc
+        if not sub2api_connected:
+            # Disconnected fallback uses cached_account: never mutate cached snapshot or pro_tier_* state
+            continue
 
+        snapshot_changed = _account_snapshot_changed(st_cur.get("cached_account"), acc)
         auto_tier = detect_account_auto_tier(acc)
         prev_detected = st_cur.get("pro_detected_tier")
-        auto_transition_meta: Optional[tuple[str, str, str]] = None
-        if prev_detected is None:
-            state_patch["pro_detected_tier"] = auto_tier
-        elif prev_detected != auto_tier:
-            state_patch["pro_detected_tier"] = auto_tier
-            transition = _AUTO_UPGRADE_TRANSITIONS.get((prev_detected, auto_tier))
-            if transition is not None:
-                already_tracked_for_target = bool(
-                    st_cur.get("pro_tier_changed_at")
-                    and (
-                        st_cur.get("pro_tier_override") == auto_tier
-                        or prev_detected == "plus"
-                    )
-                )
-                if not already_tracked_for_target:
-                    state_patch["pro_tier_changed_at"] = synced_at
-                    auto_transition_meta = transition
-            elif (
-                auto_tier == "plus"
-                and not st_cur.get("pro_tier_override")
-                and st_cur.get("pro_tier_changed_at") is not None
-            ):
-                state_patch["pro_tier_changed_at"] = None
+        tier_needs_check = (prev_detected is None) or (prev_detected != auto_tier)
 
-        if state_patch:
-            existing_states[aid] = await state.db.update_account_state(aid, **state_patch)
+        if not snapshot_changed and not tier_needs_check:
+            # Steady state: zero locking and zero DB writes
+            continue
+
+        if tier_needs_check:
+            auto_transition_meta: Optional[tuple[str, str, str]] = None
+            log_from_tier: Optional[str] = None
+            async with state.scheduler.get_account_state_lock(aid):
+                latest_state = await state.db.get_account_state(aid)
+                if latest_state is None:
+                    latest_state = await state.db.ensure_account_state(aid, cached_account=acc)
+                st_cur = latest_state
+                state_patch: dict[str, Any] = {}
+                if _account_snapshot_changed(st_cur.get("cached_account"), acc):
+                    state_patch["cached_account"] = acc
+
+                cur_detected = st_cur.get("pro_detected_tier")
+                if cur_detected is None:
+                    state_patch["pro_detected_tier"] = auto_tier
+                elif cur_detected != auto_tier:
+                    state_patch["pro_detected_tier"] = auto_tier
+                    prev_snapshot = st_cur.get("cached_account")
+                    rule_backfill_only = (
+                        isinstance(prev_snapshot, dict)
+                        and detect_account_auto_tier(prev_snapshot) == auto_tier
+                    )
+                    if not rule_backfill_only:
+                        transition = _AUTO_UPGRADE_TRANSITIONS.get((cur_detected, auto_tier))
+                        if transition is not None:
+                            existing_changed_at = st_cur.get("pro_tier_changed_at")
+                            existing_override = st_cur.get("pro_tier_override")
+                            existing_changed_tier = st_cur.get("pro_tier_changed_tier")
+                            existing_owner_tier = existing_changed_tier or (
+                                existing_override or cur_detected
+                            )
+                            already_tracked_for_target = bool(
+                                existing_changed_at
+                                and existing_override == auto_tier
+                                and existing_owner_tier == auto_tier
+                            )
+                            if already_tracked_for_target:
+                                if existing_changed_tier is None:
+                                    state_patch["pro_tier_changed_tier"] = auto_tier
+                            else:
+                                state_patch["pro_tier_changed_at"] = synced_at
+                                state_patch["pro_tier_changed_tier"] = auto_tier
+                                auto_transition_meta = transition
+                                log_from_tier = cur_detected
+                        elif not st_cur.get("pro_tier_override") and (
+                            st_cur.get("pro_tier_changed_at") is not None
+                            or st_cur.get("pro_tier_changed_tier") is not None
+                        ):
+                            state_patch["pro_tier_changed_at"] = None
+                            state_patch["pro_tier_changed_tier"] = None
+
+                if state_patch:
+                    st_cur = await state.db.update_account_state(aid, **state_patch)
+                existing_states[aid] = st_cur
+
             if auto_transition_meta is not None:
                 from_label, to_label, next_target_label = auto_transition_meta
                 await state.db.add_log(
@@ -273,11 +314,14 @@ async def get_dashboard(
                     account_id=aid,
                     account_name=str(acc.get("name") or f"#{aid}"),
                     details={
-                        "from_tier": prev_detected,
+                        "from_tier": log_from_tier,
                         "to_tier": auto_tier,
                         "pro_tier_changed_at": synced_at,
+                        "pro_tier_changed_tier": auto_tier,
                     },
                 )
+        elif snapshot_changed:
+            existing_states[aid] = await state.db.update_account_state(aid, cached_account=acc)
 
     # Batch usage & today stats
     usage_map: dict[int, dict[str, Any]] = {}
@@ -444,6 +488,7 @@ async def get_dashboard(
             probe_signals=probe_signals_by_acc.get(aid),
             ops_502=ops_502_map.get(aid),
             settings=settings,
+            pro_tier_changed_tier=st.get("pro_tier_changed_tier"),
         )
         pu_status = pro_upgrade_info.get("status")
         pu_current_tier = pro_upgrade_info.get("current_tier")
@@ -493,6 +538,7 @@ async def get_dashboard(
                 "pro_baseline_at": st.get("pro_baseline_at"),
                 "pro_tier_override": st.get("pro_tier_override"),
                 "pro_tier_changed_at": st.get("pro_tier_changed_at"),
+                "pro_tier_changed_tier": st.get("pro_tier_changed_tier"),
                 "original_proxy_id": st.get("original_proxy_id"),
                 "isolation_proxy_applied": bool(st.get("isolation_proxy_applied")),
                 "quota_guard_paused": bool(st.get("quota_guard_paused")),
@@ -927,55 +973,69 @@ async def update_account_settings(
     _admin: AdminPrincipal = Depends(require_admin),
     state: AppState = Depends(get_app_state),
 ) -> dict[str, Any]:
-    existing_state = await state.db.get_account_state(account_id) or {}
-    patch: dict[str, Any] = {}
-    if "mode" in body.model_fields_set:
-        patch["mode"] = body.mode
-    if "strategy_id" in body.model_fields_set:
-        patch["strategy_id"] = body.strategy_id or None
-    if "custom_model" in body.model_fields_set:
-        patch["custom_model"] = (body.custom_model or "").strip() or None
-    if "notes_override" in body.model_fields_set:
-        patch["notes_override"] = body.notes_override
-    if "pro_baseline_at" in body.model_fields_set:
+    validated_baseline: Optional[str] = None
+    has_baseline_field = "pro_baseline_at" in body.model_fields_set
+    if has_baseline_field:
         try:
-            patch["pro_baseline_at"] = normalize_pro_baseline_input(body.pro_baseline_at)
+            validated_baseline = normalize_pro_baseline_input(body.pro_baseline_at)
         except ValueError as exc:
             raise HTTPException(
                 status_code=422,
                 detail=str(exc),
             ) from exc
-    if "pro_tier_override" in body.model_fields_set:
+
+    validated_override: Optional[str] = None
+    has_override_field = "pro_tier_override" in body.model_fields_set
+    if has_override_field:
         try:
-            new_override = normalize_pro_tier_override(body.pro_tier_override)
+            validated_override = normalize_pro_tier_override(body.pro_tier_override)
         except ValueError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=str(exc),
             ) from exc
-        patch["pro_tier_override"] = new_override
-        prev_override = existing_state.get("pro_tier_override")
-        prev_effective_tier = prev_override or existing_state.get("pro_detected_tier")
-        effective_baseline = (
-            patch["pro_baseline_at"]
-            if "pro_baseline_at" in patch
-            else existing_state.get("pro_baseline_at")
-        )
-        if new_override in ("pro100", "pro200") and prev_effective_tier != new_override and not effective_baseline:
-            patch["pro_tier_changed_at"] = utc_now_iso()
-        elif (
-            new_override in (None, "plus")
-            and existing_state.get("pro_detected_tier") not in ("pro100", "pro200")
-            and existing_state.get("pro_tier_changed_at") is not None
-        ):
-            patch["pro_tier_changed_at"] = None
-    if not patch:
-        patch = {
-            "mode": body.mode,
-            "strategy_id": body.strategy_id or None,
-        }
 
     async with state.scheduler.get_account_state_lock(account_id):
+        existing_state = await state.db.get_account_state(account_id) or {}
+        patch: dict[str, Any] = {}
+        if "mode" in body.model_fields_set:
+            patch["mode"] = body.mode
+        if "strategy_id" in body.model_fields_set:
+            patch["strategy_id"] = body.strategy_id or None
+        if "custom_model" in body.model_fields_set:
+            patch["custom_model"] = (body.custom_model or "").strip() or None
+        if "notes_override" in body.model_fields_set:
+            patch["notes_override"] = body.notes_override
+        if has_baseline_field:
+            patch["pro_baseline_at"] = validated_baseline
+        if has_override_field:
+            new_override = validated_override
+            patch["pro_tier_override"] = new_override
+            prev_override = existing_state.get("pro_tier_override")
+            detected_tier = existing_state.get("pro_detected_tier")
+            if detected_tier is None and isinstance(existing_state.get("cached_account"), dict):
+                detected_tier = detect_account_auto_tier(existing_state["cached_account"])
+            prev_effective_tier = prev_override or detected_tier
+            if new_override in ("pro100", "pro200"):
+                if prev_effective_tier != new_override:
+                    patch["pro_tier_changed_at"] = utc_now_iso()
+                    patch["pro_tier_changed_tier"] = new_override
+            elif new_override in ("plus", "pro500"):
+                patch["pro_tier_changed_at"] = None
+                patch["pro_tier_changed_tier"] = None
+            else:
+                owner_tier = existing_state.get("pro_tier_changed_tier") or (
+                    prev_override if prev_override in ("pro100", "pro200") else detected_tier
+                )
+                if detected_tier not in ("pro100", "pro200") or owner_tier != detected_tier:
+                    patch["pro_tier_changed_at"] = None
+                    patch["pro_tier_changed_tier"] = None
+        if not patch:
+            patch = {
+                "mode": body.mode,
+                "strategy_id": body.strategy_id or None,
+            }
+
         updated = await state.db.update_account_state(account_id, **patch)
     log_parts: list[str] = []
     if "mode" in patch:

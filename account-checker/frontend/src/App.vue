@@ -603,6 +603,24 @@ function healthStatusHeadline(acc: DashboardAccount): string {
   return getHealthMeta(acc.checker.health_state).label
 }
 
+function displayPlanType(acc: DashboardAccount): string {
+  const pu = acc.pro_upgrade
+  if (pu?.tier_source === 'override' && pu.current_tier && pu.current_tier !== 'other') {
+    return pu.current_tier
+  }
+  return acc.plan_type || ''
+}
+
+function planBadgeTitle(acc: DashboardAccount): string | undefined {
+  const pu = acc.pro_upgrade
+  if (pu?.tier_source !== 'override' || !pu.current_tier || pu.current_tier === 'other') {
+    return undefined
+  }
+  const overrideLabel = formatPlanBadge(pu.current_tier)
+  const rawPlan = acc.plan_type ? formatPlanBadge(acc.plan_type) : ''
+  return rawPlan ? `手动校准为 ${overrideLabel}（原套餐：${rawPlan}）` : `手动校准为 ${overrideLabel}`
+}
+
 function handleKeydown(e: KeyboardEvent) {
   if (e.key === 'Escape') {
     if (accountSettingOpen.value) accountSettingOpen.value = false
@@ -1264,15 +1282,19 @@ const legendItems: { status: keyof typeof STATUS_COLORS; label: string }[] = [
                       {{ formatAccountType(acc.type) }}
                     </span>
                     <div
-                      v-if="acc.plan_type || acc.subscription_expires_at"
+                      v-if="displayPlanType(acc) || acc.subscription_expires_at"
                       class="flex items-center gap-1 flex-wrap"
                     >
                       <span
-                        v-if="acc.plan_type"
+                        v-if="displayPlanType(acc)"
                         class="rounded px-1.5 py-0.5 text-[10px] font-semibold leading-none"
-                        :class="getPlanBadgeClass(acc.plan_type)"
+                        :class="[
+                          getPlanBadgeClass(displayPlanType(acc)),
+                          planBadgeTitle(acc) ? 'cursor-help' : ''
+                        ]"
+                        :title="planBadgeTitle(acc)"
                       >
-                        {{ formatPlanBadge(acc.plan_type) }}
+                        {{ formatPlanBadge(displayPlanType(acc)) }}
                       </span>
                       <span
                         v-if="formatExpiryCountdown(acc.subscription_expires_at, nowMs)"

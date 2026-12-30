@@ -8,15 +8,45 @@ from urllib.parse import quote, urlsplit, urlunsplit
 from zoneinfo import ZoneInfo
 
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+
+PRO500_PLAN_TYPES = frozenset(
+    {"promax", "pro500", "pro_500", "pro-500", "pro_max", "pro-max", "pro20x", "pro_20x", "pro-20x"}
+)
+PRO200_PLAN_TYPES = frozenset(
+    {"pro", "pro200", "pro_200", "pro-200", "pro5x", "pro_5x", "pro-5x"}
+)
+PRO100_PLAN_TYPES = frozenset(
+    {"prolite", "pro_lite", "pro-lite", "pro100", "pro_100", "pro-100"}
+)
+NON_PERSONAL_PLAN_TYPES = frozenset({"team", "enterprise", "business", "edu"})
+
+# Explicit tier/plan tokens allow non-alphanumeric boundaries (e.g. plus_pro200, acc_pro_100_02, 中文pro100测试);
+# bare "pro" strictly rejects underscore-joined identifiers (e.g. pro_user, team_pro).
 PLAN_RE = re.compile(
     r"(?<![A-Za-z0-9])("
-    r"promax|pro_max|pro-max|pro500|pro_500|pro-500|pro_20x|pro-20x|pro20x"
-    r"|pro200|pro_200|pro-200|pro_5x|pro-5x|pro5x"
-    r"|prolite|pro_lite|pro-lite|pro100|pro_100|pro-100"
-    r"|enterprise|business|team|pro|plus|free|max|ultra"
-    r")(?![A-Za-z0-9])",
+    r"pro[-_]?500|pro[-_]?max|pro[-_]?20x"
+    r"|pro[-_]?200|pro[-_]?5x"
+    r"|pro[-_]?100|pro[-_]?lite"
+    r"|enterprise|business|team|edu|plus|free|max|ultra"
+    r")(?![A-Za-z0-9])"
+    r"|(?<![A-Za-z0-9_])(pro)(?![A-Za-z0-9_])",
     re.IGNORECASE,
 )
+
+_PLAN_TOKEN_PRIORITY: dict[str, int] = {
+    "pro500": 70,
+    "pro200": 65,
+    "pro": 60,
+    "pro100": 50,
+    "enterprise": 40,
+    "business": 40,
+    "team": 40,
+    "edu": 40,
+    "plus": 30,
+    "free": 20,
+    "max": 15,
+    "ultra": 15,
+}
 LEGACY_NOTE_PREFIXES = ("[降智恢复]", "[恢复]")
 
 
@@ -216,28 +246,22 @@ def extract_account_email(account: dict[str, Any]) -> str:
     return m.group(0) if m else ""
 
 
-def _normalize_plan_type(value: str) -> str:
+def normalize_plan_type(value: str) -> str:
     cleaned = value.strip().lower()
-    if cleaned in (
-        "promax",
-        "pro_max",
-        "pro-max",
-        "pro500",
-        "pro_500",
-        "pro-500",
-        "pro20x",
-        "pro_20x",
-        "pro-20x",
-    ):
+    if cleaned in PRO500_PLAN_TYPES:
         return "pro500"
-    if cleaned in ("pro200", "pro_200", "pro-200", "pro5x", "pro_5x", "pro-5x"):
+    if cleaned in PRO200_PLAN_TYPES and cleaned != "pro":
         return "pro200"
-    if cleaned in ("prolite", "pro_lite", "pro-lite", "pro100", "pro_100", "pro-100"):
+    if cleaned in PRO100_PLAN_TYPES:
         return "pro100"
     return cleaned
 
 
-def extract_account_plan_type(account: dict[str, Any]) -> str:
+_normalize_plan_type = normalize_plan_type
+
+
+def extract_explicit_account_plan_type(account: dict[str, Any]) -> str:
+    """Extract explicit subscription plan field using unified authoritative priority."""
     extra = account.get("extra") if isinstance(account.get("extra"), dict) else {}
     creds = account.get("credentials") if isinstance(account.get("credentials"), dict) else {}
     for candidate in (
@@ -245,17 +269,50 @@ def extract_account_plan_type(account: dict[str, Any]) -> str:
         extra.get("plan_type"),
         extra.get("subscription_plan"),
         extra.get("plan"),
-        creds.get("plan_type"),
         account.get("chatgpt_plan_type"),
         account.get("plan_type"),
         account.get("subscription_plan"),
         account.get("plan"),
+        creds.get("chatgpt_plan_type"),
+        creds.get("plan_type"),
     ):
         if candidate and isinstance(candidate, str) and candidate.strip():
-            return _normalize_plan_type(candidate)
-    name = EMAIL_RE.sub(" ", str(account.get("name") or ""))
-    m = PLAN_RE.search(name)
-    return _normalize_plan_type(m.group(1)) if m else ""
+            return candidate.strip().lower()
+    return ""
+
+
+def extract_plan_type_from_name(account_name: Any) -> str:
+    """Heuristically extract normalized plan token from account name after stripping emails.
+
+    Priority: pro500 > pro200 > pro100 > (team/enterprise/business/edu) > plus > free (> max/ultra).
+    Bare 'pro' is suppressed when a non-personal org plan token (team/enterprise/business/edu) is present.
+    """
+    text = str(account_name or "").strip()
+    if not text:
+        return ""
+    sanitized = EMAIL_RE.sub(" ", text)
+    matched: list[tuple[str, bool]] = []
+    for m in PLAN_RE.finditer(sanitized):
+        if m.group(1) is not None:
+            matched.append((normalize_plan_type(m.group(1)), False))
+        elif m.group(2) is not None:
+            matched.append(("pro", True))
+    if not matched:
+        return ""
+    has_non_personal = any(tok in NON_PERSONAL_PLAN_TYPES for tok, _ in matched)
+    if has_non_personal:
+        matched = [(tok, is_bare) for tok, is_bare in matched if not is_bare]
+        if not matched:
+            return ""
+    best_tok, _ = max(matched, key=lambda item: _PLAN_TOKEN_PRIORITY.get(item[0], 0))
+    return best_tok
+
+
+def extract_account_plan_type(account: dict[str, Any]) -> str:
+    explicit = extract_explicit_account_plan_type(account)
+    if explicit:
+        return normalize_plan_type(explicit)
+    return extract_plan_type_from_name(account.get("name"))
 
 
 def extract_subscription_expires_at(account: dict[str, Any]) -> Optional[str]:

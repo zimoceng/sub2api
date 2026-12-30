@@ -5,6 +5,13 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
+from .utils import (
+    PRO100_PLAN_TYPES,
+    PRO200_PLAN_TYPES,
+    PRO500_PLAN_TYPES,
+    extract_account_plan_type,
+)
+
 try:
     HKT_TZ: timezone | ZoneInfo = ZoneInfo("Asia/Hong_Kong")
 except Exception:
@@ -17,26 +24,10 @@ _ISO_DATETIME_RE = re.compile(
 )
 
 _BLOCKED_HEALTH_STATES = frozenset({"quarantined", "minor_degraded", "degraded", "manual_hold"})
-_PRO500_PLAN_TYPES = frozenset(
-    {"promax", "pro500", "pro_500", "pro-500", "pro_max", "pro-max", "pro20x", "pro_20x", "pro-20x"}
-)
-_PRO200_PLAN_TYPES = frozenset(
-    {"pro", "pro200", "pro_200", "pro-200", "pro5x", "pro_5x", "pro-5x"}
-)
-_PRO100_PLAN_TYPES = frozenset(
-    {"prolite", "pro_lite", "pro-lite", "pro100", "pro_100", "pro-100"}
-)
+_PRO500_PLAN_TYPES = PRO500_PLAN_TYPES
+_PRO200_PLAN_TYPES = PRO200_PLAN_TYPES
+_PRO100_PLAN_TYPES = PRO100_PLAN_TYPES
 VALID_PRO_TIERS = frozenset({"plus", "pro100", "pro200", "pro500"})
-_EMAIL_IN_NAME_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
-_PRO_NAME_TOKEN_RE = re.compile(
-    r"(?<![A-Za-z0-9])("
-    r"pro[-_]?500|pro[-_]?max|pro[-_]?20x"
-    r"|pro[-_]?200|pro[-_]?5x"
-    r"|pro[-_]?100|pro[-_]?lite"
-    r"|pro"
-    r")(?![A-Za-z0-9])",
-    re.IGNORECASE,
-)
 _RESET_REASON_PRIORITY = {
     "降智": 4,
     "探测 502": 3,
@@ -122,58 +113,19 @@ def normalize_pro_tier_override(raw: Optional[str]) -> Optional[str]:
     )
 
 
-def _extract_explicit_plan_type(account: dict[str, Any]) -> str:
-    extra = account.get("extra") if isinstance(account.get("extra"), dict) else {}
-    creds = account.get("credentials") if isinstance(account.get("credentials"), dict) else {}
-    for candidate in (
-        extra.get("plan_type"),
-        extra.get("chatgpt_plan_type"),
-        extra.get("subscription_plan"),
-        extra.get("plan"),
-        creds.get("plan_type"),
-        account.get("chatgpt_plan_type"),
-        account.get("plan_type"),
-    ):
-        if candidate and isinstance(candidate, str) and candidate.strip():
-            return candidate.strip().lower()
-    return ""
-
-
-def _detect_tier_from_account_name(account_name: Any) -> Optional[str]:
-    text = str(account_name or "").strip()
-    if not text:
-        return None
-    sanitized = _EMAIL_IN_NAME_RE.sub(" ", text)
-    tokens = {m.group(1).lower() for m in _PRO_NAME_TOKEN_RE.finditer(sanitized)}
-    if not tokens:
-        return None
-    if any(tok in _PRO500_PLAN_TYPES for tok in tokens):
-        return "pro500"
-    if any(tok in _PRO200_PLAN_TYPES for tok in tokens):
-        return "pro200"
-    if any(tok in _PRO100_PLAN_TYPES for tok in tokens):
-        return "pro100"
-    return None
-
-
 def detect_account_auto_tier(account: dict[str, Any]) -> str:
     """Auto-detect account subscription tier (pro500 -> pro200 -> pro100 -> plus)."""
     platform = str(account.get("platform") or "").strip().lower()
     acc_type = str(account.get("type") or "").strip().lower()
     if platform != "openai" or acc_type != "oauth":
         return "other"
-    plan_type = _extract_explicit_plan_type(account)
-    if plan_type:
-        if plan_type in _PRO500_PLAN_TYPES:
-            return "pro500"
-        if plan_type in _PRO200_PLAN_TYPES:
-            return "pro200"
-        if plan_type in _PRO100_PLAN_TYPES:
-            return "pro100"
-        return "plus"
-    name_tier = _detect_tier_from_account_name(account.get("name"))
-    if name_tier is not None:
-        return name_tier
+    plan_type = extract_account_plan_type(account)
+    if plan_type in _PRO500_PLAN_TYPES:
+        return "pro500"
+    if plan_type in _PRO200_PLAN_TYPES:
+        return "pro200"
+    if plan_type in _PRO100_PLAN_TYPES:
+        return "pro100"
     return "plus"
 
 
@@ -201,6 +153,7 @@ def compute_pro_upgrade_status(
     ops_502: Optional[dict[str, Any]],
     settings: dict[str, Any],
     now: Optional[datetime] = None,
+    pro_tier_changed_tier: Optional[str] = None,
 ) -> dict[str, Any]:
     """Compute staged Pro upgrade eligibility (Plus / Pro100 -> Pro200 -> Pro500) for a single account."""
     st = state if isinstance(state, dict) else {}
@@ -315,9 +268,20 @@ def compute_pro_upgrade_status(
     custom_baseline_raw = st.get("pro_baseline_at")
     baseline_hkt = parse_hkt_datetime(custom_baseline_raw, tz=tz)
     is_custom_baseline = baseline_hkt is not None
-    # Priority 2 (Pro100 & Pro200): Recorded tier transition timestamp
+    # Priority 2 (Pro100 & Pro200): Recorded tier transition timestamp (only if unowned/legacy or owned by current_tier)
+    raw_changed_tier = (
+        pro_tier_changed_tier
+        if pro_tier_changed_tier is not None
+        else st.get("pro_tier_changed_tier")
+    )
+    changed_tier_owner = (
+        raw_changed_tier.strip().lower()
+        if isinstance(raw_changed_tier, str) and raw_changed_tier.strip()
+        else None
+    )
     if baseline_hkt is None and current_tier in ("pro100", "pro200"):
-        baseline_hkt = parse_hkt_datetime(st.get("pro_tier_changed_at"), tz=tz)
+        if changed_tier_owner in (None, current_tier):
+            baseline_hkt = parse_hkt_datetime(st.get("pro_tier_changed_at"), tz=tz)
     # Priority 3: Account created_at
     if baseline_hkt is None:
         baseline_hkt = parse_hkt_datetime(account.get("created_at"), tz=tz)

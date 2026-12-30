@@ -113,6 +113,7 @@ const isMaxedPro500 = computed(() => {
 const isPro100Stage = computed(() => {
   if (proTierOverride.value === 'pro100') return true
   if (proTierOverride.value !== '') return false
+  if (props.account?.checker.pro_tier_override === 'pro100') return false
   return proInfo.value?.current_tier === 'pro100'
 })
 

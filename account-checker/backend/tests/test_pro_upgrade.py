@@ -1005,3 +1005,189 @@ async def test_database_get_pro_upgrade_signals_single_query(tmp_path: Path) -> 
         assert await db.get_pro_upgrade_signals([]) == {}
     finally:
         await db.close()
+
+
+def test_plan_type_and_auto_tier_consistency_matrix() -> None:
+    """Verify utils.extract_account_plan_type and pro_upgrade.detect_account_auto_tier never diverge."""
+
+    def _mk(
+        name: str = "",
+        *,
+        extra: dict | None = None,
+        credentials: dict | None = None,
+        top: dict | None = None,
+    ) -> dict:
+        acc: dict = {
+            "id": 100,
+            "name": name,
+            "platform": "openai",
+            "type": "oauth",
+            "extra": extra or {},
+            "credentials": credentials or {},
+        }
+        if top:
+            acc.update(top)
+        return acc
+
+    cases: list[tuple[dict, str, str]] = [
+        # Explicit field priority: extra.chatgpt_plan_type > extra.plan_type
+        (
+            _mk("acc-01", extra={"plan_type": "plus", "chatgpt_plan_type": "prolite"}),
+            "pro100",
+            "pro100",
+        ),
+        (
+            _mk("acc-02", extra={"plan_type": "prolite", "chatgpt_plan_type": "plus"}),
+            "plus",
+            "plus",
+        ),
+        # Top-level chatgpt_plan_type / plan_type beats credentials.*
+        (
+            _mk(
+                "acc-03",
+                top={"chatgpt_plan_type": "prolite"},
+                credentials={"chatgpt_plan_type": "promax", "plan_type": "pro"},
+            ),
+            "pro100",
+            "pro100",
+        ),
+        (
+            _mk(
+                "acc-04",
+                top={"plan_type": "pro200"},
+                credentials={"plan_type": "plus"},
+            ),
+            "pro200",
+            "pro200",
+        ),
+        # credentials.chatgpt_plan_type beats credentials.plan_type
+        (
+            _mk(
+                "acc-05",
+                credentials={"chatgpt_plan_type": "promax", "plan_type": "plus"},
+            ),
+            "pro500",
+            "pro500",
+        ),
+        # Underscore-joined bare 'pro' must NEVER false-positive as Pro200
+        (_mk("pro_user"), "", "plus"),
+        (_mk("my_pro_acc"), "", "plus"),
+        (_mk("team_pro"), "team", "plus"),
+        # Non-personal org plan words suppress bare 'pro' (e.g. team-pro / enterprise-pro / business-pro / edu-pro)
+        (_mk("team-pro"), "team", "plus"),
+        (_mk("enterprise pro"), "enterprise", "plus"),
+        (_mk("business-pro"), "business", "plus"),
+        (_mk("edu-pro"), "edu", "plus"),
+        # Multi-token priority: pro500 > pro200 > pro100 > (team/enterprise/business/edu) > plus > free
+        (_mk("acc prolite upgraded pro200"), "pro200", "pro200"),
+        (_mk("plus_pro200"), "pro200", "pro200"),
+        (_mk("free plus pro100 team"), "pro100", "pro100"),
+        (_mk("team-pro200"), "pro200", "pro200"),
+        (_mk("畅怀32 prolite"), "pro100", "pro100"),
+        (_mk("pro500-us"), "pro500", "pro500"),
+        (_mk("14 pro user@example.com"), "pro", "pro200"),
+    ]
+
+    for acc, expected_plan, expected_tier in cases:
+        actual_plan = extract_account_plan_type(acc)
+        actual_tier = detect_account_auto_tier(acc)
+        assert actual_plan == expected_plan, f"plan mismatch for {acc!r}: {actual_plan!r} != {expected_plan!r}"
+        assert actual_tier == expected_tier, f"tier mismatch for {acc!r}: {actual_tier!r} != {expected_tier!r}"
+
+
+def test_pro_tier_changed_tier_ownership_and_legacy_compatibility() -> None:
+    now_hkt = datetime(2026, 12, 11, 10, 0, 0, tzinfo=HKT_TZ)
+    settings = _default_settings(required_days=8, pro500_required_days=8)
+    acc_pro100 = _openai_oauth_account(created_at="2026-11-20T00:00:00Z", plan_type="prolite")
+    acc_pro200 = _openai_oauth_account(created_at="2026-11-20T00:00:00Z", plan_type="pro")
+
+    # 1. Legacy record (pro_tier_changed_tier=None): still honored for current_tier in (pro100, pro200)
+    st_legacy = {
+        "health_state": "normal",
+        "pro_tier_changed_at": "2026-12-10T01:00:00Z",  # 1 day ago
+        "pro_tier_changed_tier": None,
+    }
+    r_legacy = compute_pro_upgrade_status(acc_pro200, st_legacy, {}, {}, settings, now=now_hkt)
+    assert r_legacy["status"] == "tracking"
+    assert r_legacy["clean_days"] == 1
+    assert r_legacy["baseline_at_hkt"] == "2026-12-10 09:00"
+
+    # 2. Cross-tier ownership mismatch: pro_tier_changed_tier='pro200' must NOT pollute pro100
+    st_cross = {
+        "health_state": "normal",
+        "pro_tier_changed_at": "2026-12-10T01:00:00Z",
+        "pro_tier_changed_tier": "pro200",
+    }
+    r_p100_mismatch = compute_pro_upgrade_status(acc_pro100, st_cross, {}, {}, settings, now=now_hkt)
+    assert r_p100_mismatch["current_tier"] == "pro100"
+    assert r_p100_mismatch["status"] == "eligible"  # fell back to 2026-11-20 created_at!
+    assert r_p100_mismatch["baseline_at_hkt"] == "2026-11-20 08:00"
+
+    # Explicit parameter pro_tier_changed_tier overrides/enforces ownership too
+    r_param_mismatch = compute_pro_upgrade_status(
+        acc_pro200,
+        {"health_state": "normal", "pro_tier_changed_at": "2026-12-10T01:00:00Z"},
+        {},
+        {},
+        settings,
+        now=now_hkt,
+        pro_tier_changed_tier="pro100",
+    )
+    assert r_param_mismatch["status"] == "eligible"
+    assert r_param_mismatch["baseline_at_hkt"] == "2026-11-20 08:00"
+
+    # Matching pro_tier_changed_tier honors pro_tier_changed_at
+    r_param_match = compute_pro_upgrade_status(
+        acc_pro200,
+        {"health_state": "normal", "pro_tier_changed_at": "2026-12-10T01:00:00Z"},
+        {},
+        {},
+        settings,
+        now=now_hkt,
+        pro_tier_changed_tier="pro200",
+    )
+    assert r_param_match["status"] == "tracking"
+    assert r_param_match["clean_days"] == 1
+    assert r_param_match["baseline_at_hkt"] == "2026-12-10 09:00"
+
+
+def test_account_snapshot_changed_detects_plan_changes_without_token_churn() -> None:
+    from app.routers.dashboard import _account_snapshot_changed
+
+    base = {
+        "id": 1,
+        "name": "acc-1",
+        "platform": "openai",
+        "type": "oauth",
+        "status": "active",
+        "schedulable": True,
+        "concurrency": 2,
+        "priority": 50,
+        "notes": "",
+        "proxy_id": None,
+        "group_ids": [2],
+        "groups": [{"id": 2, "name": "g2"}],
+        "error_message": "",
+        "extra": {},
+        "credentials": {"access_token": "tok_v1", "plan_type": "plus"},
+        "expires_at": None,
+        "created_at": "2026-12-01T00:00:00Z",
+    }
+
+    # Token refresh ONLY -> must NOT trigger snapshot rewrite!
+    token_refreshed = copy.deepcopy(base)
+    token_refreshed["credentials"]["access_token"] = "tok_v2"
+    assert _account_snapshot_changed(base, token_refreshed) is False
+
+    # credentials.plan_type change -> MUST trigger snapshot refresh!
+    cred_plan_changed = copy.deepcopy(base)
+    cred_plan_changed["credentials"]["plan_type"] = "prolite"
+    assert _account_snapshot_changed(base, cred_plan_changed) is True
+
+    # Top-level chatgpt_plan_type change -> MUST trigger snapshot refresh!
+    top_base = copy.deepcopy(base)
+    top_base["credentials"] = {"access_token": "tok_v1"}
+    top_base["chatgpt_plan_type"] = "plus"
+    top_changed = copy.deepcopy(top_base)
+    top_changed["chatgpt_plan_type"] = "pro"
+    assert _account_snapshot_changed(top_base, top_changed) is True
