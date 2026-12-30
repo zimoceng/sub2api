@@ -237,6 +237,7 @@ PUBLIC_SETTINGS_KEYS = (
 ADMIN_KEY_SETTING_NAME = "sub2api_admin_api_key"
 LEGACY_CODEX_CLIENT_VERSION = "0.179.0"
 LEGACY_CODEX_USER_AGENT = "codex_cli_rs/0.179.0 (Ubuntu 22.4.0; x86_64) xterm-256color"
+PRO_DETECTED_TIER_V2_MIGRATION = "pro_detected_tier_v2_backfilled"
 
 
 def _merge_dict_defaults(defaults: dict[str, Any], saved: Any) -> dict[str, Any]:
@@ -536,6 +537,48 @@ class Database:
                     await self.conn.execute(
                         f"ALTER TABLE account_states ADD COLUMN {col_name} {col_def}"
                     )
+
+            # One-time idempotent startup data migrations (isolated from public plugin_settings)
+            await self.conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS schema_migrations (
+                    name TEXT PRIMARY KEY,
+                    applied_at TEXT NOT NULL
+                )
+                """
+            )
+            cur_mig = await self.conn.execute(
+                "SELECT 1 FROM schema_migrations WHERE name = ?",
+                (PRO_DETECTED_TIER_V2_MIGRATION,),
+            )
+            if await cur_mig.fetchone() is None:
+                from .pro_upgrade import detect_account_auto_tier
+
+                now_mig = utc_now_iso()
+                cur_rows = await self.conn.execute(
+                    """
+                    SELECT account_id, pro_detected_tier, cached_account_json
+                    FROM account_states
+                    WHERE pro_detected_tier IS NOT NULL AND cached_account_json IS NOT NULL
+                    """
+                )
+                for row in await cur_rows.fetchall():
+                    try:
+                        cached_obj = json.loads(row["cached_account_json"])
+                    except (TypeError, json.JSONDecodeError):
+                        continue
+                    if not isinstance(cached_obj, dict):
+                        continue
+                    recomputed_tier = detect_account_auto_tier(cached_obj)
+                    if recomputed_tier != row["pro_detected_tier"]:
+                        await self.conn.execute(
+                            "UPDATE account_states SET pro_detected_tier = ?, updated_at = ? WHERE account_id = ?",
+                            (recomputed_tier, now_mig, int(row["account_id"])),
+                        )
+                await self.conn.execute(
+                    "INSERT INTO schema_migrations (name, applied_at) VALUES (?, ?)",
+                    (PRO_DETECTED_TIER_V2_MIGRATION, now_mig),
+                )
             await self.conn.commit()
 
     async def _seed_defaults(self) -> None:

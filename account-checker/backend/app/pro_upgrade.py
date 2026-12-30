@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 import re
 from datetime import datetime, timedelta, timezone
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 from zoneinfo import ZoneInfo
 
 from .utils import (
@@ -10,6 +11,7 @@ from .utils import (
     PRO200_PLAN_TYPES,
     PRO500_PLAN_TYPES,
     extract_account_plan_type,
+    utc_now_iso,
 )
 
 try:
@@ -34,6 +36,43 @@ _RESET_REASON_PRIORITY = {
     "生产上游 502": 2,
     "上游 503": 1,
 }
+
+ACCOUNT_SNAPSHOT_KEYS = (
+    "id",
+    "name",
+    "platform",
+    "type",
+    "status",
+    "schedulable",
+    "concurrency",
+    "priority",
+    "notes",
+    "proxy_id",
+    "group_ids",
+    "groups",
+    "error_message",
+    "extra",
+    "expires_at",
+    "created_at",
+)
+
+AUTO_UPGRADE_TRANSITIONS: dict[tuple[str, str], tuple[str, str, str]] = {
+    ("plus", "pro100"): ("Plus", "Pro100", "Pro200"),
+    ("plus", "pro200"): ("Plus", "Pro200", "Pro500"),
+    ("pro100", "pro200"): ("Pro100", "Pro200", "Pro500"),
+}
+
+
+def account_snapshot_changed(cached: Any, fresh: dict[str, Any]) -> bool:
+    """Detect meaningful account snapshot changes without triggering on OAuth token churn."""
+    if not isinstance(cached, dict):
+        return True
+    for key in ACCOUNT_SNAPSHOT_KEYS:
+        if cached.get(key) != fresh.get(key):
+            return True
+    if extract_account_plan_type(cached) != extract_account_plan_type(fresh):
+        return True
+    return False
 
 
 def resolve_timezone(tz_name: Optional[str] = None) -> timezone | ZoneInfo:
@@ -368,3 +407,110 @@ def compute_pro_upgrade_status(
         last_reset_at_hkt=last_reset_at_hkt.strftime("%Y-%m-%d %H:%M") if last_reset_at_hkt else None,
         has_503_warning=has_503_warning,
     )
+
+
+async def sync_account_tier_state(
+    *,
+    db: Any,
+    state_lock_getter: Callable[[int], asyncio.Lock],
+    account: dict[str, Any],
+    current_state: Optional[dict[str, Any]] = None,
+    synced_at: Optional[str] = None,
+    update_snapshot: bool = True,
+) -> dict[str, Any]:
+    """Atomically sync cached_account and staged Pro tier transitions under per-account state_lock.
+
+    Steady-state fast path: when current_state is provided and neither cached_account nor
+    pro_detected_tier changed, returns current_state immediately with zero locking and zero DB writes.
+
+    Lock discipline: only acquires per-account state_lock around pure local SQLite reads/writes
+    (never remote IO or transition_lock/probe_lock); emits upgrade log after releasing state_lock.
+    """
+    aid = int(account["id"])
+    auto_tier = detect_account_auto_tier(account)
+
+    if current_state is not None:
+        snapshot_changed = bool(
+            update_snapshot and account_snapshot_changed(current_state.get("cached_account"), account)
+        )
+        prev_detected = current_state.get("pro_detected_tier")
+        tier_needs_check = (prev_detected is None) or (prev_detected != auto_tier)
+        if not snapshot_changed and not tier_needs_check:
+            return current_state
+        if not tier_needs_check and snapshot_changed:
+            return await db.update_account_state(aid, cached_account=account)
+
+    ts = synced_at or utc_now_iso()
+    auto_transition_meta: Optional[tuple[str, str, str]] = None
+    log_from_tier: Optional[str] = None
+
+    async with state_lock_getter(aid):
+        latest_state = await db.get_account_state(aid)
+        if latest_state is None:
+            latest_state = await db.ensure_account_state(
+                aid,
+                cached_account=account if update_snapshot else None,
+            )
+        st_cur = latest_state
+        state_patch: dict[str, Any] = {}
+        if update_snapshot and account_snapshot_changed(st_cur.get("cached_account"), account):
+            state_patch["cached_account"] = account
+
+        cur_detected = st_cur.get("pro_detected_tier")
+        if cur_detected is None:
+            state_patch["pro_detected_tier"] = auto_tier
+        elif cur_detected != auto_tier:
+            state_patch["pro_detected_tier"] = auto_tier
+            existing_override = st_cur.get("pro_tier_override")
+            # Active manual override for a tracked tier (pro100/pro200) that differs from auto_tier:
+            # only update pro_detected_tier so the active override's timer is never clobbered.
+            if existing_override in ("pro100", "pro200") and existing_override != auto_tier:
+                pass
+            else:
+                transition = AUTO_UPGRADE_TRANSITIONS.get((cur_detected, auto_tier))
+                if transition is not None:
+                    existing_changed_at = st_cur.get("pro_tier_changed_at")
+                    existing_changed_tier = st_cur.get("pro_tier_changed_tier")
+                    existing_owner_tier = existing_changed_tier or (
+                        existing_override or cur_detected
+                    )
+                    already_tracked_for_target = bool(
+                        existing_changed_at
+                        and existing_override == auto_tier
+                        and existing_owner_tier == auto_tier
+                    )
+                    if already_tracked_for_target:
+                        if existing_changed_tier is None:
+                            state_patch["pro_tier_changed_tier"] = auto_tier
+                    else:
+                        state_patch["pro_tier_changed_at"] = ts
+                        state_patch["pro_tier_changed_tier"] = auto_tier
+                        auto_transition_meta = transition
+                        log_from_tier = cur_detected
+                elif existing_override not in ("pro100", "pro200") and (
+                    st_cur.get("pro_tier_changed_at") is not None
+                    or st_cur.get("pro_tier_changed_tier") is not None
+                ):
+                    state_patch["pro_tier_changed_at"] = None
+                    state_patch["pro_tier_changed_tier"] = None
+
+        if state_patch:
+            st_cur = await db.update_account_state(aid, **state_patch)
+
+    if auto_transition_meta is not None:
+        from_label, to_label, next_target_label = auto_transition_meta
+        await db.add_log(
+            "INFO",
+            "pro_upgrade",
+            f"检测到账号自动升级 {from_label} → {to_label}，已记录 {next_target_label} 起始时间",
+            account_id=aid,
+            account_name=str(account.get("name") or f"#{aid}"),
+            details={
+                "from_tier": log_from_tier,
+                "to_tier": auto_tier,
+                "pro_tier_changed_at": ts,
+                "pro_tier_changed_tier": auto_tier,
+            },
+        )
+
+    return st_cur

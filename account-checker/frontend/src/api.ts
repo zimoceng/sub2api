@@ -968,6 +968,7 @@ function normalizeDashboard(raw: DashboardResponse): DashboardResponse {
         pro_baseline_at: asNullableString(c.pro_baseline_at),
         pro_tier_override: asProTierOverride(c.pro_tier_override),
         pro_tier_changed_at: asNullableString(c.pro_tier_changed_at),
+        pro_tier_changed_tier: asProTierOverride(c.pro_tier_changed_tier),
         original_proxy_id: asNullableNumber(c.original_proxy_id),
         isolation_proxy_applied: Boolean(c.isolation_proxy_applied),
         quota_guard_paused: Boolean(c.quota_guard_paused),

@@ -16,6 +16,7 @@ from .keepalive import (
     trim_keepalive_history,
 )
 from .models import KeepaliveTurnResult, ProbeRunSummary
+from .pro_upgrade import sync_account_tier_state
 from .prober import AccountProber
 from .quota_guard import evaluate_high_usage_skip, evaluate_probe_quota_guard
 from .state_machine import (
@@ -350,6 +351,7 @@ class ProbeScheduler:
         settings = await self.db.get_all_settings()
         existing_states = await self.db.get_all_account_states()
         now_dt = utc_now()
+        synced_at = to_iso(now_dt) or ""
         new_accounts: list[dict[str, Any]] = []
 
         for acc in accounts:
@@ -359,13 +361,26 @@ class ProbeScheduler:
             if aid not in existing_states:
                 new_accounts.append(acc)
             else:
-                await self.db.update_account_state(aid, cached_account=acc)
+                existing_states[aid] = await sync_account_tier_state(
+                    db=self.db,
+                    state_lock_getter=self.get_account_state_lock,
+                    account=acc,
+                    current_state=existing_states[aid],
+                    synced_at=synced_at,
+                )
 
         if new_accounts:
             total_new = len(new_accounts)
             for idx, acc in enumerate(new_accounts):
                 aid = int(acc["id"])
                 st = await self.db.ensure_account_state(aid, cached_account=acc)
+                st = await sync_account_tier_state(
+                    db=self.db,
+                    state_lock_getter=self.get_account_state_lock,
+                    account=acc,
+                    current_state=st,
+                    synced_at=synced_at,
+                )
                 strat, _ = resolve_account_strategy(acc, st, settings)
                 spread_max = min(int(strat.get("min_interval_min") or 20) * 60, max(60, total_new * 15))
                 slot = (idx / max(1, total_new)) * spread_max

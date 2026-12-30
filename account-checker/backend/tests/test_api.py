@@ -1369,7 +1369,7 @@ def test_pro100_pro200_pro500_classification_filters_overrides_and_transitions(t
         assert acc1_p200_poll["checker"]["pro_tier_changed_at"] == p200_changed_at
 
 
-def test_pro_tier_regression_backfill_override_revert_downgrade_and_disconnect(tmp_path: Path) -> None:
+def test_pro_tier_regression_override_revert_downgrade_and_disconnect(tmp_path: Path) -> None:
     import copy as _copy
     from datetime import datetime, timedelta, timezone
 
@@ -1402,16 +1402,14 @@ def test_pro_tier_regression_backfill_override_revert_downgrade_and_disconnect(t
         }
 
     fake = FakeSub2APIClient()
-    # Account 1: Plus (15d old) -> used for plus + override=pro100 -> remote auto pro200 -> revert to auto
+    # Account 1: Plus (15d old) -> used for NEW-P2-3 active override protection
     fake.accounts[1]["created_at"] = created_15d_ago
-    # Account 10: Legacy DB prolite account previously recorded as pro_detected_tier="plus"
-    fake.accounts[10] = _mk_oauth(10, "legacy-prolite-10", extra={"chatgpt_plan_type": "prolite"})
-    # Account 11: Legacy DB name-based prolite account previously recorded as pro_detected_tier="plus"
-    fake.accounts[11] = _mk_oauth(11, "畅怀32 prolite", extra={})
     # Account 12: Auto Pro100 (15d old) -> accidental override=pro200 -> revert to auto
     fake.accounts[12] = _mk_oauth(12, "auto-pro100-12", extra={"chatgpt_plan_type": "prolite"})
     # Account 13: Auto Pro200 -> downgrade/step-down tests (pro200->pro100, pro500->pro200, pro100->plus)
     fake.accounts[13] = _mk_oauth(13, "downgrade-13", extra={"chatgpt_plan_type": "pro"})
+    # Account 14: Plus -> auto upgrade to Pro200 -> NEW-P2-1 accidental override to pro500/plus preserves auto timestamp
+    fake.accounts[14] = _mk_oauth(14, "auto-upgrade-protect-14", extra={"chatgpt_plan_type": "plus"})
 
     app = _build_test_app(tmp_path / "pro_regression", fake)
     headers = {"Authorization": "Bearer valid-admin-jwt"}
@@ -1419,42 +1417,11 @@ def test_pro_tier_regression_backfill_override_revert_downgrade_and_disconnect(t
     with TestClient(app) as client:
         container = app.state.container
 
-        # Seed legacy DB state for accounts 10 & 11 BEFORE first GET /api/dashboard
-        asyncio.run(
-            container.db.update_account_state(
-                10,
-                cached_account=_copy.deepcopy(fake.accounts[10]),
-                pro_detected_tier="plus",
-                pro_tier_changed_at=None,
-                pro_tier_changed_tier=None,
-            )
-        )
-        asyncio.run(
-            container.db.update_account_state(
-                11,
-                cached_account=_copy.deepcopy(fake.accounts[11]),
-                pro_detected_tier="plus",
-                pro_tier_changed_at=None,
-                pro_tier_changed_tier=None,
-            )
-        )
-
-        # 1. Legacy DB silent backfill: pro_detected_tier silently updated to "pro100", NO pro_tier_changed_at, NO upgrade log!
         r_dash1 = client.get("/api/dashboard", headers=headers)
         assert r_dash1.status_code == 200
         by_id1 = {a["id"]: a for a in r_dash1.json()["accounts"]}
-        for legacy_id in (10, 11):
-            assert by_id1[legacy_id]["pro_upgrade"]["current_tier"] == "pro100"
-            assert by_id1[legacy_id]["pro_upgrade"]["status"] == "eligible"  # 15d history intact!
-            assert by_id1[legacy_id]["checker"]["pro_tier_changed_at"] is None
-            assert by_id1[legacy_id]["checker"]["pro_tier_changed_tier"] is None
-            st_leg = asyncio.run(container.db.get_account_state(legacy_id))
-            assert st_leg is not None and st_leg["pro_detected_tier"] == "pro100"
-            r_logs_leg = client.get(f"/api/logs?account_id={legacy_id}&category=pro_upgrade", headers=headers)
-            assert r_logs_leg.status_code == 200
-            assert r_logs_leg.json()["items"] == []
 
-        # 2. Auto Pro100 (15d) -> accidental PUT override="pro200" -> PUT override="" restores 15d Pro200 eligibility
+        # 1. Auto Pro100 (15d) -> accidental PUT override="pro200" -> PUT override="" restores 15d Pro200 eligibility
         assert by_id1[12]["pro_upgrade"]["current_tier"] == "pro100"
         assert by_id1[12]["pro_upgrade"]["status"] == "eligible"
 
@@ -1484,37 +1451,38 @@ def test_pro_tier_regression_backfill_override_revert_downgrade_and_disconnect(t
         assert acc12["pro_upgrade"]["status"] == "eligible"
         assert acc12["pro_upgrade"]["clean_days"] >= 14
 
-        # 3. Plus + PUT override="pro100" (T1) -> remote auto-upgrades to pro200 (T2) -> PUT override="" preserves T2!
-        r_ovr_p100 = client.put(
+        # 2. [NEW-P2-3] Plus + active override="pro200" (T1) -> remote upgrades to prolite (pro100):
+        #    pro_detected_tier updates to "pro100", but T1 & pro_tier_changed_tier="pro200" MUST stay intact!
+        r_ovr_p200 = client.put(
             "/api/accounts/1/settings",
             headers=headers,
-            json={"pro_tier_override": "pro100"},
+            json={"pro_tier_override": "pro200"},
         )
-        assert r_ovr_p100.status_code == 200
-        assert r_ovr_p100.json()["state"]["pro_tier_changed_tier"] == "pro100"
-        # Backdate T1 to 10 days ago to prove T1 is NOT erroneously kept when remote upgrades to Pro200!
+        assert r_ovr_p200.status_code == 200
+        assert r_ovr_p200.json()["state"]["pro_tier_changed_tier"] == "pro200"
         asyncio.run(
             container.db.update_account_state(
                 1,
                 pro_tier_changed_at=t1_old,
-                pro_tier_changed_tier="pro100",
+                pro_tier_changed_tier="pro200",
             )
         )
 
-        # Remote Sub2API upgrades account 1 from plus -> pro (pro200)
-        fake.accounts[1]["extra"]["chatgpt_plan_type"] = "pro"
-        r_dash_t2 = client.get("/api/dashboard", headers=headers)
-        assert r_dash_t2.status_code == 200
-        acc1_t2 = next(a for a in r_dash_t2.json()["accounts"] if a["id"] == 1)
-        t2_val = acc1_t2["checker"]["pro_tier_changed_at"]
-        assert t2_val is not None
-        assert t2_val != t1_old
-        assert acc1_t2["checker"]["pro_tier_changed_tier"] == "pro200"
-        # While override='pro100' is still active, pro200's T2 does NOT pollute pro100
-        assert acc1_t2["pro_upgrade"]["current_tier"] == "pro100"
-        assert acc1_t2["pro_upgrade"]["status"] == "eligible"
+        # Remote Sub2API upgrades account 1 from plus -> prolite (pro100) while override="pro200" is active
+        fake.accounts[1]["extra"]["chatgpt_plan_type"] = "prolite"
+        r_dash_ovr_keep = client.get("/api/dashboard", headers=headers)
+        assert r_dash_ovr_keep.status_code == 200
+        acc1_keep = next(a for a in r_dash_ovr_keep.json()["accounts"] if a["id"] == 1)
+        assert acc1_keep["pro_upgrade"]["current_tier"] == "pro200"
+        assert acc1_keep["pro_upgrade"]["tier_source"] == "override"
+        assert acc1_keep["checker"]["pro_tier_changed_at"] == t1_old
+        assert acc1_keep["checker"]["pro_tier_changed_tier"] == "pro200"
+        st1_mid = asyncio.run(container.db.get_account_state(1))
+        assert st1_mid is not None and st1_mid["pro_detected_tier"] == "pro100"
+        r_logs_1 = client.get("/api/logs?account_id=1&category=pro_upgrade", headers=headers)
+        assert r_logs_1.json()["items"] == []
 
-        # Now admin clears override -> owner_tier ("pro200") == detected_tier ("pro200") preserves T2!
+        # Admin clears override ("") -> owner_tier ("pro200") != detected_tier ("pro100") clears stale override timer!
         r_clr_1 = client.put(
             "/api/accounts/1/settings",
             headers=headers,
@@ -1522,15 +1490,52 @@ def test_pro_tier_regression_backfill_override_revert_downgrade_and_disconnect(t
         )
         assert r_clr_1.status_code == 200
         assert r_clr_1.json()["state"]["pro_tier_override"] is None
-        assert r_clr_1.json()["state"]["pro_tier_changed_at"] == t2_val
-        assert r_clr_1.json()["state"]["pro_tier_changed_tier"] == "pro200"
+        assert r_clr_1.json()["state"]["pro_tier_changed_at"] is None
+        assert r_clr_1.json()["state"]["pro_tier_changed_tier"] is None
 
         r_dash_1_auto = client.get("/api/dashboard", headers=headers)
         acc1_auto = next(a for a in r_dash_1_auto.json()["accounts"] if a["id"] == 1)
-        assert acc1_auto["pro_upgrade"]["current_tier"] == "pro200"
-        assert acc1_auto["pro_upgrade"]["target_tier"] == "pro500"
-        assert acc1_auto["pro_upgrade"]["status"] == "tracking"
-        assert acc1_auto["pro_upgrade"]["clean_days"] == 0  # NOT falsely eligible for Pro500!
+        assert acc1_auto["pro_upgrade"]["current_tier"] == "pro100"
+        assert acc1_auto["pro_upgrade"]["target_tier"] == "pro200"
+        assert acc1_auto["pro_upgrade"]["status"] == "eligible"
+
+        # 3. [NEW-P2-1] Auto-upgraded Pro200 account (has real pro_tier_changed_at=T):
+        #    accidental override to pro500 or plus and revert back to auto MUST preserve T losslessly!
+        fake.accounts[14]["extra"]["chatgpt_plan_type"] = "pro"
+        r_dash_14_up = client.get("/api/dashboard", headers=headers)
+        assert r_dash_14_up.status_code == 200
+        acc14_up = next(a for a in r_dash_14_up.json()["accounts"] if a["id"] == 14)
+        real_t = acc14_up["checker"]["pro_tier_changed_at"]
+        assert real_t is not None
+        assert acc14_up["checker"]["pro_tier_changed_tier"] == "pro200"
+        assert acc14_up["pro_upgrade"]["status"] == "tracking"
+        assert acc14_up["pro_upgrade"]["clean_days"] == 0
+
+        # Accidental override to pro500 -> preserves real_t; revert to auto -> still real_t
+        r_14_p500 = client.put("/api/accounts/14/settings", headers=headers, json={"pro_tier_override": "pro500"})
+        assert r_14_p500.status_code == 200
+        assert r_14_p500.json()["state"]["pro_tier_changed_at"] == real_t
+        assert r_14_p500.json()["state"]["pro_tier_changed_tier"] == "pro200"
+        r_14_auto1 = client.put("/api/accounts/14/settings", headers=headers, json={"pro_tier_override": "auto"})
+        assert r_14_auto1.status_code == 200
+        assert r_14_auto1.json()["state"]["pro_tier_changed_at"] == real_t
+        assert r_14_auto1.json()["state"]["pro_tier_changed_tier"] == "pro200"
+
+        # Accidental override to plus -> preserves real_t (unused while plus); revert to auto -> still real_t
+        r_14_plus = client.put("/api/accounts/14/settings", headers=headers, json={"pro_tier_override": "plus"})
+        assert r_14_plus.status_code == 200
+        assert r_14_plus.json()["state"]["pro_tier_changed_at"] == real_t
+        assert r_14_plus.json()["state"]["pro_tier_changed_tier"] == "pro200"
+        r_14_auto2 = client.put("/api/accounts/14/settings", headers=headers, json={"pro_tier_override": ""})
+        assert r_14_auto2.status_code == 200
+        assert r_14_auto2.json()["state"]["pro_tier_changed_at"] == real_t
+        assert r_14_auto2.json()["state"]["pro_tier_changed_tier"] == "pro200"
+
+        r_dash_14_after = client.get("/api/dashboard", headers=headers)
+        acc14_after = next(a for a in r_dash_14_after.json()["accounts"] if a["id"] == 14)
+        assert acc14_after["pro_upgrade"]["current_tier"] == "pro200"
+        assert acc14_after["pro_upgrade"]["status"] == "tracking"
+        assert acc14_after["pro_upgrade"]["clean_days"] == 0
 
         # 4. Downgrades / step-downs & upgrade to Pro500 clear pro_tier_changed_at/tier while keeping pro_baseline_at
         asyncio.run(
@@ -1598,7 +1603,7 @@ def test_pro_tier_regression_backfill_override_revert_downgrade_and_disconnect(t
         assert acc13_dg3["checker"]["pro_tier_changed_tier"] is None
         assert acc13_dg3["checker"]["pro_baseline_at"] == "2026-12-01"
 
-        # PUT override="pro500" and override="plus" both clear pro_tier_changed_at/tier
+        # On a detected plus account, PUT override="pro500" and override="plus" clear manual override's timer
         r_ovr_200 = client.put(
             "/api/accounts/13/settings",
             headers=headers,
@@ -1658,6 +1663,259 @@ def test_pro_tier_regression_backfill_override_revert_downgrade_and_disconnect(t
             assert st_after_disc["pro_tier_changed_tier"] is None
         finally:
             fake.list_accounts = orig_list_accounts  # type: ignore[method-assign]
+
+
+def test_startup_one_time_pro_detected_tier_migration_and_subsequent_real_upgrade(tmp_path: Path) -> None:
+    """[NEW-P1-1] Verify startup one-time migration backfills legacy DB silently, stays idempotent, and does not block real upgrades."""
+    import json as _json
+    import sqlite3
+    from datetime import datetime, timedelta, timezone
+
+    from app.database import PRO_DETECTED_TIER_V2_MIGRATION, Database
+    from app.utils import to_iso
+
+    now_utc = datetime.now(timezone.utc)
+    created_15d_ago = to_iso(now_utc - timedelta(days=15))
+
+    data_dir = tmp_path / "legacy_upgrade_data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    db_path = data_dir / "account_checker.db"
+
+    legacy_acc_10 = {
+        "id": 10,
+        "name": "legacy-prolite-10",
+        "notes": "",
+        "platform": "openai",
+        "type": "oauth",
+        "status": "active",
+        "schedulable": True,
+        "priority": 50,
+        "concurrency": 2,
+        "current_concurrency": 0,
+        "rate_multiplier": 1.0,
+        "proxy_id": None,
+        "group_ids": [2],
+        "groups": [{"id": 2, "name": "chatgpt测试"}],
+        "extra": {"chatgpt_plan_type": "prolite"},
+        "credentials": {"access_token": "tok_10"},
+        "created_at": created_15d_ago,
+        "error_message": "",
+    }
+    legacy_acc_11 = {
+        **legacy_acc_10,
+        "id": 11,
+        "name": "畅怀32 prolite",
+        "extra": {},
+    }
+
+    # Build a legacy SQLite DB (no pro_tier_changed_tier column, no schema_migrations table)
+    con = sqlite3.connect(str(db_path))
+    con.executescript(
+        """
+        CREATE TABLE plugin_settings (
+            key TEXT PRIMARY KEY,
+            value_json TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE TABLE account_states (
+            account_id INTEGER PRIMARY KEY,
+            health_state TEXT NOT NULL DEFAULT 'unknown',
+            mode TEXT NOT NULL DEFAULT 'auto',
+            strategy_id TEXT,
+            custom_model TEXT,
+            notes_override TEXT,
+            consecutive_degraded INTEGER NOT NULL DEFAULT 0,
+            recovery_pass_count INTEGER NOT NULL DEFAULT 0,
+            retest_fail_count INTEGER NOT NULL DEFAULT 0,
+            original_group_ids_json TEXT NOT NULL DEFAULT '[]',
+            original_notes TEXT,
+            degraded_group_id INTEGER,
+            quarantine_started_at TEXT,
+            quarantine_until TEXT,
+            quarantine_reason TEXT NOT NULL DEFAULT '',
+            last_checked_at TEXT,
+            next_check_at TEXT,
+            last_summary_passed INTEGER NOT NULL DEFAULT 0,
+            last_summary_total INTEGER NOT NULL DEFAULT 0,
+            pro_baseline_at TEXT,
+            pro_tier_override TEXT,
+            pro_detected_tier TEXT,
+            pro_tier_changed_at TEXT,
+            cached_account_json TEXT,
+            updated_at TEXT NOT NULL
+        );
+        """
+    )
+    con.execute(
+        """
+        INSERT INTO account_states (
+            account_id, health_state, mode, pro_detected_tier, pro_tier_changed_at, cached_account_json, updated_at
+        ) VALUES (?, 'normal', 'auto', 'plus', NULL, ?, '2026-12-01T00:00:00Z')
+        """,
+        (10, _json.dumps(legacy_acc_10, ensure_ascii=False)),
+    )
+    con.execute(
+        """
+        INSERT INTO account_states (
+            account_id, health_state, mode, pro_detected_tier, pro_tier_changed_at, cached_account_json, updated_at
+        ) VALUES (?, 'normal', 'auto', 'plus', NULL, ?, '2026-12-01T00:00:00Z')
+        """,
+        (11, _json.dumps(legacy_acc_11, ensure_ascii=False)),
+    )
+    con.commit()
+    con.close()
+
+    # 1. First Database.init(): silently backfills pro_detected_tier -> "pro100", leaves pro_tier_changed_at=None
+    async def _verify_startup_migration() -> None:
+        db1 = Database(db_path)
+        await db1.init()
+        for aid in (10, 11):
+            st = await db1.get_account_state(aid)
+            assert st is not None
+            assert st["pro_detected_tier"] == "pro100"
+            assert st["pro_tier_changed_at"] is None
+            assert st["pro_tier_changed_tier"] is None
+        # Migration marker must NOT leak into public settings
+        public_settings = await db1.get_all_settings()
+        assert PRO_DETECTED_TIER_V2_MIGRATION not in public_settings
+        await db1.close()
+
+        # Simulate a real update modifying pro_detected_tier after migration already completed;
+        # second restart must NOT re-run the one-time backfill!
+        db2 = Database(db_path)
+        await db2.init()
+        await db2.update_account_state(11, pro_detected_tier="plus")
+        await db2.close()
+
+        db3 = Database(db_path)
+        await db3.init()
+        st11 = await db3.get_account_state(11)
+        assert st11 is not None and st11["pro_detected_tier"] == "plus"
+        # Restore 11 back to pro100 for clean API check below
+        await db3.update_account_state(11, pro_detected_tier="pro100")
+        await db3.close()
+
+    asyncio.run(_verify_startup_migration())
+
+    # 2. Boot app on migrated DB: account 10 keeps 15d history with 0 upgrade logs,
+    #    then a real pro100 -> pro200 upgrade accurately records pro_tier_changed_at!
+    fake = FakeSub2APIClient()
+    fake.accounts = {10: dict(legacy_acc_10), 11: dict(legacy_acc_11)}
+    app = _build_test_app(data_dir, fake)
+    headers = {"Authorization": "Bearer valid-admin-jwt"}
+
+    with TestClient(app) as client:
+        r_dash = client.get("/api/dashboard", headers=headers)
+        assert r_dash.status_code == 200
+        by_id = {a["id"]: a for a in r_dash.json()["accounts"]}
+        assert by_id[10]["pro_upgrade"]["current_tier"] == "pro100"
+        assert by_id[10]["pro_upgrade"]["status"] == "eligible"
+        assert by_id[10]["checker"]["pro_tier_changed_at"] is None
+        assert client.get("/api/logs?account_id=10&category=pro_upgrade", headers=headers).json()["items"] == []
+
+        # Real upgrade: pro100 -> pro200
+        fake.accounts[10]["extra"]["chatgpt_plan_type"] = "pro"
+        r_up = client.get("/api/dashboard", headers=headers)
+        assert r_up.status_code == 200
+        acc10_up = next(a for a in r_up.json()["accounts"] if a["id"] == 10)
+        assert acc10_up["pro_upgrade"]["current_tier"] == "pro200"
+        assert acc10_up["pro_upgrade"]["target_tier"] == "pro500"
+        assert acc10_up["pro_upgrade"]["status"] == "tracking"
+        assert acc10_up["pro_upgrade"]["clean_days"] == 0
+        assert acc10_up["checker"]["pro_tier_changed_at"] is not None
+        assert acc10_up["checker"]["pro_tier_changed_tier"] == "pro200"
+        logs_10 = client.get("/api/logs?account_id=10&category=pro_upgrade", headers=headers).json()["items"]
+        assert len(logs_10) == 1
+
+
+def test_scheduler_sync_accounts_and_dashboard_tier_transition_no_swallow_no_duplicate_log(tmp_path: Path) -> None:
+    """[NEW-P1-1] Verify scheduler.sync_accounts() records real upgrades cleanly and dashboard neither swallows nor duplicates them."""
+    import copy as _copy
+    from datetime import datetime, timedelta, timezone
+
+    from app.utils import to_iso
+
+    now_utc = datetime.now(timezone.utc)
+    created_15d_ago = to_iso(now_utc - timedelta(days=15))
+
+    fake = FakeSub2APIClient()
+    fake.accounts[1]["created_at"] = created_15d_ago
+    fake.accounts[20] = {
+        **_copy.deepcopy(fake.accounts[1]),
+        "id": 20,
+        "name": "plus-acc-20",
+        "extra": {"chatgpt_plan_type": "plus"},
+    }
+    fake.accounts[21] = {
+        **_copy.deepcopy(fake.accounts[1]),
+        "id": 21,
+        "name": "plus-acc-21",
+        "extra": {"chatgpt_plan_type": "plus"},
+    }
+
+    app = _build_test_app(tmp_path / "sched_dash_sync", fake)
+    headers = {"Authorization": "Bearer valid-admin-jwt"}
+
+    with TestClient(app) as client:
+        container = app.state.container
+
+        # Initial sync via scheduler (even before anyone opens dashboard!)
+        asyncio.run(container.scheduler.sync_accounts(force=True))
+        for aid in (1, 20, 21):
+            st = asyncio.run(container.db.get_account_state(aid))
+            assert st is not None
+            assert st["pro_detected_tier"] == "plus"
+            assert st["pro_tier_changed_at"] is None
+
+        # Remote Sub2API upgrades: #1 plus -> prolite (pro100), #20 plus -> pro (pro200)
+        fake.accounts[1]["extra"]["chatgpt_plan_type"] = "prolite"
+        fake.accounts[20]["extra"]["chatgpt_plan_type"] = "pro"
+        # Scheduler sync runs FIRST and refreshes cached_account + tier fields!
+        asyncio.run(container.scheduler.sync_accounts(force=True))
+
+        st1_sched = asyncio.run(container.db.get_account_state(1))
+        st20_sched = asyncio.run(container.db.get_account_state(20))
+        assert st1_sched is not None
+        assert st1_sched["pro_detected_tier"] == "pro100"
+        assert st1_sched["pro_tier_changed_at"] is not None
+        assert st1_sched["pro_tier_changed_tier"] == "pro100"
+        assert st20_sched is not None
+        assert st20_sched["pro_detected_tier"] == "pro200"
+        assert st20_sched["pro_tier_changed_at"] is not None
+        assert st20_sched["pro_tier_changed_tier"] == "pro200"
+
+        # Also simulate state_machine updating cached_account for #21 directly in DB before dashboard runs
+        fake.accounts[21]["extra"]["chatgpt_plan_type"] = "prolite"
+        asyncio.run(container.db.update_account_state(21, cached_account=_copy.deepcopy(fake.accounts[21])))
+
+        # Now user opens GET /api/dashboard:
+        # - #1 and #20 MUST preserve scheduler-recorded timestamps with NO duplicate logs
+        # - #21 MUST STILL detect plus -> pro100 and record pro_tier_changed_at (NOT swallowed by cached_account!)
+        r_dash = client.get("/api/dashboard", headers=headers)
+        assert r_dash.status_code == 200
+        by_id = {a["id"]: a for a in r_dash.json()["accounts"]}
+
+        assert by_id[1]["pro_upgrade"]["current_tier"] == "pro100"
+        assert by_id[1]["pro_upgrade"]["status"] == "tracking"
+        assert by_id[1]["pro_upgrade"]["clean_days"] == 0
+        assert by_id[1]["checker"]["pro_tier_changed_at"] == st1_sched["pro_tier_changed_at"]
+        assert by_id[1]["checker"]["pro_tier_changed_tier"] == "pro100"
+
+        assert by_id[20]["pro_upgrade"]["current_tier"] == "pro200"
+        assert by_id[20]["pro_upgrade"]["status"] == "tracking"
+        assert by_id[20]["pro_upgrade"]["clean_days"] == 0
+        assert by_id[20]["checker"]["pro_tier_changed_at"] == st20_sched["pro_tier_changed_at"]
+        assert by_id[20]["checker"]["pro_tier_changed_tier"] == "pro200"
+
+        assert by_id[21]["pro_upgrade"]["current_tier"] == "pro100"
+        assert by_id[21]["pro_upgrade"]["status"] == "tracking"
+        assert by_id[21]["pro_upgrade"]["clean_days"] == 0
+        assert by_id[21]["checker"]["pro_tier_changed_at"] is not None
+        assert by_id[21]["checker"]["pro_tier_changed_tier"] == "pro100"
+
+        for aid in (1, 20, 21):
+            logs = client.get(f"/api/logs?account_id={aid}&category=pro_upgrade", headers=headers).json()["items"]
+            assert len(logs) == 1, f"expected exactly 1 upgrade log for account {aid}, got {len(logs)}"
 
 
 @pytest.mark.asyncio
