@@ -1497,6 +1497,15 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			handoffModel = originalModel
 		}
 		s.maybeTriggerOpenAIHandoffCheckpointWithHeaders(ctx, account, resp.Header, body, handoffCompactionRaw, handoffModel, token)
+		s.reportCodexPassiveSignal(
+			account,
+			resp,
+			body,
+			handoffModel,
+			observedUpstreamResponseModel(c),
+			observedUpstreamResponseTopP(c),
+			"http",
+		)
 
 		if usage == nil {
 			usage = &OpenAIUsage{}

@@ -1,6 +1,7 @@
 package service
 
 import (
+	"math"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -36,6 +37,12 @@ type upstreamResponseModelObserver struct {
 	firstTier         string
 	firstTierConflict bool
 	terminalTier      string
+
+	// topP captures response.top_p from OpenAI Responses payloads (e.g.
+	// response.created / response.completed or non-streaming JSON) for passive
+	// Codex degradation observation. Terminal events win over earlier frames.
+	topP         *float64
+	topPTerminal bool
 }
 
 func (o *upstreamResponseModelObserver) Observe(model string, terminal bool) {
@@ -72,10 +79,15 @@ func (o *upstreamResponseModelObserver) ObserveOpenAI(payload []byte, eventType 
 	model := firstValidTrimmedGJSONString(payload, "response.model", "model")
 	terminal := isUpstreamResponseModelTerminalEvent(eventType)
 	o.Observe(model, terminal)
-	// Every payload that declares a service tier also declares a model, so
-	// model-free delta frames skip the extra lookups entirely.
+	// Every payload that declares a service tier or response top_p also declares
+	// a model, so model-free delta frames skip the extra lookups entirely.
 	if model == "" {
 		return
+	}
+	if o != nil && (o.topP == nil || (terminal && !o.topPTerminal)) {
+		if tp, ok := firstValidGJSONFloat(payload, "response.top_p", "top_p"); ok {
+			o.ObserveTopP(tp, terminal)
+		}
 	}
 	// Non-terminal Responses API events echo the requested tier rather than the
 	// tier actually used. Only terminal events and untyped payloads (chat
@@ -85,6 +97,30 @@ func (o *upstreamResponseModelObserver) ObserveOpenAI(payload []byte, eventType 
 	}
 	tier := normalizeObservedOpenAIServiceTier(firstValidTrimmedGJSONString(payload, "response.service_tier", "service_tier"))
 	o.ObserveServiceTier(tier, terminal)
+}
+
+func (o *upstreamResponseModelObserver) ObserveTopP(topP float64, terminal bool) {
+	if o == nil || math.IsNaN(topP) || math.IsInf(topP, 0) {
+		return
+	}
+	if terminal {
+		val := topP
+		o.topP = &val
+		o.topPTerminal = true
+		return
+	}
+	if o.topP == nil {
+		val := topP
+		o.topP = &val
+	}
+}
+
+func (o *upstreamResponseModelObserver) TopP() *float64 {
+	if o == nil || o.topP == nil {
+		return nil
+	}
+	val := *o.topP
+	return &val
 }
 
 func (o *upstreamResponseModelObserver) ObserveAnthropic(payload []byte) {
@@ -217,6 +253,10 @@ func observedUpstreamResponseServiceTier(c *gin.Context) string {
 	return upstreamResponseModelObserverFromContext(c).ServiceTier()
 }
 
+func observedUpstreamResponseTopP(c *gin.Context) *float64 {
+	return upstreamResponseModelObserverFromContext(c).TopP()
+}
+
 // resolvedOpenAIUpstreamServiceTierFromObserver preserves the final outbound
 // request tier. The observed response tier remains separate on
 // OpenAIForwardResult.UpstreamResponseServiceTier and is reconciled once, at
@@ -260,6 +300,27 @@ func firstValidTrimmedGJSONString(payload []byte, paths ...string) string {
 		}
 	}
 	return ""
+}
+
+func firstValidGJSONFloat(payload []byte, paths ...string) (float64, bool) {
+	if len(payload) == 0 {
+		return 0, false
+	}
+	for _, path := range paths {
+		value := gjson.GetBytes(payload, path)
+		if !value.Exists() || value.Type != gjson.Number {
+			continue
+		}
+		num := value.Float()
+		if math.IsNaN(num) || math.IsInf(num, 0) {
+			continue
+		}
+		if !gjson.ValidBytes(payload) {
+			return 0, false
+		}
+		return num, true
+	}
+	return 0, false
 }
 
 func isUpstreamResponseModelTerminalEvent(eventType string) bool {

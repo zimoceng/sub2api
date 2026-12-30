@@ -63,6 +63,12 @@ services:
       # GATEWAY_OPENAI_SESSION_CONTINUITY_HANDOFF_WARN_5H_THRESHOLD: "0.55"
       # GATEWAY_OPENAI_SESSION_CONTINUITY_HANDOFF_SUMMARY_MAX_TOKENS: "800"
       # GATEWAY_OPENAI_SESSION_CONTINUITY_HANDOFF_CACHE_TTL_SECONDS: "86400"
+      # Optional: Real-time non-blocking Codex 2xx passive degradation reporting to account-checker
+      # GATEWAY_OPENAI_CODEX_PASSIVE_SIGNAL_ENABLED: "true"
+      # GATEWAY_OPENAI_CODEX_PASSIVE_SIGNAL_ENDPOINT_URL: "http://sub2api-checker:8090/api/passive-signals/codex"
+      # GATEWAY_OPENAI_CODEX_PASSIVE_SIGNAL_TOKEN: "${PASSIVE_SIGNAL_TOKEN:-}"
+      # GATEWAY_OPENAI_CODEX_PASSIVE_SIGNAL_TIMEOUT_SECONDS: "3"
+      # GATEWAY_OPENAI_CODEX_PASSIVE_SIGNAL_QUEUE_SIZE: "256"
     depends_on:
       postgres:
         condition: service_healthy

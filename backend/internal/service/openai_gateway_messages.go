@@ -612,6 +612,21 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	if handleErr == nil && account.IsShadow() && account.ParentAccountID != nil {
 		notifyOpenAIAutoReset(*account.ParentAccountID)
 	}
+	if handleErr == nil && result != nil {
+		passiveModel := upstreamModel
+		if passiveModel == "" {
+			passiveModel = originalModel
+		}
+		s.reportCodexPassiveSignal(
+			account,
+			resp,
+			responsesBody,
+			passiveModel,
+			observedUpstreamResponseModel(c),
+			observedUpstreamResponseTopP(c),
+			"http",
+		)
+	}
 
 	stampOpenAIResponsesUpstreamEndpoint(c, result)
 	return result, handleErr

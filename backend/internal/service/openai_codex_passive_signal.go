@@ -1,0 +1,316 @@
+package service
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"math"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/tidwall/gjson"
+)
+
+const (
+	defaultCodexPassiveSignalTimeoutSec = 3
+	defaultCodexPassiveSignalQueueSize  = 256
+	maxCodexPassiveSignalQueueSize      = 4096
+)
+
+var codexPassiveSignalExcludedTokens = map[string]struct{}{
+	"luna":       {},
+	"image":      {},
+	"dall":       {},
+	"mini":       {},
+	"nano":       {},
+	"spark":      {},
+	"audio":      {},
+	"realtime":   {},
+	"transcribe": {},
+	"tts":        {},
+	"whisper":    {},
+	"embedding":  {},
+}
+
+var codexPassiveSignalAllowedHeaders = []string{
+	"x-codex-safety-buffering-enabled",
+	"x-codex-safety-buffering-faster-model",
+	"x-codex-transport",
+	"x-codex-upstream-transport",
+	"x-tap-turn-timing",
+	"x-codex-plan-type",
+	"x-codex-turn-state",
+	"x-codex-primary-used-percent",
+	"x-codex-secondary-used-percent",
+	"x-oai-request-id",
+	"openai-processing-ms",
+	"openai-organization",
+	"x-envoy-upstream-service-time",
+	"x-request-id",
+	"cf-ray",
+}
+
+// openAICodexPassiveSignalPayload matches account-checker's
+// POST /api/passive-signals/codex request contract.
+type openAICodexPassiveSignalPayload struct {
+	AccountID            int64             `json:"account_id"`
+	Model                string            `json:"model"`
+	ResponseHeaders      map[string]string `json:"response_headers,omitempty"`
+	ObservedTopP         *float64          `json:"observed_top_p,omitempty"`
+	ResponseModel        string            `json:"response_model,omitempty"`
+	RequestSpecifiedTopP bool              `json:"request_specified_top_p"`
+	Transport            string            `json:"transport,omitempty"`
+	RequestID            string            `json:"request_id,omitempty"`
+	Source               string            `json:"source"`
+}
+
+// shouldReportCodexPassiveSignalModel mirrors account-checker's zero-false-positive
+// frontier model classification so non-applicable models (luna, mini/nano/spark,
+// image, audio, etc.) never generate unnecessary webhook traffic.
+func shouldReportCodexPassiveSignalModel(model string) bool {
+	trimmed := strings.ToLower(strings.TrimSpace(model))
+	if trimmed == "" {
+		return false
+	}
+	trimmed = strings.TrimPrefix(trimmed, "openai/")
+	if idx := strings.IndexByte(trimmed, ':'); idx >= 0 {
+		trimmed = trimmed[:idx]
+	}
+	trimmed = strings.TrimSuffix(trimmed, "-fast")
+
+	hasFrontier := false
+	for _, seg := range strings.FieldsFunc(trimmed, func(r rune) bool {
+		return r == '-' || r == '_' || r == '.' || r == '/'
+	}) {
+		if seg == "" {
+			continue
+		}
+		if _, excluded := codexPassiveSignalExcludedTokens[seg]; excluded {
+			return false
+		}
+		if seg == "astra" || seg == "sol" {
+			hasFrontier = true
+		}
+	}
+	return hasFrontier
+}
+
+func extractCodexPassiveSignalHeaders(headers http.Header) map[string]string {
+	if len(headers) == 0 {
+		return nil
+	}
+	out := make(map[string]string, 6)
+	for _, key := range codexPassiveSignalAllowedHeaders {
+		if val := strings.TrimSpace(headers.Get(key)); val != "" {
+			out[key] = val
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func requestBodyExplicitlySpecifiesTopP(body []byte) bool {
+	if len(body) == 0 {
+		return false
+	}
+	val := gjson.GetBytes(body, "top_p")
+	return val.Exists() && val.Type != gjson.Null
+}
+
+type openAICodexPassiveSignalReporter struct {
+	endpointURL string
+	token       string
+	client      *http.Client
+
+	queue     chan openAICodexPassiveSignalPayload
+	mu        sync.RWMutex
+	closed    bool
+	closeOnce sync.Once
+	wg        sync.WaitGroup
+}
+
+func newOpenAICodexPassiveSignalReporter(cfg config.GatewayOpenAICodexPassiveSignalConfig) *openAICodexPassiveSignalReporter {
+	endpointURL := strings.TrimSpace(cfg.EndpointURL)
+	if !cfg.Enabled || endpointURL == "" {
+		return nil
+	}
+	timeoutSec := cfg.TimeoutSeconds
+	if timeoutSec <= 0 {
+		timeoutSec = defaultCodexPassiveSignalTimeoutSec
+	}
+	if timeoutSec > 30 {
+		timeoutSec = 30
+	}
+	queueSize := cfg.QueueSize
+	if queueSize <= 0 {
+		queueSize = defaultCodexPassiveSignalQueueSize
+	}
+	if queueSize > maxCodexPassiveSignalQueueSize {
+		queueSize = maxCodexPassiveSignalQueueSize
+	}
+	r := &openAICodexPassiveSignalReporter{
+		endpointURL: endpointURL,
+		token:       strings.TrimSpace(cfg.Token),
+		client: &http.Client{
+			Timeout: time.Duration(timeoutSec) * time.Second,
+		},
+		queue: make(chan openAICodexPassiveSignalPayload, queueSize),
+	}
+	r.wg.Add(1)
+	go r.worker()
+	return r
+}
+
+func (r *openAICodexPassiveSignalReporter) Enqueue(payload openAICodexPassiveSignalPayload) bool {
+	if r == nil {
+		return false
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.closed {
+		return false
+	}
+	select {
+	case r.queue <- payload:
+		return true
+	default:
+		// Non-blocking drop on queue saturation: never back-pressure production forwarding.
+		return false
+	}
+}
+
+func (r *openAICodexPassiveSignalReporter) Close() {
+	if r == nil {
+		return
+	}
+	r.closeOnce.Do(func() {
+		r.mu.Lock()
+		r.closed = true
+		close(r.queue)
+		r.mu.Unlock()
+		r.wg.Wait()
+	})
+}
+
+func (r *openAICodexPassiveSignalReporter) worker() {
+	defer r.wg.Done()
+	for payload := range r.queue {
+		r.sendOne(payload)
+	}
+}
+
+func (r *openAICodexPassiveSignalReporter) sendOne(payload openAICodexPassiveSignalPayload) {
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), r.client.Timeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, r.endpointURL, bytes.NewReader(encoded))
+	if err != nil {
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if r.token != "" {
+		req.Header.Set("X-Passive-Token", r.token)
+	}
+
+	resp, err := r.client.Do(req)
+	if err != nil {
+		logger.LegacyPrintf("service.openai_gateway", "[CodexPassiveSignal] report failed account_id=%d model=%s err=%v", payload.AccountID, payload.Model, err)
+		return
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
+	if resp.StatusCode >= 400 {
+		logger.LegacyPrintf("service.openai_gateway", "[CodexPassiveSignal] checker rejected signal account_id=%d model=%s status=%d", payload.AccountID, payload.Model, resp.StatusCode)
+	}
+}
+
+func (s *OpenAIGatewayService) getCodexPassiveSignalReporter() *openAICodexPassiveSignalReporter {
+	if s == nil || s.cfg == nil {
+		return nil
+	}
+	s.openaiCodexPassiveSignalOnce.Do(func() {
+		s.openaiCodexPassiveSignal = newOpenAICodexPassiveSignalReporter(s.cfg.Gateway.OpenAICodexPassiveSignal)
+	})
+	return s.openaiCodexPassiveSignal
+}
+
+func (s *OpenAIGatewayService) closeCodexPassiveSignalReporter() {
+	if s == nil {
+		return
+	}
+	if s.openaiCodexPassiveSignal != nil {
+		s.openaiCodexPassiveSignal.Close()
+	}
+}
+
+// reportCodexPassiveSignal emits a non-blocking passive degradation observation
+// for one completed 2xx OpenAI OAuth Codex turn. Safe to call on hot paths:
+// immediately no-ops when disabled, non-Codex OAuth, shadow account, or
+// non-frontier model.
+func (s *OpenAIGatewayService) reportCodexPassiveSignal(
+	account *Account,
+	resp *http.Response,
+	requestBody []byte,
+	upstreamModel string,
+	responseModel string,
+	observedTopP *float64,
+	transport string,
+) {
+	if s == nil || account == nil || resp == nil {
+		return
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return
+	}
+	if !account.UsesOpenAICodexProtocol() || account.IsShadow() || account.ID <= 0 {
+		return
+	}
+	reporter := s.getCodexPassiveSignalReporter()
+	if reporter == nil {
+		return
+	}
+	model := strings.TrimSpace(upstreamModel)
+	if model == "" {
+		model = strings.TrimSpace(responseModel)
+	}
+	if !shouldReportCodexPassiveSignalModel(model) {
+		return
+	}
+
+	var topP *float64
+	if observedTopP != nil && !math.IsNaN(*observedTopP) && !math.IsInf(*observedTopP, 0) {
+		val := *observedTopP
+		topP = &val
+	}
+
+	hdrs := extractCodexPassiveSignalHeaders(resp.Header)
+	reqID := strings.TrimSpace(resp.Header.Get("x-request-id"))
+	if reqID == "" {
+		reqID = strings.TrimSpace(resp.Header.Get("x-oai-request-id"))
+	}
+
+	reporter.Enqueue(openAICodexPassiveSignalPayload{
+		AccountID:            account.ID,
+		Model:                model,
+		ResponseHeaders:      hdrs,
+		ObservedTopP:         topP,
+		ResponseModel:        strings.TrimSpace(responseModel),
+		RequestSpecifiedTopP: requestBodyExplicitlySpecifiesTopP(requestBody),
+		Transport:            strings.TrimSpace(transport),
+		RequestID:            reqID,
+		Source:               "gateway",
+	})
+}

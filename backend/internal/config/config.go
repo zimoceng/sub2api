@@ -1146,6 +1146,8 @@ type GatewayConfig struct {
 	OpenAIScheduler GatewayOpenAISchedulerConfig `mapstructure:"openai_scheduler"`
 	// OpenAISessionContinuity: OpenAI 会话连贯优先调度策略配置（默认关闭，保持上游 v0.2.30 行为不变）
 	OpenAISessionContinuity GatewayOpenAISessionContinuityConfig `mapstructure:"openai_session_continuity"`
+	// OpenAICodexPassiveSignal: 将 OpenAI OAuth Codex 2xx 响应头与 SSE top_p 被动降智观测异步推送至 account-checker（默认关闭）
+	OpenAICodexPassiveSignal GatewayOpenAICodexPassiveSignalConfig `mapstructure:"openai_codex_passive_signal"`
 	// OpenAIHTTP2: OpenAI HTTP 上游协议策略（默认启用 HTTP/2，可按代理能力回退 HTTP/1.1）
 	OpenAIHTTP2 GatewayOpenAIHTTP2Config `mapstructure:"openai_http2"`
 	// OpenAIProxyStreamCircuit: Responses SSE 代理断流熔断策略。
@@ -1252,6 +1254,17 @@ type GatewayConfig struct {
 	// CNProviders: 国产 OpenAI 兼容供应商（kimi/zhipu/deepseek）的余额检测配置。
 	// 仅作用于 payg（按量付费）账号：周期探测余额，低于阈值则临时停调。
 	CNProviders GatewayCNProvidersConfig `mapstructure:"cn_providers"`
+}
+
+// GatewayOpenAICodexPassiveSignalConfig configures optional non-blocking
+// reporting of OpenAI OAuth Codex 2xx passive degradation signals to
+// sub2api-account-checker (`POST /api/passive-signals/codex`).
+type GatewayOpenAICodexPassiveSignalConfig struct {
+	Enabled        bool   `mapstructure:"enabled"`
+	EndpointURL    string `mapstructure:"endpoint_url"`
+	Token          string `mapstructure:"token"`
+	TimeoutSeconds int    `mapstructure:"timeout_seconds"`
+	QueueSize      int    `mapstructure:"queue_size"`
 }
 
 // GatewayGrokConfig holds Grok-specific gateway scheduling knobs.
@@ -2872,6 +2885,12 @@ func setEnvReachableDefaults() {
 	viper.SetDefault("gateway.openai_session_continuity.handoff_cache_ttl_seconds", 86400)
 	viper.SetDefault("gateway.openai_session_continuity.oauth_heavy_cold_start_fallback_max_waiting", 1)
 	viper.SetDefault("gateway.openai_session_continuity.preserve_api_key_sticky_on_5xx_spillover", true)
+
+	viper.SetDefault("gateway.openai_codex_passive_signal.enabled", false)
+	viper.SetDefault("gateway.openai_codex_passive_signal.endpoint_url", "")
+	viper.SetDefault("gateway.openai_codex_passive_signal.token", "")
+	viper.SetDefault("gateway.openai_codex_passive_signal.timeout_seconds", 3)
+	viper.SetDefault("gateway.openai_codex_passive_signal.queue_size", 256)
 
 	// server.trusted_proxies and security.forwarded_client_ip_headers are the
 	// other exception: load() distinguishes explicit configuration from absence

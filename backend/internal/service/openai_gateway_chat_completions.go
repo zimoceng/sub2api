@@ -531,6 +531,21 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	if handleErr == nil && account.IsShadow() && account.ParentAccountID != nil {
 		notifyOpenAIAutoReset(*account.ParentAccountID)
 	}
+	if handleErr == nil && result != nil {
+		passiveModel := upstreamModel
+		if passiveModel == "" {
+			passiveModel = originalModel
+		}
+		s.reportCodexPassiveSignal(
+			account,
+			resp,
+			responsesBody,
+			passiveModel,
+			observedUpstreamResponseModel(c),
+			observedUpstreamResponseTopP(c),
+			"http",
+		)
+	}
 
 	return result, handleErr
 }

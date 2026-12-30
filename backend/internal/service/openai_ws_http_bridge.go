@@ -1138,6 +1138,15 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurnWithTurnState(
 			)
 			if eventType != "response.failed" && upstreamTerminalEvent != "response.failed" {
 				s.maybeTriggerOpenAIHandoffCheckpointWithHeaders(ctx, account, resp.Header, body, handoffCompactionObserver.rawItem, mappedModel, token)
+				s.reportCodexPassiveSignal(
+					account,
+					resp,
+					body,
+					mappedModel,
+					responseModelObserver.Model(),
+					responseModelObserver.TopP(),
+					"http",
+				)
 			}
 			return resultWithUsage(), nil
 		}

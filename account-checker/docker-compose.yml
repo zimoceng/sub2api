@@ -1,0 +1,27 @@
+services:
+  sub2api-checker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: sub2api-checker
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "${CHECKER_BIND_HOST:-127.0.0.1}:${CHECKER_PORT:-65214}:8090"
+    environment:
+      - TZ=${TZ:-Asia/Shanghai}
+      - SUB2API_BASE_URL=${SUB2API_BASE_URL:-http://sub2api:8080}
+      - SUB2API_ADMIN_API_KEY=${SUB2API_ADMIN_API_KEY:-}
+      - CHECKER_DATA_DIR=/app/data
+      - CHECKER_PUBLIC_BASE_PATH=${CHECKER_PUBLIC_BASE_PATH:-/ext/account-checker}
+      - CHECKER_LOG_LEVEL=${CHECKER_LOG_LEVEL:-INFO}
+    volumes:
+      - ./data:/app/data
+    networks:
+      - sub2api_ext
+
+networks:
+  sub2api_ext:
+    external: true
+    name: ${SUB2API_DOCKER_NETWORK:-sub2api-docker_sub2api-network}
