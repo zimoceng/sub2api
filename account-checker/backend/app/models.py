@@ -276,6 +276,7 @@ class PassiveDegradedSettingsUpdate(BaseModel):
     consecutive_threshold: Optional[int] = Field(default=None, ge=1, le=10)
     probe_cooldown_min: Optional[int] = Field(default=None, ge=1, le=1440)
     ingest_token: Optional[str] = Field(default=None, max_length=256)
+    clear_ingest_token: Optional[bool] = None
 
     @field_validator("action", mode="before")
     @classmethod

@@ -656,7 +656,8 @@ async def batch_update_account_settings(
         if "strategy_id" in body.model_fields_set:
             patch["strategy_id"] = body.strategy_id or None
         if patch:
-            await state.db.update_account_state(aid, **patch)
+            async with state.scheduler.get_account_state_lock(aid):
+                await state.db.update_account_state(aid, **patch)
             updated += 1
 
     if body.action == "probe" and body.account_ids:
@@ -664,22 +665,25 @@ async def batch_update_account_settings(
     elif body.action == "release":
         for raw_aid in body.account_ids:
             aid_int = int(raw_aid)
-            async with state.scheduler.get_account_state_lock(aid_int):
-                state.state_machine.bump_state_epoch(aid_int)
+            async with state.scheduler.get_account_transition_lock(aid_int):
+                async with state.scheduler.get_account_state_lock(aid_int):
+                    state.state_machine.bump_state_epoch(aid_int)
                 await state.state_machine.manual_release(aid_int)
             action_count += 1
     elif body.action == "quarantine":
         for raw_aid in body.account_ids:
             aid_int = int(raw_aid)
-            async with state.scheduler.get_account_state_lock(aid_int):
-                state.state_machine.bump_state_epoch(aid_int)
+            async with state.scheduler.get_account_transition_lock(aid_int):
+                async with state.scheduler.get_account_state_lock(aid_int):
+                    state.state_machine.bump_state_epoch(aid_int)
                 await state.state_machine.manual_quarantine(aid_int)
             action_count += 1
     elif body.action == "minor_degrade":
         for raw_aid in body.account_ids:
             aid_int = int(raw_aid)
-            async with state.scheduler.get_account_state_lock(aid_int):
-                state.state_machine.bump_state_epoch(aid_int)
+            async with state.scheduler.get_account_transition_lock(aid_int):
+                async with state.scheduler.get_account_state_lock(aid_int):
+                    state.state_machine.bump_state_epoch(aid_int)
                 await state.state_machine.manual_minor_degrade(aid_int)
             action_count += 1
 
@@ -822,8 +826,9 @@ async def manual_quarantine_account(
     _admin: AdminPrincipal = Depends(require_admin),
     state: AppState = Depends(get_app_state),
 ) -> dict[str, Any]:
-    async with state.scheduler.get_account_state_lock(account_id):
-        state.state_machine.bump_state_epoch(account_id)
+    async with state.scheduler.get_account_transition_lock(account_id):
+        async with state.scheduler.get_account_state_lock(account_id):
+            state.state_machine.bump_state_epoch(account_id)
         updated = await state.state_machine.manual_quarantine(
             account_id,
             reason=body.reason,
@@ -839,8 +844,9 @@ async def manual_minor_degrade_account(
     _admin: AdminPrincipal = Depends(require_admin),
     state: AppState = Depends(get_app_state),
 ) -> dict[str, Any]:
-    async with state.scheduler.get_account_state_lock(account_id):
-        state.state_machine.bump_state_epoch(account_id)
+    async with state.scheduler.get_account_transition_lock(account_id):
+        async with state.scheduler.get_account_state_lock(account_id):
+            state.state_machine.bump_state_epoch(account_id)
         updated = await state.state_machine.manual_minor_degrade(
             account_id,
             reason=body.reason,
@@ -856,8 +862,9 @@ async def manual_release_account(
     _admin: AdminPrincipal = Depends(require_admin),
     state: AppState = Depends(get_app_state),
 ) -> dict[str, Any]:
-    async with state.scheduler.get_account_state_lock(account_id):
-        state.state_machine.bump_state_epoch(account_id)
+    async with state.scheduler.get_account_transition_lock(account_id):
+        async with state.scheduler.get_account_state_lock(account_id):
+            state.state_machine.bump_state_epoch(account_id)
         updated = await state.state_machine.manual_release(
             account_id,
             restore_groups=body.restore_groups,
@@ -938,7 +945,8 @@ async def update_account_settings(
             "strategy_id": body.strategy_id or None,
         }
 
-    updated = await state.db.update_account_state(account_id, **patch)
+    async with state.scheduler.get_account_state_lock(account_id):
+        updated = await state.db.update_account_state(account_id, **patch)
     log_parts: list[str] = []
     if "mode" in patch:
         log_parts.append(f"mode={patch['mode']}")

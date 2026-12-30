@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import {
   Check,
   Copy,
@@ -8,8 +8,10 @@ import {
   HeartPulse,
   Radar,
   RefreshCw,
+  RotateCcw,
   ShieldAlert,
-  Sparkles
+  Sparkles,
+  Trash2
 } from 'lucide-vue-next'
 import type {
   KeepaliveReasoningEffort,
@@ -32,6 +34,37 @@ const showIngestToken = ref(false)
 const copiedToken = ref(false)
 const isPromptsEditing = ref(false)
 const localPromptsText = ref((props.keepaliveConfig.prompts || []).join('\n'))
+
+const draftPlaintextToken = computed(() => (props.passiveConfig.ingest_token || '').trim())
+const hasDraftPlaintextToken = computed(
+  () => draftPlaintextToken.value.length > 0 && !draftPlaintextToken.value.includes('****')
+)
+const isClearTokenMarked = computed(() => Boolean(props.passiveConfig.clear_ingest_token))
+const hasSavedIngestToken = computed(
+  () => Boolean(props.passiveConfig.has_ingest_token) && !isClearTokenMarked.value
+)
+const maskedSavedToken = computed(
+  () => (props.passiveConfig.ingest_token_masked || '').trim() || '********'
+)
+const canRevealOrCopyToken = computed(() => hasDraftPlaintextToken.value)
+const ingestTokenPlaceholder = computed(() => {
+  if (isClearTokenMarked.value) {
+    return '保存后将清空 Token（回退为 Admin API Key）'
+  }
+  if (hasSavedIngestToken.value) {
+    return `已配置（${maskedSavedToken.value}），留空保持不变`
+  }
+  return '留空则使用 Admin API Key'
+})
+
+watch(
+  () => props.passiveConfig.ingest_token,
+  (val) => {
+    if (!(val || '').trim()) {
+      showIngestToken.value = false
+    }
+  }
+)
 
 watch(
   () => props.keepaliveConfig.prompts,
@@ -165,9 +198,26 @@ function handlePromptsBlur() {
   patchKeepalive({ prompts: finalPrompts })
 }
 
+function handleIngestTokenInput(e: Event) {
+  const value = (e.target as HTMLInputElement).value
+  if (!value.trim()) {
+    showIngestToken.value = false
+  }
+  patchPassive({
+    ingest_token: value,
+    clear_ingest_token: false
+  })
+}
+
+function toggleRevealIngestToken() {
+  if (!canRevealOrCopyToken.value) return
+  showIngestToken.value = !showIngestToken.value
+}
+
 async function copyIngestToken() {
-  const token = (props.passiveConfig.ingest_token || '').trim()
-  if (!token) return
+  if (!canRevealOrCopyToken.value) return
+  const token = draftPlaintextToken.value
+  if (!token || token.includes('****')) return
   try {
     await navigator.clipboard.writeText(token)
     copiedToken.value = true
@@ -189,8 +239,26 @@ function generateIngestToken() {
     }
   }
   const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
-  patchPassive({ ingest_token: `chk_${hex}` })
+  patchPassive({
+    ingest_token: `chk_${hex}`,
+    clear_ingest_token: false
+  })
   showIngestToken.value = true
+}
+
+function markClearIngestToken() {
+  showIngestToken.value = false
+  copiedToken.value = false
+  patchPassive({
+    ingest_token: '',
+    clear_ingest_token: true
+  })
+}
+
+function cancelClearIngestToken() {
+  patchPassive({
+    clear_ingest_token: false
+  })
 }
 
 const actionOptions: { value: PassiveDegradedAction; label: string; desc: string }[] = [
@@ -362,29 +430,40 @@ const commonTimezones = [
             <div class="flex items-center gap-1">
               <div class="relative flex-1 min-w-0">
                 <input
-                  :type="showIngestToken ? 'text' : 'password'"
+                  :type="showIngestToken && canRevealOrCopyToken ? 'text' : 'password'"
                   autocomplete="off"
                   spellcheck="false"
                   class="input-base py-2 pr-14 font-mono text-[11.5px]"
                   :value="passiveConfig.ingest_token"
-                  placeholder="留空则使用 Admin API Key"
-                  @input="patchPassive({ ingest_token: ($event.target as HTMLInputElement).value })"
+                  :placeholder="ingestTokenPlaceholder"
+                  @input="handleIngestTokenInput"
                 />
                 <div class="absolute right-1.5 top-1/2 -translate-y-1/2 flex items-center gap-0.5">
                   <button
                     type="button"
-                    class="p-1 rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
-                    :title="showIngestToken ? '隐藏 Token' : '显示 Token'"
-                    @click="showIngestToken = !showIngestToken"
+                    class="p-1 rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 disabled:opacity-40 disabled:cursor-not-allowed"
+                    :disabled="!canRevealOrCopyToken"
+                    :title="
+                      canRevealOrCopyToken
+                        ? showIngestToken
+                          ? '隐藏 Token'
+                          : '显示 Token'
+                        : '已保存 Token 已脱敏隐藏，如需复制请点击「随机生成」后复制并保存'
+                    "
+                    @click="toggleRevealIngestToken"
                   >
-                    <EyeOff v-if="showIngestToken" class="w-3.5 h-3.5" />
+                    <EyeOff v-if="showIngestToken && canRevealOrCopyToken" class="w-3.5 h-3.5" />
                     <Eye v-else class="w-3.5 h-3.5" />
                   </button>
                   <button
                     type="button"
-                    class="p-1 rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 disabled:opacity-40"
-                    :disabled="!passiveConfig.ingest_token"
-                    title="复制 Token"
+                    class="p-1 rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 disabled:opacity-40 disabled:cursor-not-allowed"
+                    :disabled="!canRevealOrCopyToken"
+                    :title="
+                      canRevealOrCopyToken
+                        ? '复制新明文 Token'
+                        : '已保存 Token 已脱敏隐藏，如需复制请点击「随机生成」后复制并保存'
+                    "
                     @click="copyIngestToken"
                   >
                     <Check v-if="copiedToken" class="w-3.5 h-3.5 text-emerald-500" />
@@ -400,8 +479,35 @@ const commonTimezones = [
               >
                 <RefreshCw class="w-3.5 h-3.5" />
               </button>
+              <button
+                v-if="hasSavedIngestToken && !isClearTokenMarked"
+                type="button"
+                class="btn-outline px-2 py-2 shrink-0 text-rose-600 dark:text-rose-400 border-rose-200 dark:border-rose-800/70 hover:bg-rose-50 dark:hover:bg-rose-950/40"
+                title="清空 Token（保存后生效）"
+                @click="markClearIngestToken"
+              >
+                <Trash2 class="w-3.5 h-3.5" />
+              </button>
+              <button
+                v-else-if="isClearTokenMarked"
+                type="button"
+                class="btn-outline px-2 py-2 shrink-0 text-amber-600 dark:text-amber-400 border-amber-300 dark:border-amber-700 hover:bg-amber-50 dark:hover:bg-amber-950/40"
+                title="撤销清空 Token"
+                @click="cancelClearIngestToken"
+              >
+                <RotateCcw class="w-3.5 h-3.5" />
+              </button>
             </div>
-            <p class="mt-1 text-[10.5px] text-slate-400">
+            <p v-if="isClearTokenMarked" class="mt-1 text-[10.5px] text-amber-600 dark:text-amber-400">
+              已标记清空 Token，点击「保存并完成」后生效（或点右侧撤销保留原 Token）
+            </p>
+            <p v-else-if="hasDraftPlaintextToken" class="mt-1 text-[10.5px] text-emerald-600 dark:text-emerald-400">
+              已填入新明文 Token，可点击上方复制按钮复制并点击「保存并完成」生效
+            </p>
+            <p v-else-if="hasSavedIngestToken" class="mt-1 text-[10.5px] text-slate-500 dark:text-slate-400">
+              已保存 Token（<span class="font-mono">{{ maskedSavedToken }}</span>）已脱敏隐藏，留空保存保持不变；如需复制请点「随机生成」后复制并保存
+            </p>
+            <p v-else class="mt-1 text-[10.5px] text-slate-400">
               供 <span class="font-mono">POST /api/passive-signals/codex</span> 携带 <span class="font-mono">X-Passive-Token</span>
             </p>
           </div>

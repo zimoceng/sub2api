@@ -584,3 +584,58 @@ func TestBufferedCompatResponsesObserveTopP(t *testing.T) {
 		require.InDelta(t, 0.98, *topP, 1e-6)
 	})
 }
+
+func TestOpenAICodexPassiveSignalCloseCancelsHungDownstreamQuickly(t *testing.T) {
+	var (
+		started    atomic.Int32
+		allBlocked = make(chan struct{})
+		releaseSrv = make(chan struct{})
+		once       sync.Once
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if started.Add(1) >= openAICodexPassiveSignalWorkers {
+			once.Do(func() { close(allBlocked) })
+		}
+		select {
+		case <-r.Context().Done():
+			return
+		case <-releaseSrv:
+			return
+		case <-time.After(10 * time.Second):
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer srv.Close()
+	defer close(releaseSrv)
+
+	reporter := newOpenAICodexPassiveSignalReporter(config.GatewayOpenAICodexPassiveSignalConfig{
+		Enabled:        true,
+		EndpointURL:    srv.URL,
+		Token:          "tok-hung-close",
+		TimeoutSeconds: 10,
+		QueueSize:      64,
+	})
+	require.NotNil(t, reporter)
+
+	// Fill more items than worker count so both in-flight requests and queued items exist
+	for i := 0; i < openAICodexPassiveSignalWorkers*4; i++ {
+		require.True(t, reporter.Enqueue(openAICodexPassiveSignalPayload{
+			AccountID: int64(500 + i),
+			Model:     "gpt-6.3-astra",
+			Source:    "gateway",
+		}))
+	}
+
+	select {
+	case <-allBlocked:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for workers to enter hung downstream handler (started=%d)", started.Load())
+	}
+
+	startClose := time.Now()
+	reporter.Close()
+	elapsed := time.Since(startClose)
+
+	require.LessOrEqual(t, elapsed, 3*time.Second, "Close() must cancel hung checker requests within drain grace period (~2s), took %v", elapsed)
+	require.GreaterOrEqual(t, elapsed, 1500*time.Millisecond, "Close() should grant drain grace window before hard cancel, took %v", elapsed)
+}

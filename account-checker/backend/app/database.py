@@ -190,6 +190,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         "reasoning_effort": "medium",
         "codex_user_agent": "codex_cli_rs/0.177.3 (Ubuntu 22.4.0; x86_64) xterm-256color",
         "codex_client_version": "0.177.3",
+        "codex_compress_zstd": True,
         "timeout_seconds": 90,
         "max_tokens": 1024,
         "use_proxy": True,
@@ -234,6 +235,8 @@ PUBLIC_SETTINGS_KEYS = (
 )
 
 ADMIN_KEY_SETTING_NAME = "sub2api_admin_api_key"
+LEGACY_CODEX_CLIENT_VERSION = "0.179.0"
+LEGACY_CODEX_USER_AGENT = "codex_cli_rs/0.179.0 (Ubuntu 22.4.0; x86_64) xterm-256color"
 
 
 def _merge_dict_defaults(defaults: dict[str, Any], saved: Any) -> dict[str, Any]:
@@ -541,6 +544,30 @@ class Database:
                     "INSERT OR IGNORE INTO plugin_settings (key, value_json, updated_at) VALUES (?, ?, ?)",
                     (key, json.dumps(value, ensure_ascii=False), now),
                 )
+            # Idempotent targeted migration: upgrade legacy 0.179.0 defaults to 0.177.3
+            # without clobbering any user-customized client version or User-Agent.
+            cur = await self.conn.execute(
+                "SELECT value_json FROM plugin_settings WHERE key = 'request_config'"
+            )
+            row = await cur.fetchone()
+            if row is not None:
+                try:
+                    req_cfg = json.loads(row["value_json"])
+                except json.JSONDecodeError:
+                    req_cfg = None
+                if isinstance(req_cfg, dict):
+                    migrated = False
+                    if req_cfg.get("codex_client_version") == LEGACY_CODEX_CLIENT_VERSION:
+                        req_cfg["codex_client_version"] = DEFAULT_SETTINGS["request_config"]["codex_client_version"]
+                        migrated = True
+                    if req_cfg.get("codex_user_agent") == LEGACY_CODEX_USER_AGENT:
+                        req_cfg["codex_user_agent"] = DEFAULT_SETTINGS["request_config"]["codex_user_agent"]
+                        migrated = True
+                    if migrated:
+                        await self.conn.execute(
+                            "UPDATE plugin_settings SET value_json = ?, updated_at = ? WHERE key = 'request_config'",
+                            (json.dumps(req_cfg, ensure_ascii=False), now),
+                        )
             await self.conn.commit()
 
     # ------------------------------------------------------------------

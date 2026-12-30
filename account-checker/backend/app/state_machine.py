@@ -409,10 +409,29 @@ class AccountStateMachine:
         self.sub2api = sub2api
         self.notifier = notifier
         self._proxy_assignment_lock = asyncio.Lock()
+        self._account_transition_locks: dict[int, asyncio.Lock] = {}
         self._account_state_locks: dict[int, asyncio.Lock] = {}
         self._account_state_epochs: dict[int, int] = {}
 
+    def get_account_transition_lock(self, account_id: int) -> asyncio.Lock:
+        """Per-account lock serializing slow remote state transitions (sub2api/proxy/notifier IO).
+
+        Lock DAG: probe_lock -> transition_lock -> state_lock -> db._lock.
+        Never held by fast passive-signal ingestion so remote IO never blocks POST /api/passive-signals/codex.
+        """
+        aid = int(account_id)
+        lock = self._account_transition_locks.get(aid)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._account_transition_locks[aid] = lock
+        return lock
+
     def get_account_state_lock(self, account_id: int) -> asyncio.Lock:
+        """Lightweight per-account lock ONLY for pure local SQLite state reads/writes and epoch checks.
+
+        STRICT INVARIANT: Never await any remote/network IO (sub2api, proxy test, notifier, prober)
+        while holding state_lock, and never acquire transition_lock or probe_lock inside state_lock.
+        """
         aid = int(account_id)
         lock = self._account_state_locks.get(aid)
         if lock is None:
@@ -1685,35 +1704,35 @@ class AccountStateMachine:
                 }
             )
 
-        updated = await self.db.update_account_state(account_id, **state_patch)
-
-        await self.db.record_state_transition(
-            account_id,
-            prev_state,
-            "minor_degraded",
-            reason=reason,
-            at=now_dt,
-        )
-
         action_label = "手动移入微降智" if manual else "进入微降智观察"
-        await self.db.add_log(
-            "WARNING",
-            "upstream_503",
-            f"{action_label}: {reason}（移入 {minor_group_name}，等待约 {effective_wait_min} 分钟后于 {retest_iso} 执行糖果复测）",
-            account_id=account_id,
-            account_name=account_name,
-            details={
-                "reason": reason,
-                "retest_wait_min": wait_min,
-                "effective_wait_min": effective_wait_min,
-                "minor_retest_at": retest_iso,
-                "original_group_ids": original_group_ids,
-                "original_schedulable": original_schedulable,
-                "minor_group_id": minor_group_id,
-                "disable_scheduling_while_waiting": disable_sched,
-            },
-            created_at=now_iso,
-        )
+        async with self.get_account_state_lock(account_id):
+            updated = await self.db.update_account_state(account_id, **state_patch)
+            self.bump_state_epoch(account_id)
+            await self.db.record_state_transition(
+                account_id,
+                prev_state,
+                "minor_degraded",
+                reason=reason,
+                at=now_dt,
+            )
+            await self.db.add_log(
+                "WARNING",
+                "upstream_503",
+                f"{action_label}: {reason}（移入 {minor_group_name}，等待约 {effective_wait_min} 分钟后于 {retest_iso} 执行糖果复测）",
+                account_id=account_id,
+                account_name=account_name,
+                details={
+                    "reason": reason,
+                    "retest_wait_min": wait_min,
+                    "effective_wait_min": effective_wait_min,
+                    "minor_retest_at": retest_iso,
+                    "original_group_ids": original_group_ids,
+                    "original_schedulable": original_schedulable,
+                    "minor_group_id": minor_group_id,
+                    "disable_scheduling_while_waiting": disable_sched,
+                },
+                created_at=now_iso,
+            )
 
         try:
             await self.notifier.send(
@@ -1847,54 +1866,54 @@ class AccountStateMachine:
         )
         next_iso = to_iso(next_check) or ""
 
-        updated = await self.db.update_account_state(
-            account_id,
-            health_state="normal",
-            consecutive_503=0,
-            consecutive_degraded=0,
-            passive_degraded_streak=0,
-            recovery_pass_count=0,
-            retest_fail_count=0,
-            original_schedulable=None,
-            original_proxy_id=None,
-            isolation_proxy_applied=0,
-            minor_retest_status=None,
-            minor_retest_at=None,
-            minor_entered_at=None,
-            minor_reason=None,
-            keepalive_session_id=None,
-            keepalive_turn_state=None,
-            keepalive_history=None,
-            next_keepalive_at=None,
-            next_check_at=next_iso,
-        )
-
-        await self.db.record_state_transition(
-            account_id,
-            prev_state,
-            "normal",
-            reason=reason,
-            at=now_dt,
-        )
-
         action_label = "手动恢复微降智账号至原分组" if manual else "微降智自动恢复原分组"
         paused_note = "；原账号进入观察前即为停单状态，自动恢复时不强制开启调度" if skipped_auto_enable else ""
-        await self.db.add_log(
-            "INFO",
-            "recovery",
-            f"{action_label}: {reason}（已恢复正常巡检，下次检测 {next_iso}{paused_note}）",
-            account_id=account_id,
-            account_name=account_name,
-            details={
-                "restored_group_ids": target_group_ids if target_group_ids is not _UNSET else None,
-                "enable_schedulable": should_enable_schedulable,
-                "requested_enable_schedulable": enable_schedulable,
-                "force_enable_schedulable": force_enable_schedulable,
-                "original_schedulable": original_schedulable,
-                "next_check_at": next_iso,
-            },
-            created_at=now_iso,
-        )
+        async with self.get_account_state_lock(account_id):
+            updated = await self.db.update_account_state(
+                account_id,
+                health_state="normal",
+                consecutive_503=0,
+                consecutive_degraded=0,
+                passive_degraded_streak=0,
+                recovery_pass_count=0,
+                retest_fail_count=0,
+                original_schedulable=None,
+                original_proxy_id=None,
+                isolation_proxy_applied=0,
+                minor_retest_status=None,
+                minor_retest_at=None,
+                minor_entered_at=None,
+                minor_reason=None,
+                keepalive_session_id=None,
+                keepalive_turn_state=None,
+                keepalive_history=None,
+                next_keepalive_at=None,
+                next_check_at=next_iso,
+            )
+            self.bump_state_epoch(account_id)
+            await self.db.record_state_transition(
+                account_id,
+                prev_state,
+                "normal",
+                reason=reason,
+                at=now_dt,
+            )
+            await self.db.add_log(
+                "INFO",
+                "recovery",
+                f"{action_label}: {reason}（已恢复正常巡检，下次检测 {next_iso}{paused_note}）",
+                account_id=account_id,
+                account_name=account_name,
+                details={
+                    "restored_group_ids": target_group_ids if target_group_ids is not _UNSET else None,
+                    "enable_schedulable": should_enable_schedulable,
+                    "requested_enable_schedulable": enable_schedulable,
+                    "force_enable_schedulable": force_enable_schedulable,
+                    "original_schedulable": original_schedulable,
+                    "next_check_at": next_iso,
+                },
+                created_at=now_iso,
+            )
 
         try:
             await self.notifier.send(
@@ -1925,6 +1944,8 @@ class AccountStateMachine:
         cooldown_days: Optional[float] = None,
         now: Optional[datetime] = None,
         manual: bool = False,
+        abort_on_stop_failure: bool = False,
+        reset_passive_streak: bool = False,
     ) -> dict[str, Any]:
         now_dt = now or utc_now()
         now_iso = to_iso(now_dt) or ""
@@ -1983,6 +2004,8 @@ class AccountStateMachine:
                     account_id=account_id,
                     account_name=account_name,
                 )
+                if abort_on_stop_failure:
+                    raise RuntimeError(f"远程停单失败，未切换隔离状态以待重试: {exc}") from exc
 
         # 2. Update degraded group & notes safely
         new_group_ids: Any = _UNSET
@@ -2038,53 +2061,56 @@ class AccountStateMachine:
             if (already_quarantined and state.get("quarantine_started_at"))
             else now_iso
         )
-        updated = await self.db.update_account_state(
-            account_id,
-            health_state="quarantined",
-            consecutive_503=0,
-            recovery_pass_count=0,
-            original_group_ids=original_group_ids,
-            original_notes=original_notes,
-            original_schedulable=original_schedulable,
-            original_proxy_id=original_proxy_id,
-            isolation_proxy_applied=1 if iso_applied else 0,
-            degraded_group_id=degraded_group_id,
-            minor_retest_status=None,
-            minor_retest_at=None,
-            minor_entered_at=None,
-            minor_reason=None,
-            quarantine_started_at=q_started_at,
-            quarantine_until=until_iso,
-            quarantine_reason=reason,
-            next_check_at=until_iso,
-        )
-
-        await self.db.record_state_transition(
-            account_id,
-            prev_state,
-            "quarantined",
-            reason=reason,
-            at=now_dt,
-        )
+        quarantine_fields: dict[str, Any] = {
+            "health_state": "quarantined",
+            "consecutive_503": 0,
+            "recovery_pass_count": 0,
+            "original_group_ids": original_group_ids,
+            "original_notes": original_notes,
+            "original_schedulable": original_schedulable,
+            "original_proxy_id": original_proxy_id,
+            "isolation_proxy_applied": 1 if iso_applied else 0,
+            "degraded_group_id": degraded_group_id,
+            "minor_retest_status": None,
+            "minor_retest_at": None,
+            "minor_entered_at": None,
+            "minor_reason": None,
+            "quarantine_started_at": q_started_at,
+            "quarantine_until": until_iso,
+            "quarantine_reason": reason,
+            "next_check_at": until_iso,
+        }
+        if reset_passive_streak:
+            quarantine_fields["passive_degraded_streak"] = 0
 
         action_label = "手动降智隔离" if manual else "自动降智隔离"
-        await self.db.add_log(
-            "WARNING",
-            "quarantine",
-            f"{action_label}: {reason}（冷却 {days:g} 天，预计复测 {until_iso}）",
-            account_id=account_id,
-            account_name=account_name,
-            details={
-                "reason": reason,
-                "cooldown_days": days,
-                "quarantine_until": until_iso,
-                "original_group_ids": original_group_ids,
-                "original_schedulable": original_schedulable,
-                "degraded_group_id": degraded_group_id,
-                "auto_stop_schedulable": auto_stop,
-            },
-            created_at=now_iso,
-        )
+        async with self.get_account_state_lock(account_id):
+            updated = await self.db.update_account_state(account_id, **quarantine_fields)
+            self.bump_state_epoch(account_id)
+            await self.db.record_state_transition(
+                account_id,
+                prev_state,
+                "quarantined",
+                reason=reason,
+                at=now_dt,
+            )
+            await self.db.add_log(
+                "WARNING",
+                "quarantine",
+                f"{action_label}: {reason}（冷却 {days:g} 天，预计复测 {until_iso}）",
+                account_id=account_id,
+                account_name=account_name,
+                details={
+                    "reason": reason,
+                    "cooldown_days": days,
+                    "quarantine_until": until_iso,
+                    "original_group_ids": original_group_ids,
+                    "original_schedulable": original_schedulable,
+                    "degraded_group_id": degraded_group_id,
+                    "auto_stop_schedulable": auto_stop,
+                },
+                created_at=now_iso,
+            )
 
         try:
             await self.notifier.send(
@@ -2220,57 +2246,57 @@ class AccountStateMachine:
         )
         next_iso = to_iso(next_check) or ""
 
-        updated = await self.db.update_account_state(
-            account_id,
-            health_state="normal",
-            consecutive_503=0,
-            consecutive_degraded=0,
-            passive_degraded_streak=0,
-            recovery_pass_count=0,
-            retest_fail_count=0,
-            original_schedulable=None,
-            original_proxy_id=None,
-            isolation_proxy_applied=0,
-            minor_retest_status=None,
-            minor_retest_at=None,
-            minor_entered_at=None,
-            minor_reason=None,
-            quarantine_started_at=None,
-            quarantine_until=None,
-            quarantine_reason="",
-            keepalive_session_id=None,
-            keepalive_turn_state=None,
-            keepalive_history=None,
-            next_keepalive_at=None,
-            next_check_at=next_iso,
-        )
-
-        await self.db.record_state_transition(
-            account_id,
-            prev_state,
-            "normal",
-            reason=reason,
-            at=now_dt,
-        )
-
         action_label = "手动解除隔离" if manual else "自动复测恢复"
         paused_note = "；原账号进入观察前即为停单状态，自动恢复时不强制开启调度" if skipped_auto_enable else ""
-        await self.db.add_log(
-            "INFO",
-            "recovery",
-            f"{action_label}: {reason}（已恢复正常巡检，下次检测 {next_iso}{paused_note}）",
-            account_id=account_id,
-            account_name=account_name,
-            details={
-                "restored_group_ids": target_group_ids if target_group_ids is not _UNSET else None,
-                "enable_schedulable": should_enable_schedulable,
-                "requested_enable_schedulable": enable_schedulable,
-                "force_enable_schedulable": force_enable_schedulable,
-                "original_schedulable": original_schedulable,
-                "next_check_at": next_iso,
-            },
-            created_at=now_iso,
-        )
+        async with self.get_account_state_lock(account_id):
+            updated = await self.db.update_account_state(
+                account_id,
+                health_state="normal",
+                consecutive_503=0,
+                consecutive_degraded=0,
+                passive_degraded_streak=0,
+                recovery_pass_count=0,
+                retest_fail_count=0,
+                original_schedulable=None,
+                original_proxy_id=None,
+                isolation_proxy_applied=0,
+                minor_retest_status=None,
+                minor_retest_at=None,
+                minor_entered_at=None,
+                minor_reason=None,
+                quarantine_started_at=None,
+                quarantine_until=None,
+                quarantine_reason="",
+                keepalive_session_id=None,
+                keepalive_turn_state=None,
+                keepalive_history=None,
+                next_keepalive_at=None,
+                next_check_at=next_iso,
+            )
+            self.bump_state_epoch(account_id)
+            await self.db.record_state_transition(
+                account_id,
+                prev_state,
+                "normal",
+                reason=reason,
+                at=now_dt,
+            )
+            await self.db.add_log(
+                "INFO",
+                "recovery",
+                f"{action_label}: {reason}（已恢复正常巡检，下次检测 {next_iso}{paused_note}）",
+                account_id=account_id,
+                account_name=account_name,
+                details={
+                    "restored_group_ids": target_group_ids if target_group_ids is not _UNSET else None,
+                    "enable_schedulable": should_enable_schedulable,
+                    "requested_enable_schedulable": enable_schedulable,
+                    "force_enable_schedulable": force_enable_schedulable,
+                    "original_schedulable": original_schedulable,
+                    "next_check_at": next_iso,
+                },
+                created_at=now_iso,
+            )
 
         try:
             await self.notifier.send(
@@ -2420,15 +2446,6 @@ class AccountStateMachine:
                 new_fail = int(state.get("retest_fail_count") or 0) + 1
                 policy = str(strategy.get("on_retest_fail") or "extend_cooldown").lower()
                 if policy == "manual_hold":
-                    state = await self.db.update_account_state(
-                        account_id,
-                        health_state="manual_hold",
-                        recovery_pass_count=0,
-                        retest_fail_count=new_fail,
-                        quarantine_until=None,
-                        quarantine_reason=degraded_reason,
-                        next_check_at=None,
-                    )
                     if naming.get("annotate_notes", True):
                         try:
                             fresh_acc = await self.sub2api.get_account(account_id)
@@ -2444,22 +2461,33 @@ class AccountStateMachine:
                         except Exception as exc:
                             logger.warning("Failed updating manual_hold notes for account %s: %s", account_id, exc)
 
-                    await self.db.record_state_transition(
-                        account_id,
-                        prev_state,
-                        "manual_hold",
-                        reason=f"满期复测仍降智 (第{new_fail}次)，转待人工处理: {degraded_reason}",
-                        at=now_dt,
-                    )
-                    await self.db.add_log(
-                        "WARNING",
-                        "quarantine",
-                        f"冷却期满复测仍降智 (第{new_fail}次)，已转为持续降智·待人工处理",
-                        account_id=account_id,
-                        account_name=account_name,
-                        details={"retest_fail_count": new_fail, "reason": degraded_reason},
-                        created_at=now_iso,
-                    )
+                    async with self.get_account_state_lock(account_id):
+                        state = await self.db.update_account_state(
+                            account_id,
+                            health_state="manual_hold",
+                            recovery_pass_count=0,
+                            retest_fail_count=new_fail,
+                            quarantine_until=None,
+                            quarantine_reason=degraded_reason,
+                            next_check_at=None,
+                        )
+                        self.bump_state_epoch(account_id)
+                        await self.db.record_state_transition(
+                            account_id,
+                            prev_state,
+                            "manual_hold",
+                            reason=f"满期复测仍降智 (第{new_fail}次)，转待人工处理: {degraded_reason}",
+                            at=now_dt,
+                        )
+                        await self.db.add_log(
+                            "WARNING",
+                            "quarantine",
+                            f"冷却期满复测仍降智 (第{new_fail}次)，已转为持续降智·待人工处理",
+                            account_id=account_id,
+                            account_name=account_name,
+                            details={"retest_fail_count": new_fail, "reason": degraded_reason},
+                            created_at=now_iso,
+                        )
                     try:
                         await self.notifier.send(
                             auto_sched,
@@ -2495,36 +2523,38 @@ class AccountStateMachine:
                         except Exception as exc:
                             logger.warning("Failed updating extended notes for account %s: %s", account_id, exc)
 
-                    state = await self.db.update_account_state(
-                        account_id,
-                        health_state="quarantined",
-                        recovery_pass_count=0,
-                        retest_fail_count=new_fail,
-                        quarantine_until=new_until_iso,
-                        quarantine_reason=degraded_reason,
-                        next_check_at=new_until_iso,
-                    )
-                    if prev_state != "quarantined":
-                        await self.db.record_state_transition(
+                    async with self.get_account_state_lock(account_id):
+                        state = await self.db.update_account_state(
                             account_id,
-                            prev_state,
-                            "quarantined",
-                            reason=f"复测仍降智，顺延冷却 {cooldown_days:g} 天",
-                            at=now_dt,
+                            health_state="quarantined",
+                            recovery_pass_count=0,
+                            retest_fail_count=new_fail,
+                            quarantine_until=new_until_iso,
+                            quarantine_reason=degraded_reason,
+                            next_check_at=new_until_iso,
                         )
-                    await self.db.add_log(
-                        "WARNING",
-                        "quarantine",
-                        f"冷却期满复测仍降智 (第{new_fail}次)，顺延隔离 {cooldown_days:g} 天至 {new_until_iso}",
-                        account_id=account_id,
-                        account_name=account_name,
-                        details={
-                            "retest_fail_count": new_fail,
-                            "quarantine_until": new_until_iso,
-                            "reason": degraded_reason,
-                        },
-                        created_at=now_iso,
-                    )
+                        self.bump_state_epoch(account_id)
+                        if prev_state != "quarantined":
+                            await self.db.record_state_transition(
+                                account_id,
+                                prev_state,
+                                "quarantined",
+                                reason=f"复测仍降智，顺延冷却 {cooldown_days:g} 天",
+                                at=now_dt,
+                            )
+                        await self.db.add_log(
+                            "WARNING",
+                            "quarantine",
+                            f"冷却期满复测仍降智 (第{new_fail}次)，顺延隔离 {cooldown_days:g} 天至 {new_until_iso}",
+                            account_id=account_id,
+                            account_name=account_name,
+                            details={
+                                "retest_fail_count": new_fail,
+                                "quarantine_until": new_until_iso,
+                                "reason": degraded_reason,
+                            },
+                            created_at=now_iso,
+                        )
                     try:
                         await self.notifier.send(
                             auto_sched,
@@ -2975,21 +3005,54 @@ class AccountStateMachine:
                 if isinstance(r.passive_signal, dict):
                     passive_obs = r.passive_signal
             if passive_obs is not None:
-                passive_res = await self.record_passive_signal(
-                    account_id=account_id,
-                    observation=passive_obs,
-                    source="probe",
-                    account_hint=account,
-                    allow_trigger_probe=False,
-                    allow_quarantine=(
-                        overall_status != "degraded"
-                        and str(state.get("health_state") or "")
-                        not in ("quarantined", "recovering", "manual_hold", "minor_degraded")
-                    ),
-                    now=now_dt,
+                can_passive_quarantine = (
+                    overall_status != "degraded"
+                    and str(state.get("health_state") or "")
+                    not in ("quarantined", "recovering", "manual_hold", "minor_degraded")
                 )
-                if passive_res.get("health_state"):
-                    state = await self.db.get_account_state(account_id) or state
+                async with self.get_account_state_lock(account_id):
+                    passive_res = await self.record_passive_signal(
+                        account_id=account_id,
+                        observation=passive_obs,
+                        source="probe",
+                        account_hint=account,
+                        allow_trigger_probe=False,
+                        allow_quarantine=False,
+                        skip_remote_fetch=True,
+                        now=now_dt,
+                    )
+                    latest_st = await self.db.get_account_state(account_id) or state
+                if can_passive_quarantine and passive_res.get("should_quarantine"):
+                    q_reason = str(passive_res.get("quarantine_reason") or "被动降智命中")
+                    try:
+                        state = await self.enter_quarantine(
+                            account=account,
+                            state=latest_st,
+                            strategy=strategy,
+                            settings=settings,
+                            reason=q_reason,
+                            now=now_dt,
+                            manual=False,
+                            abort_on_stop_failure=True,
+                            reset_passive_streak=True,
+                        )
+                    except Exception as exc:
+                        logger.error(
+                            "Passive quarantine during probe failed for account %s (keeping streak for retry): %s",
+                            account_id,
+                            exc,
+                        )
+                        await self.db.add_log(
+                            "ERROR",
+                            "passive_degraded",
+                            f"探测顺带被动隔离失败（未确认停单，保留连续计数以便补偿）: {exc}",
+                            account_id=account_id,
+                            account_name=account_name,
+                            created_at=now_iso,
+                        )
+                        state = await self.db.get_account_state(account_id) or latest_st
+                else:
+                    state = latest_st
 
         return ProbeRunSummary(
             run_id=run_id,
@@ -3133,17 +3196,26 @@ class AccountStateMachine:
             q_reason = f"被动降智命中 ({new_streak}/{threshold}, {source}): {detail}"
             if allow_quarantine:
                 strategy, _ = resolve_account_strategy(account, updated, settings)
-                updated = await self.enter_quarantine(
-                    account=account,
-                    state=updated,
-                    strategy=strategy,
-                    settings=settings,
-                    reason=q_reason,
-                    now=now_dt,
-                    manual=False,
-                )
-                updated = await self.db.update_account_state(aid, passive_degraded_streak=0)
-                action_taken = "quarantined"
+                try:
+                    updated = await self.enter_quarantine(
+                        account=account,
+                        state=updated,
+                        strategy=strategy,
+                        settings=settings,
+                        reason=q_reason,
+                        now=now_dt,
+                        manual=False,
+                        abort_on_stop_failure=True,
+                        reset_passive_streak=True,
+                    )
+                    action_taken = "quarantined"
+                except Exception as exc:
+                    logger.error(
+                        "Direct passive quarantine failed for account %s (preserving streak for retry): %s",
+                        aid,
+                        exc,
+                    )
+                    action_taken = "quarantine_failed"
             else:
                 action_taken = "quarantine_scheduled"
                 should_quarantine = True
@@ -3206,7 +3278,8 @@ class AccountStateMachine:
         except Exception:
             existing = await self.db.get_account_state(account_id)
             account = (existing or {}).get("cached_account") or {"id": account_id, "name": f"#{account_id}", "platform": "openai"}
-        state = await self.db.ensure_account_state(account_id, cached_account=account)
+        async with self.get_account_state_lock(account_id):
+            state = await self.db.ensure_account_state(account_id, cached_account=account)
         strategy, _ = resolve_account_strategy(account, state, settings)
         return await self.enter_quarantine(
             account=account,
@@ -3237,7 +3310,8 @@ class AccountStateMachine:
                 "name": f"#{account_id}",
                 "platform": "openai",
             }
-        state = await self.db.ensure_account_state(account_id, cached_account=account)
+        async with self.get_account_state_lock(account_id):
+            state = await self.db.ensure_account_state(account_id, cached_account=account)
         return await self.enter_minor_degraded(
             account=account,
             state=state,
@@ -3262,7 +3336,8 @@ class AccountStateMachine:
         except Exception:
             existing = await self.db.get_account_state(account_id)
             account = (existing or {}).get("cached_account") or {"id": account_id, "name": f"#{account_id}", "platform": "openai"}
-        state = await self.db.ensure_account_state(account_id, cached_account=account)
+        async with self.get_account_state_lock(account_id):
+            state = await self.db.ensure_account_state(account_id, cached_account=account)
         strategy, _ = resolve_account_strategy(account, state, settings)
         if str(state.get("health_state") or "") == "minor_degraded":
             return await self.release_minor_to_original(

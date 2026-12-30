@@ -440,6 +440,9 @@ export interface PassiveDegradedSettings {
   consecutive_threshold: number
   probe_cooldown_min: number
   ingest_token: string
+  has_ingest_token?: boolean
+  ingest_token_masked?: string
+  clear_ingest_token?: boolean
 }
 
 export interface QuarantineKeepaliveSettings {

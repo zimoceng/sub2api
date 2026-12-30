@@ -635,30 +635,34 @@ def test_api_passive_ingest_keepalive_and_settings_validation(tmp_path: Path) ->
         assert r_put.status_code == 200
         saved = r_put.json()
         assert saved["quota_guard"]["high_usage_skip_5h_percent"] == 99
-        # ingest_token MUST be masked on API responses (never leak plaintext back) while setting has_ingest_token=True
+        # ingest_token MUST be masked on API responses (never leak plaintext back) while returning
+        # has_ingest_token=True, ingest_token="", and ingest_token_masked="secr****-123"
         assert saved["passive_degraded"]["has_ingest_token"] is True
-        assert saved["passive_degraded"]["ingest_token"] == "secr****-123"
-        assert "secret-gateway-hook-123" not in saved["passive_degraded"]["ingest_token"]
+        assert saved["passive_degraded"]["ingest_token"] == ""
+        assert saved["passive_degraded"]["ingest_token_masked"] == "secr****-123"
+        assert "secret-gateway-hook-123" not in saved["passive_degraded"]["ingest_token_masked"]
         assert saved["quarantine_keepalive"]["enabled"] is True
 
-        # Echoing masked ingest_token back on subsequent PUT MUST preserve original plaintext token!
+        # Echoing masked ingest_token OR leaving ingest_token blank on subsequent PUT MUST preserve stored plaintext token!
         r_get_masked = client.get("/api/settings", headers=headers)
         assert r_get_masked.status_code == 200
-        assert r_get_masked.json()["passive_degraded"]["ingest_token"] == "secr****-123"
+        assert r_get_masked.json()["passive_degraded"]["ingest_token"] == ""
+        assert r_get_masked.json()["passive_degraded"]["ingest_token_masked"] == "secr****-123"
         assert r_get_masked.json()["passive_degraded"]["has_ingest_token"] is True
         r_put_echo = client.put(
             "/api/settings",
             headers=headers,
             json={
                 "passive_degraded": {
-                    "ingest_token": r_get_masked.json()["passive_degraded"]["ingest_token"],
+                    "ingest_token": r_get_masked.json()["passive_degraded"]["ingest_token_masked"],
                     "probe_cooldown_min": 20,
                 }
             },
         )
         assert r_put_echo.status_code == 200
         assert r_put_echo.json()["passive_degraded"]["probe_cooldown_min"] == 20
-        assert r_put_echo.json()["passive_degraded"]["ingest_token"] == "secr****-123"
+        assert r_put_echo.json()["passive_degraded"]["ingest_token"] == ""
+        assert r_put_echo.json()["passive_degraded"]["ingest_token_masked"] == "secr****-123"
         assert r_put_echo.json()["passive_degraded"]["has_ingest_token"] is True
 
         # 4. Passive ingest rejects unauthorized caller, accepts X-Passive-Token
@@ -1406,26 +1410,602 @@ def test_settings_ingest_token_clear_replace_and_repo_privacy_scrub(tmp_path: Pa
     headers = {"X-API-Key": "test-admin-key"}
 
     with TestClient(app) as client:
-        # Initially empty -> has_ingest_token=False, ingest_token=""
+        # Initially empty -> has_ingest_token=False, ingest_token="", ingest_token_masked=""
         r0 = client.get("/api/settings", headers=headers)
         assert r0.status_code == 200
         assert r0.json()["passive_degraded"]["has_ingest_token"] is False
         assert r0.json()["passive_degraded"]["ingest_token"] == ""
+        assert r0.json()["passive_degraded"]["ingest_token_masked"] == ""
 
-        # Short token (<=8 chars) -> masked as "********"
+        # Short token (<=8 chars) -> ingest_token="" and ingest_token_masked="********"
         r1 = client.put("/api/settings", headers=headers, json={"passive_degraded": {"ingest_token": "short77"}})
         assert r1.status_code == 200
         assert r1.json()["passive_degraded"]["has_ingest_token"] is True
-        assert r1.json()["passive_degraded"]["ingest_token"] == "********"
+        assert r1.json()["passive_degraded"]["ingest_token"] == ""
+        assert r1.json()["passive_degraded"]["ingest_token_masked"] == "********"
 
-        # Explicit empty string clears token
-        r2 = client.put("/api/settings", headers=headers, json={"passive_degraded": {"ingest_token": ""}})
-        assert r2.status_code == 200
-        assert r2.json()["passive_degraded"]["has_ingest_token"] is False
-        assert r2.json()["passive_degraded"]["ingest_token"] == ""
+        # 1. PUT with blank ingest_token (without clear_ingest_token=True) preserves existing token!
+        r_blank = client.put(
+            "/api/settings",
+            headers=headers,
+            json={"passive_degraded": {"ingest_token": "", "probe_cooldown_min": 25}},
+        )
+        assert r_blank.status_code == 200
+        assert r_blank.json()["passive_degraded"]["has_ingest_token"] is True
+        assert r_blank.json()["passive_degraded"]["ingest_token"] == ""
+        assert r_blank.json()["passive_degraded"]["ingest_token_masked"] == "********"
+        assert r_blank.json()["passive_degraded"]["probe_cooldown_min"] == 25
+
+        # 2. PUT with new plaintext token updates stored secret and exposes new mask
+        r_new = client.put(
+            "/api/settings",
+            headers=headers,
+            json={"passive_degraded": {"ingest_token": "chk_newtoken_abcd"}},
+        )
+        assert r_new.status_code == 200
+        assert r_new.json()["passive_degraded"]["has_ingest_token"] is True
+        assert r_new.json()["passive_degraded"]["ingest_token"] == ""
+        assert r_new.json()["passive_degraded"]["ingest_token_masked"] == "chk_****abcd"
+
+        # 3. PUT with stale masked token from another browser tab MUST NOT overwrite stored real token!
+        r_stale_mask = client.put(
+            "/api/settings",
+            headers=headers,
+            json={"passive_degraded": {"ingest_token": "old1****9999", "consecutive_threshold": 3}},
+        )
+        assert r_stale_mask.status_code == 200
+        assert r_stale_mask.json()["passive_degraded"]["has_ingest_token"] is True
+        assert r_stale_mask.json()["passive_degraded"]["ingest_token"] == ""
+        assert r_stale_mask.json()["passive_degraded"]["ingest_token_masked"] == "chk_****abcd"
+        assert r_stale_mask.json()["passive_degraded"]["consecutive_threshold"] == 3
+
+        # Verify stored real token still authenticates passive ingest (stale mask did NOT clobber it!)
+        r_auth_ok = client.post(
+            "/api/passive-signals/codex",
+            headers={"X-Passive-Token": "chk_newtoken_abcd"},
+            json={
+                "account_id": 1,
+                "model": "gpt-6.3-astra",
+                "response_headers": {"x-codex-safety-buffering-enabled": "true"},
+                "observed_top_p": 1.0,
+            },
+        )
+        assert r_auth_ok.status_code == 200
+        assert (
+            client.post(
+                "/api/passive-signals/codex",
+                headers={"X-Passive-Token": "old1****9999"},
+                json={
+                    "account_id": 1,
+                    "model": "gpt-6.3-astra",
+                    "response_headers": {"x-codex-safety-buffering-enabled": "true"},
+                    "observed_top_p": 1.0,
+                },
+            ).status_code
+            == 401
+        )
+
+        # 4. Explicit clear_ingest_token=True clears token completely
+        r_clear = client.put(
+            "/api/settings",
+            headers=headers,
+            json={"passive_degraded": {"clear_ingest_token": True}},
+        )
+        assert r_clear.status_code == 200
+        assert r_clear.json()["passive_degraded"]["has_ingest_token"] is False
+        assert r_clear.json()["passive_degraded"]["ingest_token"] == ""
+        assert r_clear.json()["passive_degraded"]["ingest_token_masked"] == ""
+
+        # Old token no longer authenticates after clear
+        assert (
+            client.post(
+                "/api/passive-signals/codex",
+                headers={"X-Passive-Token": "chk_newtoken_abcd"},
+                json={
+                    "account_id": 1,
+                    "model": "gpt-6.3-astra",
+                    "response_headers": {"x-codex-safety-buffering-enabled": "true"},
+                    "observed_top_p": 1.0,
+                },
+            ).status_code
+            == 401
+        )
 
     # Verify hardening test fixture uses RFC 5737 documentation IP rather than any public proxy IP
     hardening_path = Path(__file__).resolve().parent / "test_hardening_fixes.py"
     hardening_text = hardening_path.read_text(encoding="utf-8")
     assert "198.51.100.27" in hardening_text
     assert "优-复出27-测试" in hardening_text
+
+
+# ======================================================================
+# 7. Adversarial Review Hardening Regression Tests (HIGH-1..4, MED-1..2, NIT-1..2)
+# ======================================================================
+@pytest.mark.asyncio
+async def test_high1_all_state_transitions_bump_epoch_and_block_stale_probe_unquarantine(
+    tmp_path: Path,
+) -> None:
+    import asyncio
+    from app.models import ProbeQuestionResult
+
+    db = Database(tmp_path / "high1_epoch.db")
+    await db.init()
+    await db.update_settings(
+        {
+            "passive_degraded": {
+                "enabled": True,
+                "action": "quarantine",
+                "consecutive_threshold": 1,
+            }
+        }
+    )
+    fake = FakeSub2APIClient()
+    prober = AccountProber(fake)
+    sm = AccountStateMachine(db, fake, Notifier())
+    scheduler = ProbeScheduler(db, fake, prober, sm)
+
+    # 1. Verify all 4 core state transition methods unconditionally bump state_epoch
+    await db.update_account_state(1, health_state="normal", cached_account=fake.accounts[1])
+    e0 = sm.get_state_epoch(1)
+    await sm.manual_minor_degrade(1, reason="test minor")
+    e1 = sm.get_state_epoch(1)
+    assert e1 > e0
+    await sm.manual_release(1)  # calls release_minor_to_original
+    e2 = sm.get_state_epoch(1)
+    assert e2 > e1
+    await sm.manual_quarantine(1, reason="test q")
+    e3 = sm.get_state_epoch(1)
+    assert e3 > e2
+    await sm.manual_release(1)  # calls release_quarantine
+    e4 = sm.get_state_epoch(1)
+    assert e4 > e3
+
+    # 2. Interleave in-flight active probe (returns normal) with concurrent trigger_passive_quarantine
+    probe_started = asyncio.Event()
+    release_probe = asyncio.Event()
+
+    async def slow_normal_probe(account_id, questions, request_config, **kwargs):
+        probe_started.set()
+        await release_probe.wait()
+        return [
+            ProbeQuestionResult(
+                question_id="q_ciallo",
+                question_name="Ciallo 暗号",
+                question_role="judge",
+                prompt="ciallo",
+                model_used="gpt-6.3-astra",
+                proxy_used="direct",
+                status="normal",
+                http_status=200,
+                raw_answer="Ciallo～(∠・ω< )⌒★",
+            )
+        ]
+
+    prober.probe_account = slow_normal_probe  # type: ignore[method-assign]
+
+    probe_task = asyncio.create_task(
+        scheduler.probe_single_account(1, trigger_type="scheduled", account_hint=fake.accounts[1])
+    )
+    await asyncio.wait_for(probe_started.wait(), timeout=2.0)
+
+    # While active probe is in-flight, passive signal hits threshold and triggers background quarantine
+    obs_deg = evaluate_codex_passive_signal(
+        model="gpt-6.3-astra",
+        headers={"cf-ray": "cf-h1", "x-request-id": "req-h1"},
+        observed_top_p=0.98,
+    )
+    assert obs_deg is not None
+    async with scheduler.get_account_state_lock(1):
+        rec = await sm.record_passive_signal(
+            account_id=1,
+            observation=obs_deg,
+            source="gateway",
+            account_hint=fake.accounts[1],
+            allow_quarantine=False,
+            skip_remote_fetch=True,
+        )
+        expected_epoch = sm.get_state_epoch(1)
+    assert rec["should_quarantine"] is True
+    assert scheduler.trigger_passive_quarantine(
+        1,
+        reason=str(rec["quarantine_reason"]),
+        expected_epoch=expected_epoch,
+        account_hint=fake.accounts[1],
+    ) is True
+
+    # Wait for background passive quarantine task to complete while probe is STILL paused
+    if scheduler._bg_tasks:
+        await asyncio.wait_for(asyncio.gather(*list(scheduler._bg_tasks)), timeout=2.0)
+    st_mid = await db.get_account_state(1)
+    assert st_mid is not None and st_mid["health_state"] == "quarantined"
+    assert sm.get_state_epoch(1) > expected_epoch
+
+    # Now let the stale active probe finish returning "normal"
+    release_probe.set()
+    summary = await asyncio.wait_for(probe_task, timeout=2.0)
+    assert summary.overall_status == "normal"
+
+    # Stale probe MUST NOT un-quarantine or overwrite the passively quarantined account!
+    st_final = await db.get_account_state(1)
+    assert st_final is not None
+    assert st_final["health_state"] == "quarantined"
+    assert fake.accounts[1]["schedulable"] is False
+
+    await db.close()
+
+
+@pytest.mark.asyncio
+async def test_high2_trigger_passive_quarantine_revalidates_preconditions_and_handles_stop_failure(
+    tmp_path: Path,
+) -> None:
+    import asyncio
+
+    db = Database(tmp_path / "high2_toctou.db")
+    await db.init()
+    await db.update_settings(
+        {
+            "passive_degraded": {
+                "enabled": True,
+                "action": "quarantine",
+                "consecutive_threshold": 2,
+            }
+        }
+    )
+    fake = FakeSub2APIClient()
+    prober = AccountProber(fake)
+    sm = AccountStateMachine(db, fake, Notifier())
+    scheduler = ProbeScheduler(db, fake, prober, sm)
+
+    # Case A: Epoch changed (manual release) while passive quarantine was queued waiting on transition_lock
+    await db.update_account_state(1, health_state="normal", passive_degraded_streak=2, cached_account=fake.accounts[1])
+    tlock = scheduler.get_account_transition_lock(1)
+    async with tlock:
+        epoch_before = sm.get_state_epoch(1)
+        assert scheduler.trigger_passive_quarantine(1, reason="stale-epoch", expected_epoch=epoch_before) is True
+        await asyncio.sleep(0)  # let task start and wait on transition_lock
+        # Simulate admin manual action bumping epoch before passive quarantine acquires transition_lock
+        async with scheduler.get_account_state_lock(1):
+            sm.bump_state_epoch(1)
+    await asyncio.gather(*list(scheduler._bg_tasks))
+    st_a = await db.get_account_state(1)
+    assert st_a is not None and st_a["health_state"] == "normal"
+    assert fake.accounts[1]["schedulable"] is True
+
+    # Case B: Account switched to mode="skip" while passive quarantine was waiting
+    await db.update_account_state(1, health_state="normal", mode="auto", passive_degraded_streak=2)
+    async with tlock:
+        epoch_b = sm.get_state_epoch(1)
+        assert scheduler.trigger_passive_quarantine(1, reason="skip-mode", expected_epoch=epoch_b) is True
+        await asyncio.sleep(0)
+        async with scheduler.get_account_state_lock(1):
+            await db.update_account_state(1, mode="skip")
+    await asyncio.gather(*list(scheduler._bg_tasks))
+    st_b = await db.get_account_state(1)
+    assert st_b is not None and st_b["health_state"] == "normal"
+
+    # Case C: Healthy passive signal cleared streak to 0 while passive quarantine was waiting
+    await db.update_account_state(1, health_state="normal", mode="auto", passive_degraded_streak=2)
+    async with tlock:
+        epoch_c = sm.get_state_epoch(1)
+        assert scheduler.trigger_passive_quarantine(1, reason="cleared-streak", expected_epoch=epoch_c) is True
+        await asyncio.sleep(0)
+        async with scheduler.get_account_state_lock(1):
+            await db.update_account_state(1, passive_degraded_streak=0)
+    await asyncio.gather(*list(scheduler._bg_tasks))
+    st_c = await db.get_account_state(1)
+    assert st_c is not None and st_c["health_state"] == "normal"
+
+    # Case D: Remote set_schedulable(False) fails -> MUST NOT mark quarantined or silently zero streak!
+    await db.update_account_state(1, health_state="normal", mode="auto", passive_degraded_streak=2)
+    orig_set_sched = fake.set_schedulable
+    fail_stop = True
+
+    async def flaky_set_schedulable(account_id: int, schedulable: bool):
+        if fail_stop and not schedulable:
+            raise RuntimeError("sub2api 502 bad gateway")
+        return await orig_set_sched(account_id, schedulable)
+
+    fake.set_schedulable = flaky_set_schedulable  # type: ignore[method-assign]
+    epoch_d = sm.get_state_epoch(1)
+    assert scheduler.trigger_passive_quarantine(1, reason="stop-fail", expected_epoch=epoch_d) is True
+    await asyncio.gather(*list(scheduler._bg_tasks))
+    st_d = await db.get_account_state(1)
+    assert st_d is not None
+    assert st_d["health_state"] == "normal"
+    assert st_d["passive_degraded_streak"] == 2
+    assert fake.accounts[1]["schedulable"] is True
+
+    # Once Sub2API recovers, retry succeeds cleanly and zeroes streak
+    fail_stop = False
+    assert scheduler.trigger_passive_quarantine(1, reason="stop-retry-ok", expected_epoch=sm.get_state_epoch(1)) is True
+    await asyncio.gather(*list(scheduler._bg_tasks))
+    st_d2 = await db.get_account_state(1)
+    assert st_d2 is not None
+    assert st_d2["health_state"] == "quarantined"
+    assert st_d2["passive_degraded_streak"] == 0
+    assert fake.accounts[1]["schedulable"] is False
+
+    await db.close()
+
+
+@pytest.mark.asyncio
+async def test_high3_passive_signal_not_blocked_by_slow_remote_transition_and_nit1_already_scheduled(
+    tmp_path: Path,
+) -> None:
+    import asyncio
+    import time
+    import httpx
+
+    fake = FakeSub2APIClient()
+    cfg = AppConfig(
+        sub2api_base_url="http://mock-sub2api:8080",
+        sub2api_admin_api_key="test-admin-key",
+        data_dir=tmp_path,
+        public_base_path="",
+        log_level="WARNING",
+    )
+    app = create_app(cfg, start_scheduler=False, sub2api_client=fake)
+
+    async with app.router.lifespan_context(app):
+        container = app.state.container
+        await container.db.update_settings(
+            {
+                "passive_degraded": {
+                    "enabled": True,
+                    "action": "quarantine",
+                    "consecutive_threshold": 1,
+                    "ingest_token": "fast-nonblock-tok",
+                }
+            }
+        )
+        await container.db.update_account_state(1, health_state="quarantined", cached_account=fake.accounts[1])
+
+        remote_io_entered = asyncio.Event()
+        orig_set_sched = fake.set_schedulable
+
+        async def slow_set_schedulable(account_id: int, schedulable: bool):
+            remote_io_entered.set()
+            await asyncio.sleep(0.35)
+            return await orig_set_sched(account_id, schedulable)
+
+        fake.set_schedulable = slow_set_schedulable  # type: ignore[method-assign]
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            # 1. Start slow (350ms) manual release holding transition_lock (NOT state_lock!)
+            release_task = asyncio.create_task(
+                client.post(
+                    "/api/accounts/1/release",
+                    headers={"X-API-Key": "test-admin-key"},
+                    json={"restore_groups": True, "enable_schedulable": True},
+                )
+            )
+            await asyncio.wait_for(remote_io_entered.wait(), timeout=2.0)
+
+            # While manual release is blocked on 350ms remote sub2api IO, POST /api/passive-signals/codex
+            # MUST return 200 OK in <100ms!
+            t0 = time.perf_counter()
+            r_fast = await client.post(
+                "/api/passive-signals/codex",
+                headers={"X-Passive-Token": "fast-nonblock-tok"},
+                json={
+                    "account_id": 1,
+                    "model": "gpt-6.3-astra",
+                    "response_headers": {"x-codex-safety-buffering-enabled": "true"},
+                    "observed_top_p": 1.0,
+                },
+            )
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            assert r_fast.status_code == 200
+            assert elapsed_ms < 100.0, f"passive signal blocked by manual release remote IO: {elapsed_ms:.1f}ms"
+
+            r_rel = await asyncio.wait_for(release_task, timeout=2.0)
+            assert r_rel.status_code == 200
+            assert r_rel.json()["state"]["health_state"] == "normal"
+
+            # 2. Now trigger slow (350ms) passive quarantine; concurrent 2nd passive signal MUST return <100ms
+            #    AND report action_taken == "quarantine_already_scheduled" (NIT-1)!
+            remote_io_entered.clear()
+            r_q1 = await client.post(
+                "/api/passive-signals/codex",
+                headers={"X-Passive-Token": "fast-nonblock-tok"},
+                json={
+                    "account_id": 1,
+                    "model": "gpt-6.3-astra",
+                    "response_headers": {"cf-ray": "cf-q1", "x-request-id": "req-q1"},
+                    "observed_top_p": 0.98,
+                },
+            )
+            assert r_q1.status_code == 200
+            assert r_q1.json()["action_taken"] == "quarantine_scheduled"
+
+            await asyncio.wait_for(remote_io_entered.wait(), timeout=2.0)
+            t1 = time.perf_counter()
+            r_q2 = await client.post(
+                "/api/passive-signals/codex",
+                headers={"X-Passive-Token": "fast-nonblock-tok"},
+                json={
+                    "account_id": 1,
+                    "model": "gpt-6.3-astra",
+                    "response_headers": {"cf-ray": "cf-q2", "x-request-id": "req-q2"},
+                    "observed_top_p": 0.98,
+                },
+            )
+            elapsed_ms_2 = (time.perf_counter() - t1) * 1000.0
+            assert r_q2.status_code == 200
+            assert elapsed_ms_2 < 100.0, f"passive signal blocked by passive quarantine remote IO: {elapsed_ms_2:.1f}ms"
+            assert r_q2.json()["action_taken"] == "quarantine_already_scheduled"
+
+            if container.scheduler._bg_tasks:
+                await asyncio.wait_for(asyncio.gather(*list(container.scheduler._bg_tasks)), timeout=2.0)
+            st_final = await container.db.get_account_state(1)
+            assert st_final is not None and st_final["health_state"] == "quarantined"
+
+
+@pytest.mark.asyncio
+async def test_medium1_legacy_0179_migration_and_nit2_compress_zstd_default(tmp_path: Path) -> None:
+    import json
+    import aiosqlite
+
+    # NIT-2: DEFAULT_SETTINGS["request_config"] explicitly includes codex_compress_zstd=True
+    assert DEFAULT_SETTINGS["request_config"]["codex_compress_zstd"] is True
+
+    # Case 1: Legacy DB storing 0.179.0 defaults -> migrated to 0.177.3 automatically on init()
+    legacy_default_path = tmp_path / "legacy_0179_default.db"
+    db1 = Database(legacy_default_path)
+    await db1.init()
+    await db1.close()
+
+    async with aiosqlite.connect(str(legacy_default_path)) as conn:
+        legacy_req = {
+            **copy.deepcopy(DEFAULT_SETTINGS["request_config"]),
+            "codex_client_version": "0.179.0",
+            "codex_user_agent": "codex_cli_rs/0.179.0 (Ubuntu 22.4.0; x86_64) xterm-256color",
+        }
+        await conn.execute(
+            "UPDATE plugin_settings SET value_json = ? WHERE key = 'request_config'",
+            (json.dumps(legacy_req, ensure_ascii=False),),
+        )
+        await conn.commit()
+
+    db1_reopen = Database(legacy_default_path)
+    await db1_reopen.init()
+    settings_migrated = await db1_reopen.get_all_settings()
+    assert settings_migrated["request_config"]["codex_client_version"] == "0.177.3"
+    assert (
+        settings_migrated["request_config"]["codex_user_agent"]
+        == "codex_cli_rs/0.177.3 (Ubuntu 22.4.0; x86_64) xterm-256color"
+    )
+    assert settings_migrated["request_config"]["codex_compress_zstd"] is True
+    await db1_reopen.close()
+
+    # Case 2: Custom user version "0.185.0" & custom UA -> strictly preserved!
+    custom_path = tmp_path / "custom_0185.db"
+    db2 = Database(custom_path)
+    await db2.init()
+    await db2.update_settings(
+        {
+            "request_config": {
+                "codex_client_version": "0.185.0",
+                "codex_user_agent": "codex_cli_rs/0.185.0 (CustomOS; x86_64) xterm-256color",
+            }
+        }
+    )
+    await db2.close()
+
+    db2_reopen = Database(custom_path)
+    await db2_reopen.init()
+    settings_custom = await db2_reopen.get_all_settings()
+    assert settings_custom["request_config"]["codex_client_version"] == "0.185.0"
+    assert (
+        settings_custom["request_config"]["codex_user_agent"]
+        == "codex_cli_rs/0.185.0 (CustomOS; x86_64) xterm-256color"
+    )
+    await db2_reopen.close()
+
+
+@pytest.mark.asyncio
+async def test_medium2_keepalive_skips_writeback_when_released_while_inflight(tmp_path: Path) -> None:
+    import asyncio
+
+    db = Database(tmp_path / "medium2_ka_guard.db")
+    await db.init()
+    await db.update_settings(
+        {
+            "quarantine_keepalive": {
+                "enabled": True,
+                "window_start": "00:00",
+                "window_end": "00:00",
+                "max_daily_turns": 4,
+                "prompts": ["hello"],
+            }
+        }
+    )
+    fake = FakeSub2APIClient()
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    q_until = to_iso(now + timedelta(days=4))
+    fake.accounts[1]["schedulable"] = False
+    await db.update_account_state(
+        1,
+        health_state="quarantined",
+        quarantine_until=q_until,
+        next_check_at=q_until,
+        cached_account=fake.accounts[1],
+    )
+
+    prober = AccountProber(fake)
+    ka_started = asyncio.Event()
+    release_ka = asyncio.Event()
+
+    async def slow_keepalive_post(headers, body, timeout, proxy_url, account_id=None):
+        ka_started.set()
+        await release_ka.wait()
+        return (
+            200,
+            "Hi! Still alive.",
+            None,
+            {
+                "headers": {
+                    "x-request-id": "req-ka-inflight",
+                    "x-codex-turn-state": "ts-should-not-persist",
+                    "x-codex-safety-buffering-enabled": "true",
+                },
+                "observed_top_p": 1.0,
+                "response_model": "gpt-6.2-sol",
+            },
+        )
+
+    prober._post_codex_sse = slow_keepalive_post  # type: ignore[method-assign]
+    sm = AccountStateMachine(db, fake, Notifier())
+    scheduler = ProbeScheduler(db, fake, prober, sm)
+
+    # 1. Manual release while keepalive is in-flight -> keepalive MUST NOT write back session/turn_state/next_keepalive_at!
+    ka_task = asyncio.create_task(
+        scheduler._execute_keepalive_locked(1, account_hint=fake.accounts[1], force=False, now=now)
+    )
+    await asyncio.wait_for(ka_started.wait(), timeout=2.0)
+
+    async with scheduler.get_account_transition_lock(1):
+        await sm.manual_release(1, now=now + timedelta(seconds=5))
+
+    release_ka.set()
+    res = await asyncio.wait_for(ka_task, timeout=2.0)
+    assert res.ok is True
+
+    st_after = await db.get_account_state(1)
+    assert st_after is not None
+    assert st_after["health_state"] == "normal"
+    assert st_after["keepalive_session_id"] is None
+    assert st_after["keepalive_turn_state"] is None
+    assert st_after["next_keepalive_at"] is None
+    assert st_after["keepalive_daily_count"] == 0
+
+    # 2. Even if health_state flips to normal directly in DB (without epoch bump), writeback guard still blocks it!
+    await db.update_account_state(
+        1,
+        health_state="quarantined",
+        quarantine_until=q_until,
+        next_check_at=q_until,
+        keepalive_session_id=None,
+        keepalive_turn_state=None,
+        next_keepalive_at=None,
+    )
+    ka_started.clear()
+    release_ka.clear()
+    ka_task2 = asyncio.create_task(
+        scheduler._execute_keepalive_locked(1, account_hint=fake.accounts[1], force=False, now=now)
+    )
+    await asyncio.wait_for(ka_started.wait(), timeout=2.0)
+    async with scheduler.get_account_state_lock(1):
+        await db.update_account_state(1, health_state="normal")
+    release_ka.set()
+    await asyncio.wait_for(ka_task2, timeout=2.0)
+
+    st_after2 = await db.get_account_state(1)
+    assert st_after2 is not None
+    assert st_after2["health_state"] == "normal"
+    assert st_after2["keepalive_session_id"] is None
+    assert st_after2["keepalive_turn_state"] is None
+    assert st_after2["next_keepalive_at"] is None
+
+    await db.close()

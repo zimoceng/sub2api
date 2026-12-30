@@ -165,8 +165,12 @@ class ProbeScheduler:
         """Per-account lock serializing active probe/keepalive network execution."""
         return self._get_account_lock(account_id)
 
+    def get_account_transition_lock(self, account_id: int) -> asyncio.Lock:
+        """Per-account lock serializing slow remote state transitions (sub2api/proxy/notifier IO)."""
+        return self.state_machine.get_account_transition_lock(account_id)
+
     def get_account_state_lock(self, account_id: int) -> asyncio.Lock:
-        """Lightweight per-account state lock for local state mutations (never held during slow probe IO)."""
+        """Lightweight per-account state lock ONLY for local SQLite state mutations and epoch checks."""
         return self.state_machine.get_account_state_lock(account_id)
 
     @property
@@ -796,37 +800,54 @@ class ProbeScheduler:
                             "type": "oauth",
                         }
                 account_name = str(account.get("name") or f"#{account_id}")
-                state = await self.db.ensure_account_state(account_id, cached_account=account)
+                eligible_states = {"quarantined"}
+                if bool(ka_cfg.get("apply_to_minor_degraded", False)):
+                    eligible_states.add("minor_degraded")
 
-                if not force:
-                    ka_guard = evaluate_high_usage_skip(account, settings, now=now_dt, mode="keepalive")
-                    if ka_guard is not None:
-                        reset_at = ka_guard["reset_at"]
-                        buf_sec = int(ka_guard.get("resume_buffer_sec") or 0)
-                        deferred_dt = reset_at + timedelta(
-                            seconds=buf_sec + random.uniform(*QUOTA_DEFER_JITTER_RANGE_SEC)
-                        )
-                        deferred_iso = to_iso(deferred_dt)
-                        reason_str = ", ".join(ka_guard.get("reasons") or ["high_usage"])
-                        await self.db.update_account_state(
-                            account_id,
-                            next_keepalive_at=deferred_iso,
-                            keepalive_last_status="skipped_high_usage",
-                            keepalive_last_error=f"高用量/限流跳过保活 ({reason_str})",
-                        )
-                        return KeepaliveTurnResult(
-                            account_id=account_id,
-                            ok=False,
-                            status="skipped_high_usage",
-                            error_detail=f"高用量/限流跳过保活 ({reason_str})",
-                            session_id=str(state.get("keepalive_session_id") or ""),
-                            created_at=now_iso,
-                        )
+                # Atomically sample state & start_epoch inside the same short state_lock
+                async with self.get_account_state_lock(account_id):
+                    state = await self.db.ensure_account_state(account_id, cached_account=account)
+                    start_epoch = self.state_machine.get_state_epoch(account_id)
+                    start_health = str(state.get("health_state") or "unknown").strip().lower()
+                    saved_session_id = state.get("keepalive_session_id")
+                    saved_turn_state = state.get("keepalive_turn_state")
+                    existing_history = normalize_keepalive_history(state.get("keepalive_history"))
+                    account_custom_model = state.get("custom_model")
 
-                start_epoch = self.state_machine.get_state_epoch(account_id)
-                saved_session_id = state.get("keepalive_session_id")
-                saved_turn_state = state.get("keepalive_turn_state")
-                existing_history = normalize_keepalive_history(state.get("keepalive_history"))
+                    if not force:
+                        if start_health not in eligible_states:
+                            return KeepaliveTurnResult(
+                                account_id=account_id,
+                                ok=False,
+                                status="skipped_not_isolated",
+                                error_detail=f"账号当前状态为 {start_health}，已跳过保活",
+                                session_id=str(saved_session_id or ""),
+                                created_at=now_iso,
+                            )
+                        ka_guard = evaluate_high_usage_skip(account, settings, now=now_dt, mode="keepalive")
+                        if ka_guard is not None:
+                            reset_at = ka_guard["reset_at"]
+                            buf_sec = int(ka_guard.get("resume_buffer_sec") or 0)
+                            deferred_dt = reset_at + timedelta(
+                                seconds=buf_sec + random.uniform(*QUOTA_DEFER_JITTER_RANGE_SEC)
+                            )
+                            deferred_iso = to_iso(deferred_dt)
+                            reason_str = ", ".join(ka_guard.get("reasons") or ["high_usage"])
+                            await self.db.update_account_state(
+                                account_id,
+                                next_keepalive_at=deferred_iso,
+                                keepalive_last_status="skipped_high_usage",
+                                keepalive_last_error=f"高用量/限流跳过保活 ({reason_str})",
+                            )
+                            return KeepaliveTurnResult(
+                                account_id=account_id,
+                                ok=False,
+                                status="skipped_high_usage",
+                                error_detail=f"高用量/限流跳过保活 ({reason_str})",
+                                session_id=str(saved_session_id or ""),
+                                created_at=now_iso,
+                            )
+
                 max_history = max(0, min(48, int(ka_cfg.get("max_history_messages", 16))))
                 history_for_turn = trim_keepalive_history(existing_history, max_history)
 
@@ -835,7 +856,7 @@ class ProbeScheduler:
                     request_config=request_config,
                     keepalive_config=ka_cfg,
                     account_hint=account,
-                    account_custom_model=state.get("custom_model"),
+                    account_custom_model=account_custom_model,
                     session_id=saved_session_id,
                     turn_state=saved_turn_state if saved_session_id else None,
                     history=history_for_turn,
@@ -848,18 +869,31 @@ class ProbeScheduler:
                 today_key = local_date_str(now_dt, tz_name)
 
                 async with self.get_account_state_lock(account_id):
-                    if self.state_machine.get_state_epoch(account_id) != start_epoch:
+                    latest_state = await self.db.get_account_state(account_id) or state
+                    latest_health = str(latest_state.get("health_state") or "unknown").strip().lower()
+                    epoch_changed = self.state_machine.get_state_epoch(account_id) != start_epoch
+                    left_eligible_state = (not force and latest_health not in eligible_states) or (
+                        start_health in eligible_states and latest_health not in eligible_states
+                    )
+                    if epoch_changed or left_eligible_state:
                         await self.db.add_log(
                             "INFO",
                             "keepalive",
-                            "隔离期保活完成，但期间管理员已手动变更账号状态，已跳过覆盖保活会话状态",
+                            (
+                                f"隔离期保活完成，但期间账号状态已变更（当前={latest_health}），"
+                                "已跳过覆盖保活会话状态"
+                            ),
                             account_id=account_id,
                             account_name=account_name,
+                            details={
+                                "epoch_changed": epoch_changed,
+                                "start_health": start_health,
+                                "latest_health": latest_health,
+                            },
                             created_at=now_iso,
                         )
                         return result
 
-                    latest_state = await self.db.get_account_state(account_id) or state
                     prev_date = str(latest_state.get("keepalive_daily_date") or "")
                     prev_daily = int(latest_state.get("keepalive_daily_count") or 0) if prev_date == today_key else 0
                     prev_total = int(latest_state.get("keepalive_total_count") or 0)
@@ -1048,23 +1082,57 @@ class ProbeScheduler:
         account_id: int,
         *,
         reason: str,
+        expected_epoch: Optional[int] = None,
         account_hint: Optional[dict[str, Any]] = None,
     ) -> bool:
-        """Spawn a non-blocking background quarantine task triggered by passive signal `action=quarantine`."""
+        """Spawn a non-blocking background quarantine task triggered by passive signal `action=quarantine`.
+
+        Serializes with other remote transitions via `transition_lock` (outer), re-validates epoch and
+        all live preconditions under short `state_lock` before doing any remote IO, and aborts cleanly
+        without zeroing `passive_degraded_streak` if remote `set_schedulable(False)` fails.
+        """
         aid = int(account_id)
         if aid in self._passive_quarantining_accounts:
             return False
         self._passive_quarantining_accounts.add(aid)
+        captured_epoch = (
+            int(expected_epoch)
+            if expected_epoch is not None
+            else self.state_machine.get_state_epoch(aid)
+        )
 
         async def _runner() -> None:
             try:
-                async with self.get_account_state_lock(aid):
-                    settings = await self.db.get_all_settings()
-                    st = await self.db.ensure_account_state(aid)
-                    cur_health = str(st.get("health_state") or "unknown").strip().lower()
-                    if cur_health in ("quarantined", "recovering", "manual_hold"):
-                        return
-                    acc = account_hint or self._cached_accounts.get(aid) or st.get("cached_account")
+                async with self.get_account_transition_lock(aid):
+                    # Re-check epoch & live preconditions atomically under short state_lock (no remote IO!)
+                    async with self.get_account_state_lock(aid):
+                        cur_epoch = self.state_machine.get_state_epoch(aid)
+                        if cur_epoch != captured_epoch:
+                            logger.info(
+                                "Skipping stale passive quarantine for account %s: epoch changed (%s -> %s)",
+                                aid,
+                                captured_epoch,
+                                cur_epoch,
+                            )
+                            return
+                        settings = await self.db.get_all_settings()
+                        pd_cfg = settings.get("passive_degraded") or {}
+                        if not bool(pd_cfg.get("enabled", True)):
+                            return
+                        if str(pd_cfg.get("action") or "trigger_probe").strip().lower() != "quarantine":
+                            return
+                        threshold = max(1, min(10, int(pd_cfg.get("consecutive_threshold") or 2)))
+                        st = await self.db.ensure_account_state(aid)
+                        if str(st.get("mode") or "auto").strip().lower() == "skip":
+                            return
+                        cur_health = str(st.get("health_state") or "unknown").strip().lower()
+                        if cur_health in ("quarantined", "recovering", "manual_hold"):
+                            return
+                        if int(st.get("passive_degraded_streak") or 0) < threshold:
+                            return
+                        acc = account_hint or self._cached_accounts.get(aid) or st.get("cached_account")
+
+                    # Slow remote IO runs under transition_lock ONLY (state_lock is free for passive ingest!)
                     if acc is None:
                         try:
                             acc = await self.sub2api.get_account(aid)
@@ -1078,14 +1146,15 @@ class ProbeScheduler:
                         settings=settings,
                         reason=reason,
                         manual=False,
+                        abort_on_stop_failure=True,
+                        reset_passive_streak=True,
                     )
-                    await self.db.update_account_state(aid, passive_degraded_streak=0)
             except Exception as exc:
                 logger.exception("Background passive quarantine failed for account %s: %s", aid, exc)
                 await self.db.add_log(
                     "ERROR",
                     "passive_degraded",
-                    f"被动降智后台自动隔离失败: {exc}",
+                    f"被动降智后台自动隔离失败（未确认停单，保留连续计数以便补偿）: {exc}",
                     account_id=aid,
                 )
             finally:
@@ -1150,8 +1219,10 @@ class ProbeScheduler:
                             "platform": "openai",
                             "type": "oauth",
                         }
-                state = await self.db.ensure_account_state(account_id, cached_account=account)
-                start_epoch = self.state_machine.get_state_epoch(account_id)
+                # Atomically sample state & start_epoch under the same short state_lock
+                async with self.get_account_state_lock(account_id):
+                    state = await self.db.ensure_account_state(account_id, cached_account=account)
+                    start_epoch = self.state_machine.get_state_epoch(account_id)
                 strategy, _ = resolve_account_strategy(account, state, settings)
                 effective_trigger = trigger_type
                 if str(state.get("health_state") or "") == "minor_degraded":
@@ -1163,7 +1234,7 @@ class ProbeScheduler:
                 request_config = settings.get("request_config") or {}
 
                 inter_q_delay = INTER_QUESTION_DELAY_RANGE if trigger_type != "manual" else None
-                # Network probe IO runs WITHOUT holding account state_lock so passive-signal
+                # Network probe IO runs WITHOUT holding transition_lock or state_lock so passive-signal
                 # ingestion and admin manual state actions never suffer head-of-line blocking.
                 results = await self.prober.probe_account(
                     account_id,
@@ -1173,8 +1244,11 @@ class ProbeScheduler:
                     account_custom_model=state.get("custom_model"),
                     inter_question_delay_range=inter_q_delay,
                 )
-                async with self.get_account_state_lock(account_id):
-                    apply_transitions = self.state_machine.get_state_epoch(account_id) == start_epoch
+                # Hold transition_lock (outer) across process_probe_run so slow remote state transitions
+                # serialize cleanly without ever blocking state_lock for POST /api/passive-signals/codex.
+                async with self.get_account_transition_lock(account_id):
+                    async with self.get_account_state_lock(account_id):
+                        apply_transitions = self.state_machine.get_state_epoch(account_id) == start_epoch
                     return await self.state_machine.process_probe_run(
                         account=account,
                         results=results,

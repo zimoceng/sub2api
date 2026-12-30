@@ -25,14 +25,25 @@ def _mask_secret_token(token: Any) -> str:
     return f"{raw[:4]}****{raw[-4:]}"
 
 
+def _is_masked_secret_token(token: str) -> bool:
+    """Return True for any masked token placeholder (e.g. 'chk_****abcd' or '********')."""
+    return "****" in token
+
+
 def _sanitize_settings_response(settings: dict[str, Any]) -> dict[str, Any]:
-    """Mask sensitive tokens (such as passive_degraded.ingest_token) in API responses."""
+    """Mask sensitive tokens (such as passive_degraded.ingest_token) in API responses.
+
+    Returns `has_ingest_token: bool`, `ingest_token_masked: str`, and `ingest_token: ""`
+    so the UI never displays or copies a masked placeholder as a plaintext secret.
+    """
     sanitized = copy.deepcopy(settings)
     pd = sanitized.get("passive_degraded")
     if isinstance(pd, dict):
         raw_token = str(pd.get("ingest_token") or "").strip()
         pd["has_ingest_token"] = bool(raw_token)
-        pd["ingest_token"] = _mask_secret_token(raw_token)
+        pd["ingest_token_masked"] = _mask_secret_token(raw_token)
+        pd["ingest_token"] = ""
+        pd.pop("clear_ingest_token", None)
     return sanitized
 
 
@@ -116,13 +127,19 @@ async def put_settings(
 ) -> dict[str, Any]:
     payload = body.model_dump(exclude_none=True)
     pd_incoming = payload.get("passive_degraded")
-    if isinstance(pd_incoming, dict) and "ingest_token" in pd_incoming:
-        current_settings = await state.db.get_all_settings()
-        existing_token = str((current_settings.get("passive_degraded") or {}).get("ingest_token") or "").strip()
-        incoming_token = str(pd_incoming.get("ingest_token") or "").strip()
-        if existing_token and incoming_token == _mask_secret_token(existing_token):
-            # Caller echoed back the masked token unchanged -> preserve stored plaintext token!
-            pd_incoming.pop("ingest_token", None)
+    if isinstance(pd_incoming, dict):
+        clear_requested = bool(pd_incoming.pop("clear_ingest_token", False))
+        if clear_requested:
+            pd_incoming["ingest_token"] = ""
+        elif "ingest_token" in pd_incoming:
+            incoming_token = str(pd_incoming.get("ingest_token") or "").strip()
+            if not incoming_token or _is_masked_secret_token(incoming_token):
+                # Omitted/blank ingest_token (without clear_ingest_token=True) or any masked
+                # placeholder ("****", including stale masks from another browser tab) MUST
+                # preserve the stored plaintext token unchanged!
+                pd_incoming.pop("ingest_token", None)
+            else:
+                pd_incoming["ingest_token"] = incoming_token
 
     updated = await state.db.update_settings(payload)
     await state.scheduler.reschedule_all()

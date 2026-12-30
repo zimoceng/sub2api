@@ -232,6 +232,7 @@ async def ingest_codex_passive_signal(
             allow_quarantine=False,
             skip_remote_fetch=True,
         )
+        expected_epoch = state.state_machine.get_state_epoch(body.account_id)
 
     probe_triggered = False
     if result.get("should_trigger_probe"):
@@ -239,9 +240,13 @@ async def ingest_codex_passive_signal(
         if not probe_triggered:
             result["action_taken"] = "probe_skipped"
     elif result.get("should_quarantine"):
-        state.scheduler.trigger_passive_quarantine(
+        scheduled = state.scheduler.trigger_passive_quarantine(
             body.account_id,
             reason=str(result.get("quarantine_reason") or "被动降智命中"),
+            expected_epoch=expected_epoch,
+        )
+        result["action_taken"] = (
+            "quarantine_scheduled" if scheduled else "quarantine_already_scheduled"
         )
 
     return {

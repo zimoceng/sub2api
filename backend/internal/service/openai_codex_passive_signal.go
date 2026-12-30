@@ -17,10 +17,11 @@ import (
 )
 
 const (
-	defaultCodexPassiveSignalTimeoutSec = 3
-	defaultCodexPassiveSignalQueueSize  = 256
-	maxCodexPassiveSignalQueueSize      = 4096
-	openAICodexPassiveSignalWorkers     = 4
+	defaultCodexPassiveSignalTimeoutSec    = 3
+	defaultCodexPassiveSignalQueueSize     = 256
+	maxCodexPassiveSignalQueueSize         = 4096
+	openAICodexPassiveSignalWorkers        = 4
+	openAICodexPassiveSignalCloseDrainWait = 2 * time.Second
 )
 
 var codexPassiveSignalExcludedTokens = map[string]struct{}{
@@ -130,6 +131,10 @@ type openAICodexPassiveSignalReporter struct {
 	token       string
 	client      *http.Client
 
+	shutdownCtx    context.Context
+	shutdownCancel context.CancelFunc
+	drainTimeout   time.Duration
+
 	queue     chan openAICodexPassiveSignalPayload
 	mu        sync.RWMutex
 	closed    bool
@@ -175,6 +180,7 @@ func newOpenAICodexPassiveSignalReporter(cfg config.GatewayOpenAICodexPassiveSig
 		MaxIdleConnsPerHost: 16,
 		IdleConnTimeout:     60 * time.Second,
 	}
+	shutdownCtx, shutdownCancel := context.WithCancel(context.Background())
 	r := &openAICodexPassiveSignalReporter{
 		endpointURL: endpointURL,
 		token:       strings.TrimSpace(cfg.Token),
@@ -182,7 +188,10 @@ func newOpenAICodexPassiveSignalReporter(cfg config.GatewayOpenAICodexPassiveSig
 			Timeout:   time.Duration(timeoutSec) * time.Second,
 			Transport: transport,
 		},
-		queue: make(chan openAICodexPassiveSignalPayload, queueSize),
+		shutdownCtx:    shutdownCtx,
+		shutdownCancel: shutdownCancel,
+		drainTimeout:   openAICodexPassiveSignalCloseDrainWait,
+		queue:          make(chan openAICodexPassiveSignalPayload, queueSize),
 	}
 	for i := 0; i < openAICodexPassiveSignalWorkers; i++ {
 		r.wg.Add(1)
@@ -218,7 +227,28 @@ func (r *openAICodexPassiveSignalReporter) Close() {
 		r.closed = true
 		close(r.queue)
 		r.mu.Unlock()
-		r.wg.Wait()
+
+		done := make(chan struct{})
+		go func() {
+			r.wg.Wait()
+			close(done)
+		}()
+
+		drainWait := r.drainTimeout
+		if drainWait <= 0 {
+			drainWait = openAICodexPassiveSignalCloseDrainWait
+		}
+		timer := time.NewTimer(drainWait)
+		defer timer.Stop()
+
+		select {
+		case <-done:
+			r.shutdownCancel()
+		case <-timer.C:
+			r.shutdownCancel()
+			<-done
+		}
+
 		if r.client != nil {
 			if tr, ok := r.client.Transport.(*http.Transport); ok && tr != nil {
 				tr.CloseIdleConnections()
@@ -230,16 +260,26 @@ func (r *openAICodexPassiveSignalReporter) Close() {
 func (r *openAICodexPassiveSignalReporter) worker() {
 	defer r.wg.Done()
 	for payload := range r.queue {
+		if r.shutdownCtx.Err() != nil {
+			return
+		}
 		r.sendOne(payload)
 	}
 }
 
 func (r *openAICodexPassiveSignalReporter) sendOne(payload openAICodexPassiveSignalPayload) {
+	if r.shutdownCtx.Err() != nil {
+		return
+	}
 	encoded, err := json.Marshal(payload)
 	if err != nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), r.client.Timeout)
+	reqTimeout := r.client.Timeout
+	if reqTimeout <= 0 {
+		reqTimeout = defaultCodexPassiveSignalTimeoutSec * time.Second
+	}
+	ctx, cancel := context.WithTimeout(r.shutdownCtx, reqTimeout)
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, r.endpointURL, bytes.NewReader(encoded))

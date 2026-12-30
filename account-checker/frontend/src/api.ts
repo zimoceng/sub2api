@@ -533,7 +533,10 @@ export const DEFAULT_PASSIVE_DEGRADED_SETTINGS: PassiveDegradedSettings = {
   action: 'trigger_probe',
   consecutive_threshold: 2,
   probe_cooldown_min: 15,
-  ingest_token: ''
+  ingest_token: '',
+  has_ingest_token: false,
+  ingest_token_masked: '',
+  clear_ingest_token: false
 }
 
 export const DEFAULT_QUARANTINE_KEEPALIVE_SETTINGS: QuarantineKeepaliveSettings = {
@@ -718,6 +721,16 @@ function normalizePassiveDegradedSettings(
   raw?: Partial<PassiveDegradedSettings> | null
 ): PassiveDegradedSettings {
   const src = raw || {}
+  const rawToken = typeof src.ingest_token === 'string' ? src.ingest_token.trim() : ''
+  const maskedToken =
+    typeof src.ingest_token_masked === 'string' ? src.ingest_token_masked.trim() : ''
+  const clearRequested = Boolean(src.clear_ingest_token)
+  // Never keep a masked placeholder ("****") inside editable plaintext ingest_token.
+  const safePlainToken = rawToken.includes('****') ? '' : rawToken
+  const hasToken =
+    typeof src.has_ingest_token === 'boolean'
+      ? src.has_ingest_token
+      : Boolean(maskedToken || rawToken)
   return {
     enabled: src.enabled ?? DEFAULT_PASSIVE_DEGRADED_SETTINGS.enabled,
     detect_on_probes: src.detect_on_probes ?? DEFAULT_PASSIVE_DEGRADED_SETTINGS.detect_on_probes,
@@ -738,8 +751,31 @@ function normalizePassiveDegradedSettings(
         Math.round(asNumber(src.probe_cooldown_min, DEFAULT_PASSIVE_DEGRADED_SETTINGS.probe_cooldown_min))
       )
     ),
-    ingest_token: typeof src.ingest_token === 'string' ? src.ingest_token.trim() : ''
+    ingest_token: safePlainToken,
+    has_ingest_token: hasToken,
+    ingest_token_masked: maskedToken || (rawToken.includes('****') ? rawToken : ''),
+    clear_ingest_token: clearRequested
   }
+}
+
+function serializePassiveDegradedSettingsForSave(
+  raw: Partial<PassiveDegradedSettings>
+): Record<string, unknown> {
+  const normalized = normalizePassiveDegradedSettings(raw)
+  const out: Record<string, unknown> = {
+    enabled: normalized.enabled,
+    detect_on_probes: normalized.detect_on_probes,
+    detect_on_keepalive: normalized.detect_on_keepalive,
+    action: normalized.action,
+    consecutive_threshold: normalized.consecutive_threshold,
+    probe_cooldown_min: normalized.probe_cooldown_min
+  }
+  if (normalized.clear_ingest_token) {
+    out.clear_ingest_token = true
+  } else if (normalized.ingest_token && !normalized.ingest_token.includes('****')) {
+    out.ingest_token = normalized.ingest_token
+  }
+  return out
 }
 
 function normalizeHhmm(val: unknown, fallback: string): string {
@@ -1375,7 +1411,7 @@ export const api = {
   },
 
   async saveSettings(payload: Partial<PluginSettings>): Promise<PluginSettings> {
-    const body: Partial<PluginSettings> = {
+    const body: Record<string, unknown> = {
       ...payload,
       ...(payload.auto_schedule
         ? { auto_schedule: normalizeAutoScheduleConfig(payload.auto_schedule) }
@@ -1390,7 +1426,7 @@ export const api = {
         ? { quota_guard: normalizeQuotaGuardSettings(payload.quota_guard) }
         : {}),
       ...(payload.passive_degraded
-        ? { passive_degraded: normalizePassiveDegradedSettings(payload.passive_degraded) }
+        ? { passive_degraded: serializePassiveDegradedSettingsForSave(payload.passive_degraded) }
         : {}),
       ...(payload.quarantine_keepalive
         ? { quarantine_keepalive: normalizeQuarantineKeepaliveSettings(payload.quarantine_keepalive) }
