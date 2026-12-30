@@ -280,7 +280,7 @@ def test_already_pro_and_not_applicable_and_disabled() -> None:
     assert r_pro2["target_tier"] == "pro500"
 
     # Pro500 variants (maxed out) -> already_pro with target_tier=None
-    for p500 in ("pro500", "pro_500", "PRO-500", "pro_max", "pro_20x"):
+    for p500 in ("promax", "pro500", "pro_500", "PRO-500", "pro_max", "pro_20x"):
         acc_p500 = _openai_oauth_account(plan_type=p500)
         r_p500 = compute_pro_upgrade_status(acc_p500, st, {}, {}, _default_settings(), now=now_hkt)
         assert r_p500["status"] == "already_pro"
@@ -289,6 +289,16 @@ def test_already_pro_and_not_applicable_and_disabled() -> None:
         assert r_p500["tier_source"] == "auto"
         assert r_p500["clean_days"] == 0
         assert r_p500["remaining_days"] == 0
+
+    # Pro100 wire value ("prolite") -> tracks toward Pro200
+    acc_p100 = _openai_oauth_account(plan_type="prolite")
+    r_p100 = compute_pro_upgrade_status(acc_p100, st, {}, {}, _default_settings(), now=now_hkt)
+    assert r_p100["status"] == "eligible"
+    assert r_p100["current_tier"] == "pro100"
+    assert r_p100["target_tier"] == "pro200"
+    assert r_p100["tier_source"] == "auto"
+    assert r_p100["clean_days"] == 8
+    assert r_p100["remaining_days"] == 0
 
     # Manual override to pro500 -> already_pro with tier_source="override"
     acc_plus_ovr = _openai_oauth_account(plan_type="plus")
@@ -335,10 +345,22 @@ def test_extract_plan_type_and_tier_resolution_and_override_normalization() -> N
     assert extract_account_plan_type({"name": "acc pro500 alpha"}) == "pro500"
     assert extract_account_plan_type({"name": "acc PRO_500 beta"}) == "pro500"
     assert extract_account_plan_type({"name": "acc pro-500 gamma"}) == "pro500"
+    assert extract_account_plan_type({"name": "acc promax omega"}) == "pro500"
+    assert extract_account_plan_type({"name": "acc pro_max omega"}) == "pro500"
     assert extract_account_plan_type({"name": "acc pro200 delta"}) == "pro200"
     assert extract_account_plan_type({"name": "acc pro_200 eps"}) == "pro200"
     assert extract_account_plan_type({"name": "acc pro-200 zeta"}) == "pro200"
+    assert extract_account_plan_type({"name": "acc prolite one"}) == "pro100"
+    assert extract_account_plan_type({"name": "acc PRO_LITE two"}) == "pro100"
+    assert extract_account_plan_type({"name": "acc pro-lite three"}) == "pro100"
+    assert extract_account_plan_type({"name": "acc pro100 four"}) == "pro100"
+    assert extract_account_plan_type({"name": "acc pro_100 five"}) == "pro100"
+    assert extract_account_plan_type({"name": "acc pro-100 six"}) == "pro100"
     assert extract_account_plan_type({"name": "acc pro eta"}) == "pro"
+    assert extract_account_plan_type({"extra": {"plan_type": "prolite"}}) == "pro100"
+    assert extract_account_plan_type({"extra": {"plan_type": "promax"}}) == "pro500"
+    assert extract_account_plan_type({"extra": {"plan_type": "pro"}}) == "pro"
+    assert extract_account_plan_type({"name": "prod-acc user@pro.com"}) == ""
 
     # credentials.plan_type checked after extra
     acc_cred_only = {
@@ -361,15 +383,21 @@ def test_extract_plan_type_and_tier_resolution_and_override_normalization() -> N
     assert extract_account_plan_type(acc_extra_wins) == "pro200"
     assert resolve_account_tier(acc_extra_wins, {}) == ("pro200", "auto")
 
-    # All pro200 aliases and pro500 aliases
+    # All pro100, pro200, and pro500 wire values & aliases
+    for tok in ("prolite", "pro_lite", "pro-lite", "pro100", "pro_100", "pro-100"):
+        assert resolve_account_tier(_openai_oauth_account(plan_type=tok), {}) == ("pro100", "auto")
     for tok in ("pro", "pro200", "pro_200", "pro-200", "pro_5x"):
         assert resolve_account_tier(_openai_oauth_account(plan_type=tok), {}) == ("pro200", "auto")
-    for tok in ("pro500", "pro_500", "pro-500", "pro_max", "pro_20x"):
+    for tok in ("promax", "pro500", "pro_500", "pro-500", "pro_max", "pro_20x"):
         assert resolve_account_tier(_openai_oauth_account(plan_type=tok), {}) == ("pro500", "auto")
     for tok in ("plus", "", "free"):
         assert resolve_account_tier(_openai_oauth_account(plan_type=tok), {}) == ("plus", "auto")
 
     # Manual override wins on openai+oauth, ignored on non-openai/non-oauth
+    assert resolve_account_tier(_openai_oauth_account(plan_type="plus"), {"pro_tier_override": "pro100"}) == (
+        "pro100",
+        "override",
+    )
     assert resolve_account_tier(_openai_oauth_account(plan_type="plus"), {"pro_tier_override": "pro200"}) == (
         "pro200",
         "override",
@@ -390,11 +418,121 @@ def test_extract_plan_type_and_tier_resolution_and_override_normalization() -> N
     assert normalize_pro_tier_override("auto") is None
     assert normalize_pro_tier_override("AUTO") is None
     assert normalize_pro_tier_override("Plus") == "plus"
+    assert normalize_pro_tier_override("PRO100") == "pro100"
     assert normalize_pro_tier_override("PRO200") == "pro200"
     assert normalize_pro_tier_override("pro500") == "pro500"
-    for bad in ("pro", "team", "enterprise", "pro1000"):
+    for bad in ("pro", "prolite", "promax", "team", "enterprise", "pro1000"):
         with pytest.raises(ValueError):
             normalize_pro_tier_override(bad)
+
+
+def test_detect_account_auto_tier_name_heuristics_priority_and_false_positive_guards() -> None:
+    def _acc_no_plan(name: str, extra: dict | None = None) -> dict:
+        return {
+            "id": 99,
+            "name": name,
+            "platform": "openai",
+            "type": "oauth",
+            "extra": extra or {},
+        }
+
+    # Heuristic name matching when explicit plan_type is absent
+    assert detect_account_auto_tier(_acc_no_plan("14 prolite user@example.com")) == "pro100"
+    assert detect_account_auto_tier(_acc_no_plan("acc-pro-lite-01")) == "pro100"
+    assert detect_account_auto_tier(_acc_no_plan("acc_pro_100_02")) == "pro100"
+    assert detect_account_auto_tier(_acc_no_plan("中文pro100测试")) == "pro100"
+    assert detect_account_auto_tier(_acc_no_plan("14 pro user@example.com")) == "pro200"
+    assert detect_account_auto_tier(_acc_no_plan("pro-200-main")) == "pro200"
+    assert detect_account_auto_tier(_acc_no_plan("acc_promax_01")) == "pro500"
+    assert detect_account_auto_tier(_acc_no_plan("14 pro-max user@example.com")) == "pro500"
+    assert detect_account_auto_tier(_acc_no_plan("pro500-pool")) == "pro500"
+
+    # Priority order: pro500 > pro200 > pro100 > plus
+    assert detect_account_auto_tier(_acc_no_plan("acc prolite upgraded pro200")) == "pro200"
+    assert detect_account_auto_tier(_acc_no_plan("acc pro100 pro200 promax")) == "pro500"
+
+    # Explicit plan_type always takes precedence over account_name (including explicit plus!)
+    assert detect_account_auto_tier(_acc_no_plan("pro500-legacy", extra={"plan_type": "plus"})) == "plus"
+    assert detect_account_auto_tier(_acc_no_plan("pro500-legacy", extra={"plan_type": "prolite"})) == "pro100"
+    assert detect_account_auto_tier(_acc_no_plan("prolite-legacy", extra={"plan_type": "promax"})) == "pro500"
+
+    # False-positive guards: substrings & email domains must NOT match pro tiers
+    for safe_name in (
+        "prod-acc-01",
+        "proxy-node-02",
+        "project-alpha",
+        "profile-beta",
+        "mypro-01",
+        "pro1000-acc",
+        "pro2000-acc",
+        "pro5000-acc",
+        "14 plus user@pro.com",
+        "user@promax.example.com",
+        "user@prolite.example.com",
+    ):
+        assert detect_account_auto_tier(_acc_no_plan(safe_name)) == "plus", safe_name
+
+
+def test_pro100_to_pro200_tracking_blocked_eligible_and_baseline_priority() -> None:
+    now_hkt = datetime(2026, 12, 11, 10, 0, 0, tzinfo=HKT_TZ)
+    # Use different required_days vs pro500_required_days to confirm pro100 reuses required_days
+    settings = _default_settings(required_days=8, pro500_required_days=14)
+
+    # 1. Pro100 (prolite) tracking toward Pro200 (< 8 days)
+    acc_recent = _openai_oauth_account(created_at="2026-12-06T00:00:00Z", plan_type="prolite")
+    r_track = compute_pro_upgrade_status(acc_recent, {"health_state": "normal"}, {}, {}, settings, now=now_hkt)
+    assert r_track["status"] == "tracking"
+    assert r_track["current_tier"] == "pro100"
+    assert r_track["target_tier"] == "pro200"
+    assert r_track["required_days"] == 8
+    assert r_track["clean_days"] == 5
+    assert r_track["remaining_days"] == 3
+
+    # 2. Pro100 eligible after >= required_days (even though < pro500_required_days)
+    acc_10d = _openai_oauth_account(created_at="2026-12-01T00:00:00Z", plan_type="prolite")
+    r_elig = compute_pro_upgrade_status(acc_10d, {"health_state": "normal"}, {}, {}, settings, now=now_hkt)
+    assert r_elig["status"] == "eligible"
+    assert r_elig["current_tier"] == "pro100"
+    assert r_elig["target_tier"] == "pro200"
+    assert r_elig["required_days"] == 8
+    assert r_elig["clean_days"] == 10
+    assert r_elig["remaining_days"] == 0
+
+    # 3. Pro100 blocked when quarantined / degraded / minor_degraded
+    r_blocked = compute_pro_upgrade_status(
+        acc_10d, {"health_state": "quarantined"}, {}, {}, settings, now=now_hkt
+    )
+    assert r_blocked["status"] == "blocked"
+    assert r_blocked["current_tier"] == "pro100"
+    assert r_blocked["target_tier"] == "pro200"
+
+    # 4. Pro100 baseline priority: pro_baseline_at > pro_tier_changed_at > created_at
+    st_changed = {
+        "health_state": "normal",
+        "pro_baseline_at": None,
+        "pro_tier_changed_at": "2026-12-10T01:00:00Z",  # 2026-12-10 09:00 HKT -> 1 day
+    }
+    r_changed = compute_pro_upgrade_status(acc_10d, st_changed, {}, {}, settings, now=now_hkt)
+    assert r_changed["status"] == "tracking"
+    assert r_changed["current_tier"] == "pro100"
+    assert r_changed["target_tier"] == "pro200"
+    assert r_changed["clean_days"] == 1
+    assert r_changed["remaining_days"] == 7
+    assert r_changed["baseline_at_hkt"] == "2026-12-10 09:00"
+    assert r_changed["is_custom_baseline"] is False
+
+    st_manual_wins = {
+        "health_state": "normal",
+        "pro_baseline_at": "2026-12-02",
+        "pro_tier_changed_at": "2026-12-10T01:00:00Z",
+    }
+    r_manual = compute_pro_upgrade_status(acc_10d, st_manual_wins, {}, {}, settings, now=now_hkt)
+    assert r_manual["status"] == "eligible"
+    assert r_manual["current_tier"] == "pro100"
+    assert r_manual["target_tier"] == "pro200"
+    assert r_manual["is_custom_baseline"] is True
+    assert r_manual["baseline_at_hkt"] == "2026-12-02 00:00"
+    assert r_manual["clean_days"] == 9
 
 
 def test_two_stage_pro200_to_pro500_tracking_eligible_resets_blocked_and_custom_days() -> None:

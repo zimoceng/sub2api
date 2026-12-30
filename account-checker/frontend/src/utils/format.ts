@@ -124,6 +124,9 @@ export function matchesResultFilter(
   const st = checker.health_state || 'unknown'
   const rf = (resultFilter || 'all').trim().toLowerCase()
   if (!rf || rf === 'all') return true
+  if (rf === 'pro100' || rf === 'pro200' || rf === 'pro500') {
+    return proUpgrade?.current_tier === rf
+  }
   if (rf === 'pro200_eligible' || rf === 'pro_eligible') {
     return proUpgrade?.status === 'eligible' && (proUpgrade.target_tier ?? 'pro200') === 'pro200'
   }
@@ -171,6 +174,8 @@ export function formatProTierLabel(tier?: ProTier | null): string {
   switch (tier) {
     case 'plus':
       return 'Plus'
+    case 'pro100':
+      return 'Pro100'
     case 'pro200':
       return 'Pro200'
     case 'pro500':
@@ -187,20 +192,24 @@ export function formatProTargetTierLabel(target?: ProTargetTier | null): string 
 }
 
 export function getProUpgradeStatusLabel(
-  pu?: Pick<AccountProUpgradeInfo, 'status' | 'target_tier'> | ProUpgradeStatus | null
+  pu?: Pick<AccountProUpgradeInfo, 'status' | 'current_tier' | 'target_tier'> | ProUpgradeStatus | null
 ): string {
   if (!pu) return '不适用'
   const status = typeof pu === 'string' ? pu : pu.status
+  const currentTier = typeof pu === 'string' ? null : pu.current_tier
   const targetTier = typeof pu === 'string' ? null : pu.target_tier
   switch (status) {
     case 'already_pro':
       return '已是 Pro500'
     case 'eligible':
-      return targetTier === 'pro500' ? '可升级 Pro500' : '可升级 Pro200'
+      if (targetTier === 'pro500') return '可升级 Pro500'
+      return currentTier === 'pro100' ? 'Pro100 可升 Pro200' : '可升级 Pro200'
     case 'tracking':
-      return targetTier === 'pro500' ? 'Pro200 养号中' : 'Plus 养号中'
+      if (targetTier === 'pro500') return 'Pro200 养号中'
+      return currentTier === 'pro100' ? 'Pro100 养号中' : 'Plus 养号中'
     case 'blocked':
-      return targetTier === 'pro500' ? 'Pro200 受阻' : '养号受阻'
+      if (targetTier === 'pro500') return 'Pro200 受阻'
+      return currentTier === 'pro100' ? 'Pro100 受阻' : '养号受阻'
     default:
       return '不适用'
   }
@@ -233,11 +242,17 @@ export function formatProUpgradeTooltip(
   const lines: string[] = []
 
   if (info.status === 'eligible') {
-    lines.push(`Pro 升级资格：已达标（可升级 ${targetDisplay}）`)
+    lines.push(
+      info.current_tier === 'pro100'
+        ? `Pro100 升级资格：已达标（可升级 ${targetDisplay}）`
+        : `Pro 升级资格：已达标（可升级 ${targetDisplay}）`
+    )
   } else if (info.status === 'tracking') {
-    lines.push(`${targetShort} 养号追踪中（还差 ${info.remaining_days} 天达标）`)
+    lines.push(`${currentTierLabel} → ${targetShort} 养号追踪中（还差 ${info.remaining_days} 天达标）`)
   } else if (info.status === 'blocked') {
-    lines.push(`${targetShort} 养号受阻：当前处于「${getHealthMeta(healthState).label}」状态`)
+    lines.push(
+      `${currentTierLabel} → ${targetShort} 养号受阻：当前处于「${getHealthMeta(healthState).label}」状态`
+    )
   }
 
   lines.push(`档位阶梯：当前 ${currentTierLabel}${overrideTag} → 目标 ${targetDisplay}`)
@@ -329,12 +344,58 @@ export function formatPlanBadge(plan?: string | null): string {
   if (!plan) return ''
   const p = plan.trim().toLowerCase()
   if (p === 'plus') return 'Plus'
-  if (p === 'pro200' || p === 'pro') return 'Pro200'
-  if (p === 'pro500') return 'Pro500'
+  if (
+    p === 'prolite' ||
+    p === 'pro_lite' ||
+    p === 'pro-lite' ||
+    p === 'pro100' ||
+    p === 'pro_100' ||
+    p === 'pro-100'
+  ) {
+    return 'Pro100'
+  }
+  if (
+    p === 'pro200' ||
+    p === 'pro_200' ||
+    p === 'pro-200' ||
+    p === 'pro_5x' ||
+    p === 'pro-5x' ||
+    p === 'pro5x' ||
+    p === 'pro'
+  ) {
+    return 'Pro200'
+  }
+  if (
+    p === 'promax' ||
+    p === 'pro_max' ||
+    p === 'pro-max' ||
+    p === 'pro500' ||
+    p === 'pro_500' ||
+    p === 'pro-500' ||
+    p === 'pro_20x' ||
+    p === 'pro-20x' ||
+    p === 'pro20x'
+  ) {
+    return 'Pro500'
+  }
   if (p === 'team') return 'Team'
   if (p === 'max') return 'Max'
   if (p === 'free') return 'Free'
   return plan.charAt(0).toUpperCase() + plan.slice(1)
+}
+
+export function getPlanBadgeClass(plan?: string | null): string {
+  const badge = formatPlanBadge(plan)
+  if (badge === 'Pro100') {
+    return 'border border-cyan-200/80 bg-cyan-50 text-cyan-700 dark:border-cyan-800/70 dark:bg-cyan-950/60 dark:text-cyan-300'
+  }
+  if (badge === 'Pro200') {
+    return 'border border-indigo-200/80 bg-indigo-50 text-indigo-700 dark:border-indigo-800/70 dark:bg-indigo-950/60 dark:text-indigo-300'
+  }
+  if (badge === 'Pro500') {
+    return 'border border-violet-300/80 bg-violet-100/90 text-violet-700 dark:border-violet-700/80 dark:bg-violet-950/65 dark:text-violet-200'
+  }
+  return 'bg-sky-50 text-sky-600 dark:bg-sky-950/60 dark:text-sky-300'
 }
 
 export function parseDate(iso?: string | null): Date | null {

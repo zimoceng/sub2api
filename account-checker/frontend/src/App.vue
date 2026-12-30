@@ -52,6 +52,7 @@ import {
   formatShortMonthDay,
   formatTimelineSegment,
   getHealthMeta,
+  getPlanBadgeClass,
   getPlatformMeta,
   matchesResultFilter,
   STATUS_COLORS
@@ -252,6 +253,9 @@ function toggleResultFilter(
   target:
     | 'upstream_503'
     | 'minor_degraded'
+    | 'pro100'
+    | 'pro200'
+    | 'pro500'
     | 'pro200_eligible'
     | 'pro500_eligible'
     | 'quota_paused'
@@ -375,6 +379,7 @@ const summary = computed(() => {
       unknown_count: 0,
       pro200_eligible_count: 0,
       pro500_eligible_count: 0,
+      pro100_count: 0,
       pro200_count: 0,
       pro500_count: 0,
       pro_eligible_count: 0,
@@ -742,18 +747,25 @@ const legendItems: { status: keyof typeof STATUS_COLORS; label: string }[] = [
                   ? 'border-amber-400 text-amber-800 dark:text-amber-300 ring-1 ring-amber-500/20'
                   : selectedResult === 'quota_paused'
                     ? 'border-indigo-400 text-indigo-700 dark:text-indigo-300 ring-1 ring-indigo-500/20'
-                    : selectedResult === 'pro500_eligible'
-                      ? 'border-violet-400 text-violet-700 dark:text-violet-300 ring-1 ring-violet-500/20'
-                      : selectedResult !== 'all'
-                        ? 'border-emerald-400 text-emerald-700 dark:text-emerald-300 ring-1 ring-emerald-500/20'
-                        : ''
+                    : selectedResult === 'pro100'
+                      ? 'border-cyan-400 text-cyan-700 dark:text-cyan-300 ring-1 ring-cyan-500/20'
+                      : selectedResult === 'pro200'
+                        ? 'border-indigo-400 text-indigo-700 dark:text-indigo-300 ring-1 ring-indigo-500/20'
+                        : selectedResult === 'pro500' || selectedResult === 'pro500_eligible'
+                          ? 'border-violet-400 text-violet-700 dark:text-violet-300 ring-1 ring-violet-500/20'
+                          : selectedResult !== 'all'
+                            ? 'border-emerald-400 text-emerald-700 dark:text-emerald-300 ring-1 ring-emerald-500/20'
+                            : ''
             "
           >
             <option value="all">全部结果</option>
-            <option value="passive_degraded">被动降智命中</option>
-            <option value="quota_paused">额度休眠中</option>
+            <option value="pro100">Pro100 账号 ({{ summary.pro100_count }})</option>
+            <option value="pro200">Pro200 账号 ({{ summary.pro200_count }})</option>
+            <option value="pro500">Pro500 账号 ({{ summary.pro500_count }})</option>
             <option value="pro200_eligible">可升级 Pro200 (达标)</option>
             <option value="pro500_eligible">可升级 Pro500 (达标)</option>
+            <option value="passive_degraded">被动降智命中</option>
+            <option value="quota_paused">额度休眠中</option>
             <option value="normal">全部正常</option>
             <option value="degraded">存在降智</option>
             <option value="upstream_503">上游 503</option>
@@ -1012,13 +1024,73 @@ const legendItems: { status: keyof typeof STATUS_COLORS; label: string }[] = [
               type="button"
               class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold transition-all tabular-nums"
               :class="
+                selectedResult === 'pro100'
+                  ? 'border-cyan-500 bg-cyan-600 text-white shadow-sm ring-2 ring-cyan-500/25'
+                  : summary.pro100_count > 0
+                    ? 'border-cyan-300/90 dark:border-cyan-700/80 bg-cyan-50/90 dark:bg-cyan-950/50 text-cyan-700 dark:text-cyan-300 hover:bg-cyan-100/80 dark:hover:bg-cyan-950/80'
+                    : 'border-slate-200/90 dark:border-slate-700 bg-white dark:bg-slate-800/90 text-slate-500 dark:text-slate-400 hover:border-cyan-300 hover:text-cyan-700'
+              "
+              :title="`点击筛选当前档位为「Pro100」的账号（共 ${summary.pro100_count} 个；再次点击取消筛选）`"
+              @click="toggleResultFilter('pro100')"
+            >
+              <span
+                class="w-1.5 h-1.5 rounded-full"
+                :class="selectedResult === 'pro100' ? 'bg-white' : 'bg-cyan-500'"
+              />
+              Pro100 {{ summary.pro100_count }}
+            </button>
+
+            <button
+              type="button"
+              class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold transition-all tabular-nums"
+              :class="
+                selectedResult === 'pro200'
+                  ? 'border-indigo-500 bg-indigo-600 text-white shadow-sm ring-2 ring-indigo-500/25'
+                  : summary.pro200_count > 0
+                    ? 'border-indigo-300/90 dark:border-indigo-700/80 bg-indigo-50/90 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100/80 dark:hover:bg-indigo-950/80'
+                    : 'border-slate-200/90 dark:border-slate-700 bg-white dark:bg-slate-800/90 text-slate-500 dark:text-slate-400 hover:border-indigo-300 hover:text-indigo-700'
+              "
+              :title="`点击筛选当前档位为「Pro200」的账号（共 ${summary.pro200_count} 个；再次点击取消筛选）`"
+              @click="toggleResultFilter('pro200')"
+            >
+              <span
+                class="w-1.5 h-1.5 rounded-full"
+                :class="selectedResult === 'pro200' ? 'bg-white' : 'bg-indigo-500'"
+              />
+              Pro200 {{ summary.pro200_count }}
+            </button>
+
+            <button
+              type="button"
+              class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold transition-all tabular-nums"
+              :class="
+                selectedResult === 'pro500'
+                  ? 'border-violet-600 bg-violet-600 text-white shadow-sm ring-2 ring-violet-600/25'
+                  : summary.pro500_count > 0
+                    ? 'border-violet-300/90 dark:border-violet-700/80 bg-violet-50/90 dark:bg-violet-950/50 text-violet-700 dark:text-violet-300 hover:bg-violet-100/80 dark:hover:bg-violet-950/80'
+                    : 'border-slate-200/90 dark:border-slate-700 bg-white dark:bg-slate-800/90 text-slate-500 dark:text-slate-400 hover:border-violet-300 hover:text-violet-700'
+              "
+              :title="`点击筛选当前档位为「Pro500」的账号（共 ${summary.pro500_count} 个；再次点击取消筛选）`"
+              @click="toggleResultFilter('pro500')"
+            >
+              <span
+                class="w-1.5 h-1.5 rounded-full"
+                :class="selectedResult === 'pro500' ? 'bg-white' : 'bg-violet-500'"
+              />
+              Pro500 {{ summary.pro500_count }}
+            </button>
+
+            <button
+              type="button"
+              class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold transition-all tabular-nums"
+              :class="
                 selectedResult === 'pro200_eligible'
                   ? 'border-emerald-500 bg-gradient-to-r from-emerald-500 to-teal-500 text-white shadow-sm ring-2 ring-emerald-500/25'
                   : summary.pro200_eligible_count > 0
                     ? 'border-emerald-300/90 dark:border-emerald-700/80 bg-gradient-to-r from-emerald-50/95 to-amber-50/85 dark:from-emerald-950/55 dark:to-amber-950/35 text-emerald-800 dark:text-emerald-200 hover:from-emerald-100/90 hover:to-amber-100/80 dark:hover:from-emerald-950/80 dark:hover:to-amber-950/55'
                     : 'border-slate-200/90 dark:border-slate-700 bg-white dark:bg-slate-800/90 text-slate-500 dark:text-slate-400 hover:border-emerald-300 hover:text-emerald-700'
               "
-              :title="`点击筛选「可升级 Pro200」达标账号（当前 ${summary.pro200_eligible_count} 个达标，已有 ${summary.pro200_count} 个 Pro200；再次点击取消筛选）`"
+              :title="`点击筛选「可升级 Pro200」达标账号（当前 ${summary.pro200_eligible_count} 个达标，已有 ${summary.pro100_count} 个 Pro100 / ${summary.pro200_count} 个 Pro200；再次点击取消筛选）`"
               @click="toggleResultFilter('pro200_eligible')"
             >
               <Crown
@@ -1197,7 +1269,8 @@ const legendItems: { status: keyof typeof STATUS_COLORS; label: string }[] = [
                     >
                       <span
                         v-if="acc.plan_type"
-                        class="rounded px-1.5 py-0.5 text-[10px] font-semibold bg-sky-50 text-sky-600 dark:bg-sky-950/60 dark:text-sky-300 leading-none"
+                        class="rounded px-1.5 py-0.5 text-[10px] font-semibold leading-none"
+                        :class="getPlanBadgeClass(acc.plan_type)"
                       >
                         {{ formatPlanBadge(acc.plan_type) }}
                       </span>
@@ -1238,6 +1311,15 @@ const legendItems: { status: keyof typeof STATUS_COLORS; label: string }[] = [
                       </span>
 
                       <span
+                        v-else-if="acc.pro_upgrade.status === 'eligible' && acc.pro_upgrade.current_tier === 'pro100'"
+                        class="inline-flex items-center gap-1 rounded-md border border-cyan-300/90 dark:border-cyan-700/80 bg-gradient-to-r from-cyan-50/95 to-emerald-50/95 dark:from-cyan-950/60 dark:to-emerald-950/60 px-1.5 py-0.5 text-[10px] font-semibold text-teal-700 dark:text-cyan-200 leading-none tabular-nums whitespace-nowrap cursor-help"
+                        :title="formatProUpgradeTooltip(acc.pro_upgrade, acc.checker.health_state)"
+                      >
+                        <span class="w-1.5 h-1.5 rounded-full bg-cyan-500 shrink-0" />
+                        Pro100 可升 Pro200 · {{ acc.pro_upgrade.clean_days }}/{{ acc.pro_upgrade.required_days }}天
+                      </span>
+
+                      <span
                         v-else-if="acc.pro_upgrade.status === 'eligible'"
                         class="inline-flex items-center gap-1 rounded-md border border-emerald-300/90 dark:border-emerald-700/80 bg-emerald-50/95 dark:bg-emerald-950/60 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300 leading-none tabular-nums whitespace-nowrap cursor-help"
                         :title="formatProUpgradeTooltip(acc.pro_upgrade, acc.checker.health_state)"
@@ -1257,6 +1339,16 @@ const legendItems: { status: keyof typeof STATUS_COLORS; label: string }[] = [
                       </span>
 
                       <span
+                        v-else-if="acc.pro_upgrade.status === 'tracking' && acc.pro_upgrade.current_tier === 'pro100'"
+                        class="inline-flex items-center gap-1 rounded-md border border-cyan-200/90 dark:border-cyan-700/70 bg-cyan-50/85 dark:bg-cyan-950/50 px-1.5 py-0.5 text-[10px] font-medium text-cyan-700 dark:text-cyan-300 leading-none tabular-nums whitespace-nowrap cursor-help"
+                        :title="formatProUpgradeTooltip(acc.pro_upgrade, acc.checker.health_state)"
+                      >
+                        Pro100 养号 {{ acc.pro_upgrade.clean_days }}/{{ acc.pro_upgrade.required_days }}天{{
+                          acc.pro_upgrade.eligible_date_hkt ? ` · ${formatShortMonthDay(acc.pro_upgrade.eligible_date_hkt)}` : ''
+                        }}
+                      </span>
+
+                      <span
                         v-else-if="acc.pro_upgrade.status === 'tracking'"
                         class="inline-flex items-center gap-1 rounded-md border border-sky-200/90 dark:border-sky-800/70 bg-sky-50/80 dark:bg-sky-950/45 px-1.5 py-0.5 text-[10px] font-medium text-sky-700 dark:text-sky-300 leading-none tabular-nums whitespace-nowrap cursor-help"
                         :title="formatProUpgradeTooltip(acc.pro_upgrade, acc.checker.health_state)"
@@ -1271,7 +1363,13 @@ const legendItems: { status: keyof typeof STATUS_COLORS; label: string }[] = [
                         class="inline-flex items-center gap-1 rounded-md border border-rose-200/80 dark:border-rose-900/70 bg-rose-50/70 dark:bg-rose-950/35 px-1.5 py-0.5 text-[10px] font-medium text-rose-600/90 dark:text-rose-300/90 leading-none whitespace-nowrap cursor-help"
                         :title="formatProUpgradeTooltip(acc.pro_upgrade, acc.checker.health_state)"
                       >
-                        {{ acc.pro_upgrade.target_tier === 'pro500' ? 'Pro200 受阻' : '养号受阻' }}
+                        {{
+                          acc.pro_upgrade.target_tier === 'pro500'
+                            ? 'Pro200 受阻'
+                            : acc.pro_upgrade.current_tier === 'pro100'
+                              ? 'Pro100 受阻'
+                              : '养号受阻'
+                        }}
                       </span>
 
                       <span

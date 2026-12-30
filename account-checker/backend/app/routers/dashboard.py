@@ -123,12 +123,22 @@ def _account_snapshot_changed(cached: Any, fresh: dict[str, Any]) -> bool:
     return False
 
 
+_AUTO_UPGRADE_TRANSITIONS: dict[tuple[str, str], tuple[str, str, str]] = {
+    ("plus", "pro100"): ("Plus", "Pro100", "Pro200"),
+    ("plus", "pro200"): ("Plus", "Pro200", "Pro500"),
+    ("pro100", "pro200"): ("Pro100", "Pro200", "Pro500"),
+}
+
+
 def _matches_result_filter(item: dict[str, Any], result_filter: str) -> bool:
     checker = item.get("checker") if isinstance(item.get("checker"), dict) else item
     health_state = str(checker.get("health_state") or "unknown")
     rf = (result_filter or "all").strip().lower()
     if rf in ("", "all"):
         return True
+    if rf in ("pro100", "pro200", "pro500"):
+        pro_upgrade = item.get("pro_upgrade")
+        return isinstance(pro_upgrade, dict) and pro_upgrade.get("current_tier") == rf
     if rf in ("pro_eligible", "pro200_eligible"):
         pro_upgrade = item.get("pro_upgrade")
         return (
@@ -211,7 +221,7 @@ async def get_dashboard(
             if isinstance(st.get("cached_account"), dict):
                 raw_accounts.append(st["cached_account"])
 
-    # Ensure every account has a local state row, refresh cached snapshot, and track Plus -> Pro200 auto-transitions
+    # Ensure every account has a local state row, refresh cached snapshot, and track staged tier auto-transitions
     existing_states = await state.db.get_all_account_states()
     account_ids: list[int] = []
     for acc in raw_accounts:
@@ -228,27 +238,43 @@ async def get_dashboard(
 
         auto_tier = detect_account_auto_tier(acc)
         prev_detected = st_cur.get("pro_detected_tier")
-        transitioned_plus_to_pro200 = False
+        auto_transition_meta: Optional[tuple[str, str, str]] = None
         if prev_detected is None:
             state_patch["pro_detected_tier"] = auto_tier
         elif prev_detected != auto_tier:
             state_patch["pro_detected_tier"] = auto_tier
-            if prev_detected == "plus" and auto_tier == "pro200" and not st_cur.get("pro_tier_changed_at"):
-                state_patch["pro_tier_changed_at"] = synced_at
-                transitioned_plus_to_pro200 = True
+            transition = _AUTO_UPGRADE_TRANSITIONS.get((prev_detected, auto_tier))
+            if transition is not None:
+                already_tracked_for_target = bool(
+                    st_cur.get("pro_tier_changed_at")
+                    and (
+                        st_cur.get("pro_tier_override") == auto_tier
+                        or prev_detected == "plus"
+                    )
+                )
+                if not already_tracked_for_target:
+                    state_patch["pro_tier_changed_at"] = synced_at
+                    auto_transition_meta = transition
+            elif (
+                auto_tier == "plus"
+                and not st_cur.get("pro_tier_override")
+                and st_cur.get("pro_tier_changed_at") is not None
+            ):
+                state_patch["pro_tier_changed_at"] = None
 
         if state_patch:
             existing_states[aid] = await state.db.update_account_state(aid, **state_patch)
-            if transitioned_plus_to_pro200:
+            if auto_transition_meta is not None:
+                from_label, to_label, next_target_label = auto_transition_meta
                 await state.db.add_log(
                     "INFO",
                     "pro_upgrade",
-                    "检测到账号自动升级 Plus → Pro200，已记录 Pro500 起始时间",
+                    f"检测到账号自动升级 {from_label} → {to_label}，已记录 {next_target_label} 起始时间",
                     account_id=aid,
                     account_name=str(acc.get("name") or f"#{aid}"),
                     details={
-                        "from_tier": "plus",
-                        "to_tier": "pro200",
+                        "from_tier": prev_detected,
+                        "to_tier": auto_tier,
                         "pro_tier_changed_at": synced_at,
                     },
                 )
@@ -327,6 +353,7 @@ async def get_dashboard(
     unknown_count = 0
     pro200_eligible_count = 0
     pro500_eligible_count = 0
+    pro100_count = 0
     pro200_count = 0
     pro500_count = 0
     quota_guard_paused_count = 0
@@ -425,7 +452,9 @@ async def get_dashboard(
             pro200_eligible_count += 1
         elif pu_status == "eligible" and pu_target_tier == "pro500":
             pro500_eligible_count += 1
-        if pu_current_tier == "pro200":
+        if pu_current_tier == "pro100":
+            pro100_count += 1
+        elif pu_current_tier == "pro200":
             pro200_count += 1
         elif pu_current_tier == "pro500":
             pro500_count += 1
@@ -582,10 +611,11 @@ async def get_dashboard(
         "unknown_count": unknown_count,
         "pro200_eligible_count": pro200_eligible_count,
         "pro500_eligible_count": pro500_eligible_count,
+        "pro100_count": pro100_count,
         "pro200_count": pro200_count,
         "pro500_count": pro500_count,
         "pro_eligible_count": pro200_eligible_count,
-        "pro_already_pro_count": pro200_count + pro500_count,
+        "pro_already_pro_count": pro100_count + pro200_count + pro500_count,
         "quota_guard_paused_count": quota_guard_paused_count,
         "passive_degraded_count": passive_degraded_count,
         "keepalive_today_count": keepalive_today_count,
@@ -931,11 +961,11 @@ async def update_account_settings(
             if "pro_baseline_at" in patch
             else existing_state.get("pro_baseline_at")
         )
-        if new_override == "pro200" and prev_effective_tier != "pro200" and not effective_baseline:
+        if new_override in ("pro100", "pro200") and prev_effective_tier != new_override and not effective_baseline:
             patch["pro_tier_changed_at"] = utc_now_iso()
         elif (
             new_override in (None, "plus")
-            and existing_state.get("pro_detected_tier") != "pro200"
+            and existing_state.get("pro_detected_tier") not in ("pro100", "pro200")
             and existing_state.get("pro_tier_changed_at") is not None
         ):
             patch["pro_tier_changed_at"] = None

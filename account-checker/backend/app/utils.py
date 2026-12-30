@@ -9,7 +9,12 @@ from zoneinfo import ZoneInfo
 
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 PLAN_RE = re.compile(
-    r"\b(pro500|pro_500|pro-500|pro200|pro_200|pro-200|enterprise|business|team|pro|plus|free|max|ultra)\b",
+    r"(?<![A-Za-z0-9])("
+    r"promax|pro_max|pro-max|pro500|pro_500|pro-500|pro_20x|pro-20x|pro20x"
+    r"|pro200|pro_200|pro-200|pro_5x|pro-5x|pro5x"
+    r"|prolite|pro_lite|pro-lite|pro100|pro_100|pro-100"
+    r"|enterprise|business|team|pro|plus|free|max|ultra"
+    r")(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
 LEGACY_NOTE_PREFIXES = ("[降智恢复]", "[恢复]")
@@ -213,10 +218,22 @@ def extract_account_email(account: dict[str, Any]) -> str:
 
 def _normalize_plan_type(value: str) -> str:
     cleaned = value.strip().lower()
-    if cleaned in ("pro_500", "pro-500"):
+    if cleaned in (
+        "promax",
+        "pro_max",
+        "pro-max",
+        "pro500",
+        "pro_500",
+        "pro-500",
+        "pro20x",
+        "pro_20x",
+        "pro-20x",
+    ):
         return "pro500"
-    if cleaned in ("pro_200", "pro-200"):
+    if cleaned in ("pro200", "pro_200", "pro-200", "pro5x", "pro_5x", "pro-5x"):
         return "pro200"
+    if cleaned in ("prolite", "pro_lite", "pro-lite", "pro100", "pro_100", "pro-100"):
+        return "pro100"
     return cleaned
 
 
@@ -236,7 +253,7 @@ def extract_account_plan_type(account: dict[str, Any]) -> str:
     ):
         if candidate and isinstance(candidate, str) and candidate.strip():
             return _normalize_plan_type(candidate)
-    name = str(account.get("name") or "")
+    name = EMAIL_RE.sub(" ", str(account.get("name") or ""))
     m = PLAN_RE.search(name)
     return _normalize_plan_type(m.group(1)) if m else ""
 

@@ -54,12 +54,13 @@ const strategyId = ref<string>('')
 const customModel = ref('')
 const notesOverride = ref('')
 const proBaselineAt = ref('')
-const proTierOverride = ref<'' | 'plus' | 'pro200' | 'pro500'>('')
+const proTierOverride = ref<'' | 'plus' | 'pro100' | 'pro200' | 'pro500'>('')
 const proDateInputRef = ref<HTMLInputElement | null>(null)
 
 const proTierOptions = [
   { value: '', label: '自动识别' },
   { value: 'plus', label: 'Plus' },
+  { value: 'pro100', label: 'Pro100' },
   { value: 'pro200', label: 'Pro200' },
   { value: 'pro500', label: 'Pro500' }
 ] as const
@@ -98,9 +99,21 @@ const showProUpgradeSection = computed(() => {
 
 const isMaxedPro500 = computed(() => {
   if (proTierOverride.value === 'pro500') return true
-  if (proTierOverride.value === 'plus' || proTierOverride.value === 'pro200') return false
+  if (
+    proTierOverride.value === 'plus' ||
+    proTierOverride.value === 'pro100' ||
+    proTierOverride.value === 'pro200'
+  ) {
+    return false
+  }
   if (props.account?.checker.pro_tier_override === 'pro500') return false
   return proInfo.value?.status === 'already_pro'
+})
+
+const isPro100Stage = computed(() => {
+  if (proTierOverride.value === 'pro100') return true
+  if (proTierOverride.value !== '') return false
+  return proInfo.value?.current_tier === 'pro100'
 })
 
 const proBaselineDatePickerValue = computed(() => {
@@ -136,6 +149,7 @@ function clearProBaseline() {
 
 function proStatusBadgeClass(pu?: AccountProUpgradeInfo | null): string {
   const status = pu?.status
+  const currentTier = pu?.current_tier
   const targetTier = pu?.target_tier
   if (status === 'already_pro') {
     return 'bg-gradient-to-r from-violet-900 to-purple-900 text-amber-200 border-violet-500/70 dark:from-violet-950 dark:to-purple-950 dark:text-amber-200 dark:border-violet-700'
@@ -143,11 +157,17 @@ function proStatusBadgeClass(pu?: AccountProUpgradeInfo | null): string {
   if (status === 'eligible' && targetTier === 'pro500') {
     return 'bg-violet-100/90 text-violet-800 border-violet-300/80 dark:bg-violet-950/60 dark:text-violet-200 dark:border-violet-700'
   }
+  if (status === 'eligible' && currentTier === 'pro100') {
+    return 'bg-cyan-100/90 text-cyan-800 border-cyan-300/80 dark:bg-cyan-950/60 dark:text-cyan-200 dark:border-cyan-700'
+  }
   if (status === 'eligible') {
     return 'bg-emerald-100/90 text-emerald-800 border-emerald-300/80 dark:bg-emerald-950/60 dark:text-emerald-200 dark:border-emerald-700'
   }
   if (status === 'tracking' && targetTier === 'pro500') {
     return 'bg-indigo-100/90 text-indigo-800 border-indigo-200/80 dark:bg-indigo-950/60 dark:text-indigo-200 dark:border-indigo-800'
+  }
+  if (status === 'tracking' && currentTier === 'pro100') {
+    return 'bg-cyan-100/90 text-cyan-800 border-cyan-200/80 dark:bg-cyan-950/60 dark:text-cyan-200 dark:border-cyan-800'
   }
   if (status === 'tracking') {
     return 'bg-sky-100/90 text-sky-800 border-sky-200/80 dark:bg-sky-950/60 dark:text-sky-200 dark:border-sky-800'
@@ -158,12 +178,15 @@ function proStatusBadgeClass(pu?: AccountProUpgradeInfo | null): string {
   return 'bg-slate-100 text-slate-600 border-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700'
 }
 
-function proTierOptionActiveClass(val: '' | 'plus' | 'pro200' | 'pro500'): string {
+function proTierOptionActiveClass(val: '' | 'plus' | 'pro100' | 'pro200' | 'pro500'): string {
   if (val === 'pro500') {
     return 'border-violet-500 bg-violet-50 text-violet-700 dark:bg-violet-950/60 dark:text-violet-200 shadow-sm'
   }
   if (val === 'pro200') {
     return 'border-indigo-500 bg-indigo-50 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-200 shadow-sm'
+  }
+  if (val === 'pro100') {
+    return 'border-cyan-500 bg-cyan-50 text-cyan-700 dark:bg-cyan-950/60 dark:text-cyan-200 shadow-sm'
   }
   if (val === 'plus') {
     return 'border-sky-500 bg-sky-50 text-sky-700 dark:bg-sky-950/60 dark:text-sky-200 shadow-sm'
@@ -192,7 +215,9 @@ watch(
       proBaselineAt.value = props.account.checker.pro_baseline_at || ''
       const rawTier = props.account.checker.pro_tier_override
       proTierOverride.value =
-        rawTier === 'plus' || rawTier === 'pro200' || rawTier === 'pro500' ? rawTier : ''
+        rawTier === 'plus' || rawTier === 'pro100' || rawTier === 'pro200' || rawTier === 'pro500'
+          ? rawTier
+          : ''
       cooldownDays.value = 5
       quarantineReason.value = ''
       restoreGroups.value = true
@@ -839,7 +864,7 @@ async function handleKeepaliveNow() {
                   </span>
                 </div>
 
-                <div class="grid grid-cols-4 gap-1.5">
+                <div class="grid grid-cols-3 sm:grid-cols-5 gap-1.5">
                   <button
                     v-for="opt in proTierOptions"
                     :key="opt.value || 'auto'"
@@ -857,11 +882,18 @@ async function handleKeepaliveNow() {
                 </div>
 
                 <p class="text-[10.5px] text-slate-500 dark:text-slate-400 leading-relaxed">
-                  选为 Pro200 后，若未填写自定义起始时间，将自动从切换此刻起重新计算 8 天冲刺 Pro500。
+                  选为 Pro100 或 Pro200 后，若未填写自定义起始时间，将自动从切换此刻起重新计算养号天数（Pro100 冲刺 Pro200，Pro200 冲刺 Pro500）。
                   <span v-if="account.checker.pro_tier_changed_at" class="font-mono text-slate-400 dark:text-slate-500">
                     （上次档位切换：{{ formatDateTime(account.checker.pro_tier_changed_at) }}）
                   </span>
                 </p>
+
+                <div
+                  v-if="isPro100Stage"
+                  class="rounded-lg border border-cyan-200/80 dark:border-cyan-800/70 bg-cyan-50/70 dark:bg-cyan-950/35 px-3 py-2 text-[11px] text-cyan-800 dark:text-cyan-200 leading-relaxed"
+                >
+                  Pro100（<span class="font-mono">prolite</span>）阶段：复用 Plus → Pro200 连续洁净天数规则，基准时间优先取手动校准 → 档位切换时间 → 入库时间，达标后可升级 Pro200（$200）。
+                </div>
               </div>
 
               <!-- Already Pro500 maxed-out summary -->
@@ -1009,7 +1041,7 @@ async function handleKeepaliveNow() {
                   </div>
 
                   <p class="text-[10.5px] text-slate-400 dark:text-slate-500 leading-relaxed">
-                    支持 <span class="font-mono">YYYY-MM-DD</span>（按 HKT 00:00 起算）或 <span class="font-mono">YYYY-MM-DD HH:MM</span>；清空后保存即恢复使用账号入库时间（或切换 Pro200 时刻）。
+                    支持 <span class="font-mono">YYYY-MM-DD</span>（按 HKT 00:00 起算）或 <span class="font-mono">YYYY-MM-DD HH:MM</span>；清空后保存即恢复使用账号入库时间（或切换 Pro100 / Pro200 时刻）。
                   </p>
                 </div>
               </template>

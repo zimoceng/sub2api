@@ -372,7 +372,7 @@ function asProUpgradeDayCalcMode(val: unknown): ProUpgradeDayCalcMode {
 
 function asProTier(val: unknown, status?: ProUpgradeStatus): ProTier {
   const s = typeof val === 'string' ? val.trim().toLowerCase() : ''
-  if (s === 'plus' || s === 'pro200' || s === 'pro500' || s === 'other') {
+  if (s === 'plus' || s === 'pro100' || s === 'pro200' || s === 'pro500' || s === 'other') {
     return s
   }
   if (status === 'already_pro') return 'pro500'
@@ -399,7 +399,7 @@ function asProTierSource(val: unknown): ProTierSource {
 function asProTierOverride(val: unknown): ProTierOverride {
   if (val == null) return null
   const s = String(val).trim().toLowerCase()
-  if (s === 'plus' || s === 'pro200' || s === 'pro500') {
+  if (s === 'plus' || s === 'pro100' || s === 'pro200' || s === 'pro500') {
     return s
   }
   return null
@@ -1072,6 +1072,7 @@ function normalizeDashboard(raw: DashboardResponse): DashboardResponse {
   const computedPro500Eligible = accounts.filter(
     (a) => a.pro_upgrade?.status === 'eligible' && a.pro_upgrade.target_tier === 'pro500'
   ).length
+  const computedPro100Count = accounts.filter((a) => a.pro_upgrade?.current_tier === 'pro100').length
   const computedPro200Count = accounts.filter((a) => a.pro_upgrade?.current_tier === 'pro200').length
   const computedPro500Count = accounts.filter(
     (a) => a.pro_upgrade?.current_tier === 'pro500' || a.pro_upgrade?.status === 'already_pro'
@@ -1085,6 +1086,7 @@ function normalizeDashboard(raw: DashboardResponse): DashboardResponse {
     rawSummary.pro500_eligible_count ?? undefined,
     computedPro500Eligible
   )
+  const pro100Count = asNumber(rawSummary.pro100_count ?? undefined, computedPro100Count)
   const pro200Count = asNumber(rawSummary.pro200_count ?? undefined, computedPro200Count)
   const pro500Count = asNumber(rawSummary.pro500_count ?? undefined, computedPro500Count)
 
@@ -1105,12 +1107,13 @@ function normalizeDashboard(raw: DashboardResponse): DashboardResponse {
     unknown_count: asNumber(rawSummary.unknown_count, accounts.filter((a) => a.checker.health_state === 'unknown').length),
     pro200_eligible_count: pro200EligibleCount,
     pro500_eligible_count: pro500EligibleCount,
+    pro100_count: pro100Count,
     pro200_count: pro200Count,
     pro500_count: pro500Count,
     pro_eligible_count: asNumber(rawSummary.pro_eligible_count ?? undefined, pro200EligibleCount),
     pro_already_pro_count: asNumber(
       rawSummary.pro_already_pro_count ?? undefined,
-      pro200Count + pro500Count
+      pro100Count + pro200Count + pro500Count
     ),
     quota_guard_paused_count: quotaGuardPausedCount,
     passive_degraded_count: asNumber(

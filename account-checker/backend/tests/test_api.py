@@ -1161,6 +1161,203 @@ def test_pro_upgrade_api_settings_baseline_dashboard_filter_and_migration(tmp_pa
         assert st2["pro_tier_override"] == "pro200"
         assert st2["pro_detected_tier"] == "plus"
         assert st2["pro_tier_changed_at"] == "2026-12-10T00:00:00Z"
+        # Legacy DB seamlessly stores and reads pro100 tier values without errors
+        st3 = await db2.update_account_state(7, pro_tier_override="pro100", pro_detected_tier="pro100")
+        assert st3["pro_tier_override"] == "pro100"
+        assert st3["pro_detected_tier"] == "pro100"
         await db2.close()
 
     asyncio.run(_verify_migration())
+
+
+def test_pro100_pro200_pro500_classification_filters_overrides_and_transitions(tmp_path: Path) -> None:
+    from datetime import datetime, timedelta, timezone
+
+    from app.utils import to_iso
+
+    now_utc = datetime.now(timezone.utc)
+    created_15d_ago = to_iso(now_utc - timedelta(days=15))
+    created_3d_ago = to_iso(now_utc - timedelta(days=3))
+
+    def _mk_oauth(aid: int, name: str, *, plan_type: str | None = None, created_at: str = created_15d_ago) -> dict:
+        extra = {"plan_type": plan_type} if plan_type is not None else {}
+        return {
+            "id": aid,
+            "name": name,
+            "notes": "",
+            "platform": "openai",
+            "type": "oauth",
+            "status": "active",
+            "schedulable": True,
+            "priority": 50,
+            "concurrency": 2,
+            "current_concurrency": 0,
+            "rate_multiplier": 1.0,
+            "proxy_id": None,
+            "group_ids": [2],
+            "groups": [{"id": 2, "name": "chatgpt测试"}],
+            "extra": extra,
+            "credentials": {"access_token": f"tok_{aid}"},
+            "created_at": created_at,
+            "error_message": "",
+        }
+
+    fake = FakeSub2APIClient()
+    # Account 1: Plus (15d old -> eligible for Pro200)
+    fake.accounts[1]["created_at"] = created_15d_ago
+    # Account 2: Anthropic apikey (other -> not_applicable)
+    # Account 3: Pro100 via OpenAI wire value "prolite" (15d old -> eligible for Pro200)
+    fake.accounts[3] = _mk_oauth(3, "acc-03 user@example.com", plan_type="prolite", created_at=created_15d_ago)
+    # Account 4: Pro100 via name heuristic (3d old -> tracking toward Pro200)
+    fake.accounts[4] = _mk_oauth(4, "14 pro-lite user@example.com", plan_type=None, created_at=created_3d_ago)
+    # Account 5: Pro200 via wire value "pro" (15d old -> eligible for Pro500)
+    fake.accounts[5] = _mk_oauth(5, "acc-05 user@example.com", plan_type="pro", created_at=created_15d_ago)
+    # Account 6: Pro500 via wire value "promax" (already_pro)
+    fake.accounts[6] = _mk_oauth(6, "acc-06 user@example.com", plan_type="promax", created_at=created_15d_ago)
+    # Account 7: Pro500 via name heuristic "promax" (already_pro)
+    fake.accounts[7] = _mk_oauth(7, "acc_promax_07 user@example.com", plan_type=None, created_at=created_15d_ago)
+
+    app = _build_test_app(tmp_path / "pro_tiers_api", fake)
+    headers = {"Authorization": "Bearer valid-admin-jwt"}
+
+    with TestClient(app) as client:
+        # 1. Verify summary counts & per-account normalization
+        r_dash = client.get("/api/dashboard", headers=headers)
+        assert r_dash.status_code == 200
+        dash = r_dash.json()
+        summary = dash["summary"]
+        assert summary["pro100_count"] == 2
+        assert summary["pro200_count"] == 1
+        assert summary["pro500_count"] == 2
+        assert summary["pro_already_pro_count"] == 5
+        assert summary["pro200_eligible_count"] == 2  # acc 1 (plus) + acc 3 (pro100)
+        assert summary["pro_eligible_count"] == 2
+        assert summary["pro500_eligible_count"] == 1  # acc 5 (pro200)
+
+        by_id = {a["id"]: a for a in dash["accounts"]}
+        assert by_id[3]["plan_type"] == "pro100"
+        assert by_id[3]["pro_upgrade"]["current_tier"] == "pro100"
+        assert by_id[3]["pro_upgrade"]["target_tier"] == "pro200"
+        assert by_id[3]["pro_upgrade"]["status"] == "eligible"
+
+        assert by_id[4]["plan_type"] == "pro100"
+        assert by_id[4]["pro_upgrade"]["current_tier"] == "pro100"
+        assert by_id[4]["pro_upgrade"]["target_tier"] == "pro200"
+        assert by_id[4]["pro_upgrade"]["status"] == "tracking"
+
+        assert by_id[5]["plan_type"] == "pro"
+        assert by_id[5]["pro_upgrade"]["current_tier"] == "pro200"
+        assert by_id[5]["pro_upgrade"]["target_tier"] == "pro500"
+        assert by_id[5]["pro_upgrade"]["status"] == "eligible"
+
+        assert by_id[6]["plan_type"] == "pro500"
+        assert by_id[6]["pro_upgrade"]["current_tier"] == "pro500"
+        assert by_id[6]["pro_upgrade"]["target_tier"] is None
+        assert by_id[6]["pro_upgrade"]["status"] == "already_pro"
+
+        assert by_id[7]["plan_type"] == "pro500"
+        assert by_id[7]["pro_upgrade"]["current_tier"] == "pro500"
+        assert by_id[7]["pro_upgrade"]["status"] == "already_pro"
+
+        # 2. Verify new classification filters (pro100 / pro200 / pro500) + legacy eligibility filters
+        assert {a["id"] for a in client.get("/api/dashboard?result=pro100", headers=headers).json()["accounts"]} == {3, 4}
+        assert {a["id"] for a in client.get("/api/dashboard?result=pro200", headers=headers).json()["accounts"]} == {5}
+        assert {a["id"] for a in client.get("/api/dashboard?result=pro500", headers=headers).json()["accounts"]} == {6, 7}
+        assert {a["id"] for a in client.get("/api/dashboard?result=pro_eligible", headers=headers).json()["accounts"]} == {1, 3}
+        assert {a["id"] for a in client.get("/api/dashboard?result=pro200_eligible", headers=headers).json()["accounts"]} == {1, 3}
+        assert {a["id"] for a in client.get("/api/dashboard?result=pro500_eligible", headers=headers).json()["accounts"]} == {5}
+
+        # 3. Manual pro_tier_override="pro100" sets pro_tier_changed_at, preserves on re-save, and clears on auto
+        r_ovr = client.put(
+            "/api/accounts/1/settings",
+            headers=headers,
+            json={"pro_tier_override": "PRO100"},
+        )
+        assert r_ovr.status_code == 200
+        assert r_ovr.json()["state"]["pro_tier_override"] == "pro100"
+        ovr_changed_at = r_ovr.json()["state"]["pro_tier_changed_at"]
+        assert ovr_changed_at is not None
+
+        r_dash_ovr = client.get("/api/dashboard?result=pro100", headers=headers)
+        assert {a["id"] for a in r_dash_ovr.json()["accounts"]} == {1, 3, 4}
+        acc1_ovr = next(a for a in r_dash_ovr.json()["accounts"] if a["id"] == 1)
+        assert acc1_ovr["pro_upgrade"]["current_tier"] == "pro100"
+        assert acc1_ovr["pro_upgrade"]["tier_source"] == "override"
+        assert acc1_ovr["pro_upgrade"]["status"] == "tracking"
+        assert acc1_ovr["pro_upgrade"]["clean_days"] == 0
+        assert r_dash_ovr.json()["summary"]["pro100_count"] == 3
+
+        # Re-saving same pro100 override keeps pro_tier_changed_at intact
+        r_resave = client.put(
+            "/api/accounts/1/settings",
+            headers=headers,
+            json={"mode": "auto", "pro_tier_override": "pro100"},
+        )
+        assert r_resave.status_code == 200
+        assert r_resave.json()["state"]["pro_tier_changed_at"] == ovr_changed_at
+
+        # Reverting back to auto restores plus and clears pro_tier_changed_at
+        r_auto = client.put(
+            "/api/accounts/1/settings",
+            headers=headers,
+            json={"pro_tier_override": "auto"},
+        )
+        assert r_auto.status_code == 200
+        assert r_auto.json()["state"]["pro_tier_override"] is None
+        assert r_auto.json()["state"]["pro_tier_changed_at"] is None
+
+        # 4. Automatic Plus -> Pro100 transition records pro_tier_changed_at ONCE and never overwrites on refresh
+        fake.accounts[1]["extra"]["chatgpt_plan_type"] = "prolite"
+        r_up1 = client.get("/api/dashboard", headers=headers)
+        assert r_up1.status_code == 200
+        acc1_p100 = next(a for a in r_up1.json()["accounts"] if a["id"] == 1)
+        assert acc1_p100["pro_upgrade"]["current_tier"] == "pro100"
+        assert acc1_p100["pro_upgrade"]["target_tier"] == "pro200"
+        assert acc1_p100["pro_upgrade"]["status"] == "tracking"
+        assert acc1_p100["pro_upgrade"]["clean_days"] == 0
+        p100_changed_at = acc1_p100["checker"]["pro_tier_changed_at"]
+        assert p100_changed_at is not None
+
+        # Polling dashboard again must NOT overwrite pro_tier_changed_at and must perform 0 DB writes
+        container = app.state.container
+        write_calls = 0
+        orig_update_state = container.db.update_account_state
+
+        async def spy_update_state(account_id, **fields):
+            nonlocal write_calls
+            write_calls += 1
+            return await orig_update_state(account_id, **fields)
+
+        container.db.update_account_state = spy_update_state  # type: ignore[method-assign]
+        try:
+            r_up1_poll = client.get("/api/dashboard", headers=headers)
+            assert r_up1_poll.status_code == 200
+            acc1_poll = next(a for a in r_up1_poll.json()["accounts"] if a["id"] == 1)
+            assert acc1_poll["checker"]["pro_tier_changed_at"] == p100_changed_at
+            assert write_calls == 0
+        finally:
+            container.db.update_account_state = orig_update_state  # type: ignore[method-assign]
+
+        # 5. Subsequent automatic Pro100 -> Pro200 transition updates pro_tier_changed_at for Pro500 countdown
+        asyncio.run(
+            container.db.update_account_state(
+                1,
+                pro_tier_changed_at=to_iso(now_utc - timedelta(days=10)),
+            )
+        )
+        fake.accounts[1]["extra"]["chatgpt_plan_type"] = "pro"
+        r_up2 = client.get("/api/dashboard", headers=headers)
+        assert r_up2.status_code == 200
+        acc1_p200 = next(a for a in r_up2.json()["accounts"] if a["id"] == 1)
+        assert acc1_p200["pro_upgrade"]["current_tier"] == "pro200"
+        assert acc1_p200["pro_upgrade"]["target_tier"] == "pro500"
+        assert acc1_p200["pro_upgrade"]["status"] == "tracking"
+        assert acc1_p200["pro_upgrade"]["clean_days"] == 0
+        p200_changed_at = acc1_p200["checker"]["pro_tier_changed_at"]
+        assert p200_changed_at is not None
+        assert p200_changed_at != to_iso(now_utc - timedelta(days=10))
+
+        # Re-polling dashboard preserves p200_changed_at without overwriting
+        r_up2_poll = client.get("/api/dashboard", headers=headers)
+        acc1_p200_poll = next(a for a in r_up2_poll.json()["accounts"] if a["id"] == 1)
+        assert acc1_p200_poll["checker"]["pro_tier_changed_at"] == p200_changed_at

@@ -39,10 +39,10 @@ export type MinorRetestPassPolicy = 'stay_in_minor' | 'restore_original'
 export type BatchAccountAction = 'probe' | 'release' | 'quarantine' | 'minor_degrade'
 export type ProUpgradeStatus = 'already_pro' | 'eligible' | 'tracking' | 'blocked' | 'not_applicable'
 export type ProUpgradeDayCalcMode = 'calendar_days' | 'exact_hours'
-export type ProTier = 'plus' | 'pro200' | 'pro500' | 'other'
+export type ProTier = 'plus' | 'pro100' | 'pro200' | 'pro500' | 'other'
 export type ProTargetTier = 'pro200' | 'pro500' | null
 export type ProTierSource = 'override' | 'auto'
-export type ProTierOverride = '' | 'plus' | 'pro200' | 'pro500' | null
+export type ProTierOverride = '' | 'plus' | 'pro100' | 'pro200' | 'pro500' | null
 export type PassiveDegradedAction = 'observe' | 'trigger_probe' | 'quarantine'
 export type KeepaliveReasoningEffort = '' | 'minimal' | 'low' | 'medium' | 'high'
 export type SettingsTabId =
@@ -116,6 +116,7 @@ export interface DashboardSummary {
   unknown_count: number
   pro200_eligible_count: number
   pro500_eligible_count: number
+  pro100_count: number
   pro200_count: number
   pro500_count: number
   pro_eligible_count: number
